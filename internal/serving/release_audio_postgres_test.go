@@ -86,7 +86,7 @@ func TestReleaseAudioBoundReviewAndRetry(t *testing.T) {
 		var got string
 		require.NoError(t, pool.QueryRow(ctx, "SELECT release_audio_v1 FROM processor_publication_reviews WHERE info_hash=$1", h).Scan(&got))
 		require.Equal(t, expected, got)
-		for _, predicate := range []func(string) (clause.Expr, bool){policy.PublicationGateCondition, policy.PublicationApprovedSQL} {
+		for _, predicate := range []func(string) (clause.Expr, bool){policy.PublicationGateCondition, policy.PublicationApprovedSQL, policy.PublicationCandidateGate} {
 			gate, ok := predicate("torrents")
 			require.True(t, ok)
 			var count int64

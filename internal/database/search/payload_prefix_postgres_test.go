@@ -198,4 +198,51 @@ VALUES ($1, 'test-reviewer', $2, 1, $3::jsonb, true, 'core-publication-policy-v1
 	require.NoError(t, err)
 	require.False(t, res4.HasNextPage)
 	require.Empty(t, res4.Items)
+
+	t.Run("English publication without payload proof", func(t *testing.T) {
+		// These fixtures represent stored decisions. The release-audio test
+		// separately exercises how processor receipts produce those decisions.
+		_, err := pool.Exec(ctx, `UPDATE processor_publication_reviews
+SET release_audio_v1 = CASE WHEN job_id = 'job-180' THEN 'foreign' ELSE 'english_main' END`)
+		require.NoError(t, err)
+		english, err := serving.NewPolicy(serving.Config{
+			ExcludeAdult:                    true,
+			RequiredProcessor:               "test-reviewer",
+			RequiredProcessorArtifactDigest: procArtifact,
+			RequireEnglishMainAudio:         true,
+		}, []string{"syntheticadult"}, []string{"mkv"})
+		require.NoError(t, err)
+		s := search{q: dao.Use(gdb), adultPolicy: english}
+		items := func(rows []TorrentContentResultItem) []string {
+			ids := make([]string, 0, len(rows))
+			for _, item := range rows {
+				ids = append(ids, item.ID)
+			}
+			return ids
+		}
+		opts := []query.Option{
+			TorrentContentTorznabOption(),
+			query.Where(TorrentContentTypeCriteria(model.ContentTypeTvShow)),
+			query.WithTotalCount(false), query.WithHasNextPage(true),
+		}
+
+		feedCtx := WithTorznabFeed(ctx)
+		first, err := s.TorrentContent(feedCtx, append(opts, query.Limit(10))...)
+		require.NoError(t, err)
+		require.True(t, first.HasNextPage)
+		require.Equal(t, expectedEligible[:10], items(first.Items))
+
+		last, err := s.TorrentContent(feedCtx, append(opts, query.Limit(10), query.Offset(25))...)
+		require.NoError(t, err)
+		require.False(t, last.HasNextPage)
+		require.Equal(t, expectedEligible[25:32], items(last.Items))
+
+		linked, err := s.TorrentContentByIdentifiersWithUnlinked(ctx, []model.ContentRef{{
+			Type: model.ContentTypeTvShow, Source: model.SourceTmdb, ID: "100",
+		}}, 10, 25, opts...)
+		require.NoError(t, err)
+		require.False(t, linked.HasNextPage)
+		require.Equal(t, items(last.Items), items(linked.Items))
+	})
+
 }
