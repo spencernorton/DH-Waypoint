@@ -34,6 +34,38 @@ func TestEffectiveSearchQueryMusicAudioBookParams(t *testing.T) {
 	}))
 }
 
+func TestEffectiveSearchQueryDeduplicatesStructuredTVFilters(t *testing.T) {
+	t.Parallel()
+
+	season := model.NewNullInt(2)
+	episode := model.NewNullInt(4)
+	for _, tt := range []struct {
+		query   string
+		season  model.NullInt
+		episode model.NullInt
+		want    string
+	}{
+		{"Fictional Show S02", season, model.NullInt{}, "Fictional Show"},
+		{"Fictional.Show.s02e04", season, episode, "Fictional.Show"},
+		{"Fictional Show S02", season, episode, "Fictional Show"},
+		{"Fictional Show S01", season, model.NullInt{}, "Fictional Show S01"},
+		{"Fictional Show S02E04", season, model.NullInt{}, "Fictional Show S02E04"},
+		{"Fictional Show S02E05", season, episode, "Fictional Show S02E05"},
+		{"Fictional Show S02E04E05", season, episode, "Fictional Show S02E04E05"},
+		{"Fictional Show S02", model.NullInt{}, model.NullInt{}, "Fictional Show S02"},
+		{"S02", season, model.NullInt{}, "S02"},
+		{"Fictional Show S02 WEB-DL", season, model.NullInt{}, "Fictional Show S02 WEB-DL"},
+	} {
+		require.Equal(t, tt.want, effectiveSearchQuery(torznab.SearchRequest{
+			Type: torznab.FunctionTV, Query: tt.query, Season: tt.season, Episode: tt.episode,
+		}), tt.query)
+	}
+
+	require.Equal(t, "Fictional Show S02", effectiveSearchQuery(torznab.SearchRequest{
+		Type: torznab.FunctionMovie, Query: "Fictional Show S02", Season: season,
+	}))
+}
+
 func TestSearchOptionsAcceptAudioAndYear(t *testing.T) {
 	t.Parallel()
 
