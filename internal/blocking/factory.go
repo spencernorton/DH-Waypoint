@@ -35,8 +35,14 @@ func New(params Params) Result {
 		return &manager{
 			pool:          pool,
 			buffer:        make(map[protocol.InfoHash]struct{}, 1000),
-			maxBufferSize: 1000,
-			maxFlushWait:  time.Minute * 5,
+			// The persisted blocked-torrents bloom filter is a ~160 MB PostgreSQL
+			// large object rewritten in full on every flush. Pending entries in
+			// buffer/ignored are already checked in memory before the bloom filter,
+			// explicit Block(..., flush=true) still flushes immediately, and OnStop
+			// flushes on graceful shutdown; batching periodic flushes cuts lowrite
+			// WAL volume by ~10x without weakening in-process filtering.
+			maxBufferSize: 10000,
+			maxFlushWait:  time.Hour,
 		}, nil
 	})
 

@@ -75,3 +75,21 @@ func TestFilterSkipsDatabaseFlushWhenBufferAndIgnoredAreEmpty(t *testing.T) {
 	}
 }
 
+func TestShouldFlushThresholds(t *testing.T) {
+	now := time.Now()
+	m := &manager{
+		buffer:        make(map[protocol.InfoHash]struct{}),
+		ignored:       map[protocol.InfoHash]struct{}{{1}: {}},
+		maxBufferSize: 10000,
+		maxFlushWait:  time.Hour,
+		lastFlushedAt: now.Add(-30 * time.Minute),
+	}
+	if m.shouldFlush() {
+		t.Fatal("shouldFlush = true before maxBufferSize or maxFlushWait elapsed")
+	}
+	m.lastFlushedAt = now.Add(-61 * time.Minute)
+	if !m.shouldFlush() {
+		t.Fatal("shouldFlush = false after maxFlushWait elapsed")
+	}
+}
+
