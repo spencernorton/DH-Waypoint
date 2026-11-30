@@ -107,8 +107,11 @@ func TestPostgresActiveLeasesSurviveUpgradeAndFollowJobWrites(t *testing.T) {
 	s, pool, migrations := fixtureAt(t, 103)
 	seedDispatchJobs(t, pool)
 	id := fmt.Sprintf("%064d", 1)
-	_, err := pool.Exec(testContext, `UPDATE processor_jobs SET state='leased',lease_until=now()-interval '1 second' WHERE job_id=$1`, id)
+	_, err := pool.Exec(testContext, `UPDATE processor_jobs SET state='leased',lease_until=now()+interval '1 hour' WHERE job_id=$1`, id)
 	require.NoError(t, err)
+	lease, err := s.Claim(testContext)
+	require.NoError(t, err)
+	require.Nil(t, lease)
 	_, err = migrations.Up(testContext)
 	require.NoError(t, err)
 	assertProjected := func(want bool) {
@@ -120,7 +123,9 @@ func TestPostgresActiveLeasesSurviveUpgradeAndFollowJobWrites(t *testing.T) {
 		require.Equal(t, want, exists)
 	}
 	assertProjected(true)
-	lease, err := s.Claim(testContext)
+	_, err = pool.Exec(testContext, `UPDATE processor_jobs SET lease_until=now()-interval '1 second' WHERE job_id=$1`, id)
+	require.NoError(t, err)
+	lease, err = s.Claim(testContext)
 	require.NoError(t, err)
 	require.NotNil(t, lease)
 	require.Equal(t, id, lease.ID)
