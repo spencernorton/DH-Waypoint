@@ -869,17 +869,17 @@ func (s *Store) Claim(ctx context.Context) (*Lease, error) {
 	if e = tx.QueryRow(ctx, `SELECT epoch FROM processor_control WHERE singleton FOR KEY SHARE`).Scan(&epoch); e != nil {
 		return nil, e
 	}
-	_, e = tx.Exec(ctx, `WITH expired AS (
- UPDATE processor_jobs SET state='queued',lease_until=NULL,reason='lease_expired'
- WHERE state='leased' AND lease_until<clock_timestamp() RETURNING job_id,lease_generation)
- UPDATE processor_attempts a SET finished_at=clock_timestamp(),outcome='failed',reason='lease_expired'
- FROM expired j WHERE j.job_id=a.job_id AND j.lease_generation=a.lease_generation AND a.finished_at IS NULL`)
+	busy, expired, e := s.leaseCapacity(ctx, tx)
 	if e != nil {
 		return nil, e
 	}
-	var busy int
-	if e = tx.QueryRow(ctx, `SELECT count(*) FROM processor_jobs WHERE state='leased'`).Scan(&busy); e != nil {
-		return nil, e
+	if expired {
+		if e = reapExpiredLeases(ctx, tx); e != nil {
+			return nil, e
+		}
+		if busy, _, e = s.leaseCapacity(ctx, tx); e != nil {
+			return nil, e
+		}
 	}
 	if busy >= s.cfg.Concurrency {
 		return nil, tx.Commit(ctx)
@@ -917,6 +917,28 @@ func (s *Store) Claim(ctx context.Context) (*Lease, error) {
 		s.dispatch.claimed(l.ID)
 	}
 	return &l, nil
+}
+
+// The projection holds only job IDs and deadlines. Wide job rows stay out of
+// the capacity read even while a long catalogue snapshot pins dead versions.
+func (s *Store) leaseCapacity(ctx context.Context, tx pgx.Tx) (int, bool, error) {
+	var busy int
+	var expired bool
+	err := tx.QueryRow(ctx, `SELECT count(*),coalesce(min(lease_until)<statement_timestamp(),false)
+ FROM (SELECT lease_until FROM processor_active_leases ORDER BY lease_until LIMIT $1) AS active`,
+		s.cfg.Concurrency).Scan(&busy, &expired)
+	return busy, expired, err
+}
+
+func reapExpiredLeases(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `WITH expired AS (
+ UPDATE processor_jobs j SET state='queued',lease_until=NULL,reason='lease_expired'
+ FROM processor_active_leases l
+ WHERE l.lease_until<statement_timestamp() AND l.job_id=j.job_id AND j.lease_until<statement_timestamp()
+ RETURNING j.job_id,j.lease_generation)
+ UPDATE processor_attempts a SET finished_at=clock_timestamp(),outcome='failed',reason='lease_expired'
+ FROM expired j WHERE j.job_id=a.job_id AND j.lease_generation=a.lease_generation AND a.finished_at IS NULL`)
+	return err
 }
 
 func (s *Store) fresh(ctx context.Context, tx pgx.Tx, l Lease, lock bool) (source, error) {

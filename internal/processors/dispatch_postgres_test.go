@@ -102,3 +102,43 @@ func TestPostgresDispatchFencesAndCrossProcessCapacity(t *testing.T) {
 	require.NoError(t, pool.QueryRow(testContext, `SELECT count(*) FROM processor_jobs WHERE state='leased'`).Scan(&leased))
 	require.Equal(t, 2, leased)
 }
+
+func TestPostgresActiveLeasesSurviveUpgradeAndFollowJobWrites(t *testing.T) {
+	s, pool, migrations := fixtureAt(t, 103)
+	seedDispatchJobs(t, pool)
+	id := fmt.Sprintf("%064d", 1)
+	_, err := pool.Exec(testContext, `UPDATE processor_jobs SET state='leased',lease_until=now()-interval '1 second' WHERE job_id=$1`, id)
+	require.NoError(t, err)
+	_, err = migrations.Up(testContext)
+	require.NoError(t, err)
+	assertProjected := func(want bool) {
+		t.Helper()
+		var exists bool
+		err := pool.QueryRow(testContext, `SELECT EXISTS(SELECT 1 FROM processor_active_leases l
+ JOIN processor_jobs j USING(job_id) WHERE l.job_id=$1 AND l.lease_until=j.lease_until)`, id).Scan(&exists)
+		require.NoError(t, err)
+		require.Equal(t, want, exists)
+	}
+	assertProjected(true)
+	lease, err := s.Claim(testContext)
+	require.NoError(t, err)
+	require.NotNil(t, lease)
+	require.Equal(t, id, lease.ID)
+	assertProjected(true)
+
+	tx, err := pool.Begin(testContext)
+	require.NoError(t, err)
+	defer rollback(tx)
+	_, err = tx.Exec(testContext, `UPDATE processor_jobs SET state='queued',lease_until=NULL WHERE job_id=$1`, id)
+	require.NoError(t, err)
+	var projected int
+	require.NoError(t, tx.QueryRow(testContext, `SELECT count(*) FROM processor_active_leases`).Scan(&projected))
+	require.Zero(t, projected)
+	require.NoError(t, tx.Rollback(testContext))
+	assertProjected(true)
+
+	_, err = pool.Exec(testContext, `DELETE FROM processor_jobs WHERE job_id=$1`, id)
+	require.NoError(t, err)
+	require.NoError(t, pool.QueryRow(testContext, `SELECT count(*) FROM processor_active_leases`).Scan(&projected))
+	require.Zero(t, projected)
+}
