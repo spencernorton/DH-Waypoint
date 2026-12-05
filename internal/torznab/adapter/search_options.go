@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -310,7 +311,8 @@ func requestPagination(r torznab.SearchRequest) (uint, uint) {
 
 // effectiveSearchQuery combines q with structured Torznab search parameters
 // sent by Lidarr (artist, album), Readarr (author, title), and non-TMDB year
-// filters (music/audio/book) without duplicating tokens already in q.
+// filters (music/audio/book) without duplicating tokens already in q. TV
+// season and episode filters take the place of an identical trailing tag.
 func effectiveSearchQuery(r torznab.SearchRequest) string {
 	parts := make([]string, 0, 4)
 	addPart := func(raw string) {
@@ -327,7 +329,7 @@ func effectiveSearchQuery(r torznab.SearchRequest) string {
 		parts = append(parts, s)
 	}
 
-	addPart(r.Query)
+	addPart(queryWithoutDuplicateEpisode(r))
 	switch r.Type {
 	case torznab.FunctionMusic, torznab.FunctionAudio:
 		addPart(r.Artist)
@@ -348,4 +350,29 @@ func effectiveSearchQuery(r torznab.SearchRequest) string {
 		addPart(r.Title)
 	}
 	return strings.Join(parts, " ")
+}
+
+var torznabEpisodeSuffix = regexp.MustCompile(`(?i)^(.*?)[[:space:]._-]+s([0-9]{1,4})(?:e([0-9]{1,4}))?$`)
+
+func queryWithoutDuplicateEpisode(r torznab.SearchRequest) string {
+	q := strings.TrimSpace(r.Query)
+	if r.Type != torznab.FunctionTV || !r.Season.Valid || r.AirDate.IsValid() {
+		return q
+	}
+	parts := torznabEpisodeSuffix.FindStringSubmatch(q)
+	if len(parts) == 0 || strings.TrimSpace(parts[1]) == "" {
+		return q
+	}
+
+	season, _ := strconv.Atoi(parts[2])
+	if season != r.Season.Int {
+		return q
+	}
+	if parts[3] != "" {
+		episode, _ := strconv.Atoi(parts[3])
+		if !r.Episode.Valid || episode != r.Episode.Int {
+			return q
+		}
+	}
+	return parts[1]
 }
