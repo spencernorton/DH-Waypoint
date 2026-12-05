@@ -11,9 +11,11 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/serving"
@@ -26,6 +28,17 @@ const (
 	syncWorkerKey    = "dhtms_sync"
 	outboxBatchLimit = 2000
 )
+
+var errCatalogUpsertUnsupported = errors.New("dhtms: catalog upsert unsupported")
+
+// syncDB abstracts the *pgxpool.Pool methods used by Syncer so unit tests can
+// exercise rebuild/lease/catalog-overlay invariants without an external DB.
+type syncDB interface {
+	BeginTx(ctx context.Context, txOptions pgx.TxOptions) (pgx.Tx, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
 
 // catalogDigest is a pointer-free 128-bit digest of (contentType, source, id)
 // so Go's GC marks the 200K+ entry catalogEntity map noscan and avoids storing
@@ -56,7 +69,7 @@ func makeCatalogDigest(contentType, source, id string) catalogDigest {
 // state into a co-located dh-tmsd sidecar via streaming NDJSON generation builds,
 // incremental outbox CDC, and monotonic PG-LSN governance lease renewals.
 type Syncer struct {
-	pool    *pgxpool.Pool
+	pool    syncDB
 	client  *Client
 	policy  *serving.Policy
 	cfg     Config
@@ -68,17 +81,34 @@ type Syncer struct {
 	lastLSN               uint64
 	lastGenerationID      uint64
 	lastBuildAt           time.Time
+	lastCatalogSyncAt     time.Time
 	catalogEntity         map[catalogDigest]uint32
 	pendingRebuild        bool
 	firstNewHashAt        time.Time
 	hasLegacyTorrentFiles bool
 	lastRegistrySig       string
 	audioCatchupThrough   int64
+	lastSeenSeq           int64
 }
 
 // NewSyncer creates a Syncer bound to a PostgreSQL pool, DH-TMS client, and serving policy.
 func NewSyncer(
 	pool *pgxpool.Pool,
+	client *Client,
+	policy *serving.Policy,
+	cfg Config,
+	metrics *Metrics,
+	logger *zap.SugaredLogger,
+) *Syncer {
+	var db syncDB
+	if pool != nil {
+		db = pool
+	}
+	return newSyncerWithDB(db, client, policy, cfg, metrics, logger)
+}
+
+func newSyncerWithDB(
+	db syncDB,
 	client *Client,
 	policy *serving.Policy,
 	cfg Config,
@@ -95,7 +125,7 @@ func NewSyncer(
 		logger = zap.NewNop().Sugar()
 	}
 	return &Syncer{
-		pool:          pool,
+		pool:          db,
 		client:        client,
 		policy:        policy,
 		cfg:           cfg,
@@ -145,53 +175,165 @@ WHERE id = $1`, s.policy.RequiredProcessor()).Scan(&sig)
 func (s *Syncer) FullBuild(ctx context.Context) (*BuildGenerationResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.fullBuildLocked(ctx)
+	resp, _, err := s.fullBuildLocked(ctx, !s.bootstrapped)
+	return resp, err
 }
 
-func (s *Syncer) fullBuildLocked(ctx context.Context) (*BuildGenerationResponse, error) {
-	if s.policy.RequiresEnglishMainAudio() {
+func (s *Syncer) fullBuildLocked(ctx context.Context, policyChanged bool) (*BuildGenerationResponse, bool, error) {
+	needPolicyFence := policyChanged || !s.bootstrapped
+	if s.policy.RequiresEnglishMainAudio() && needPolicyFence {
 		s.client.AwaitPolicyBuild()
 		s.metrics.observeEligibility(HealthResponse{}, s.policy)
 		s.audioCatchupThrough = -1
 	}
+
+	leaseTTL := s.cfg.LeaseTTL
+	if leaseTTL <= 0 {
+		leaseTTL = defaultLeaseTTL
+	}
+	leaseMS := uint64(leaseTTL / time.Millisecond)
+	if leaseMS == 0 {
+		leaseMS = uint64(defaultLeaseTTL / time.Millisecond)
+	}
+
+	keepaliveLSN := s.lastLSN
+	if keepaliveLSN == 0 {
+		keepaliveLSN = 1
+	}
+	var (
+		renewCancel        context.CancelFunc
+		renewDone          chan struct{}
+		keepaliveCutoffSeq atomic.Int64
+		keepaliveRevoked   atomic.Bool
+	)
+	keepaliveCutoffSeq.Store(s.lastSeenSeq)
+
+	stopRenew := func() {
+		if renewCancel != nil {
+			renewCancel()
+			<-renewDone
+			renewCancel = nil
+			renewDone = nil
+		}
+	}
+	defer stopRenew()
+
+	// On routine rebuilds where the active generation already enforces the
+	// current policy signature, keep the active generation's governance lease
+	// renewed so consumers see zero downtime across long builds — UNLESS a
+	// delete/policy revocation arrives (or the outbox check fails), in which
+	// case immediately expire the active lease fail-closed.
+	if s.bootstrapped && !policyChanged {
+		renewCtx, cancel := context.WithCancel(ctx)
+		renewCancel = cancel
+		renewDone = make(chan struct{})
+		renewInterval := leaseTTL / 3
+		if renewInterval < 50*time.Millisecond {
+			renewInterval = 50 * time.Millisecond
+		}
+		go func() {
+			defer close(renewDone)
+			ticker := time.NewTicker(renewInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-renewCtx.Done():
+					return
+				case <-ticker.C:
+					reqCtx, reqCancel := context.WithTimeout(renewCtx, 5*time.Second)
+					var pendingRevoke bool
+					cutoff := keepaliveCutoffSeq.Load()
+					chkErr := s.pool.QueryRow(
+						reqCtx,
+						`SELECT EXISTS(SELECT 1 FROM dhtms_outbox WHERE op IN ('delete', 'policy') AND seq > $1)`,
+						cutoff,
+					).Scan(&pendingRevoke)
+					if chkErr != nil || pendingRevoke {
+						keepaliveRevoked.Store(true)
+						expireCtx, expireCancel := context.WithTimeout(ctx, 5*time.Second)
+						_, _ = s.client.PolicyLease(expireCtx, PolicyLeaseRequest{
+							PGLSN: keepaliveLSN,
+							TTLMS: 0,
+						})
+						expireCancel()
+						reqCancel()
+						return
+					}
+					_, _ = s.client.PolicyLease(reqCtx, PolicyLeaseRequest{
+						PGLSN: keepaliveLSN,
+						TTLMS: leaseMS,
+					})
+					reqCancel()
+				}
+			}
+		}()
+	}
+
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
 	if err != nil {
 		s.metrics.RecordSync("full_build", "error")
-		return nil, fmt.Errorf("dhtms sync: begin snapshot tx: %w", err)
+		return nil, false, fmt.Errorf("dhtms sync: begin snapshot tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
 
-	var lsnText string
-	if err := tx.QueryRow(ctx, `SELECT pg_current_wal_lsn()::text`).Scan(&lsnText); err != nil {
+	var (
+		lsnText           string
+		snapshotCatalogAt time.Time
+	)
+	if err := tx.QueryRow(ctx, `SELECT pg_current_wal_lsn()::text, clock_timestamp()`).Scan(&lsnText, &snapshotCatalogAt); err != nil {
 		s.metrics.RecordSync("full_build", "error")
-		return nil, fmt.Errorf("dhtms sync: read snapshot lsn: %w", err)
+		return nil, false, fmt.Errorf("dhtms sync: read snapshot lsn: %w", err)
 	}
 	// Capture exact outbox sequence IDs visible to this REPEATABLE READ snapshot so
 	// concurrent transactions holding lower uncommitted seq IDs are never pruned early.
 	seqRows, err := tx.Query(ctx, `SELECT seq FROM dhtms_outbox`)
 	if err != nil {
 		s.metrics.RecordSync("full_build", "error")
-		return nil, fmt.Errorf("dhtms sync: read snapshot outbox seqs: %w", err)
+		return nil, false, fmt.Errorf("dhtms sync: read snapshot outbox seqs: %w", err)
 	}
 	var snapshotSeqs []int64
+	var snapMaxSeq int64
 	for seqRows.Next() {
 		var seq int64
 		if err := seqRows.Scan(&seq); err != nil {
 			seqRows.Close()
 			s.metrics.RecordSync("full_build", "error")
-			return nil, fmt.Errorf("dhtms sync: scan snapshot outbox seq: %w", err)
+			return nil, false, fmt.Errorf("dhtms sync: scan snapshot outbox seq: %w", err)
 		}
 		snapshotSeqs = append(snapshotSeqs, seq)
+		if seq > snapMaxSeq {
+			snapMaxSeq = seq
+		}
 	}
 	if err := seqRows.Err(); err != nil {
 		seqRows.Close()
 		s.metrics.RecordSync("full_build", "error")
-		return nil, fmt.Errorf("dhtms sync: iterate snapshot outbox seqs: %w", err)
+		return nil, false, fmt.Errorf("dhtms sync: iterate snapshot outbox seqs: %w", err)
 	}
 	seqRows.Close()
+
+	if s.bootstrapped && !policyChanged && snapMaxSeq > keepaliveCutoffSeq.Load() {
+		var preSnapRevoke bool
+		preErr := tx.QueryRow(
+			ctx,
+			`SELECT EXISTS(SELECT 1 FROM dhtms_outbox WHERE op IN ('delete', 'policy') AND seq > $1)`,
+			keepaliveCutoffSeq.Load(),
+		).Scan(&preSnapRevoke)
+		if preErr != nil || preSnapRevoke {
+			stopRenew()
+			expireCtx, expireCancel := context.WithTimeout(ctx, 5*time.Second)
+			_, _ = s.client.PolicyLease(expireCtx, PolicyLeaseRequest{
+				PGLSN: keepaliveLSN,
+				TTLMS: 0,
+			})
+			expireCancel()
+		} else {
+			keepaliveCutoffSeq.Store(snapMaxSeq)
+		}
+	}
 	lsnU64, err := ParsePGLSN(lsnText)
 	if err != nil {
 		lsnU64 = s.lastLSN + 1
@@ -207,14 +349,14 @@ FROM content_attributes
 WHERE key = 'id' AND value <> ''`)
 	if err != nil {
 		s.metrics.RecordSync("full_build", "error")
-		return nil, fmt.Errorf("dhtms sync: query content_attributes: %w", err)
+		return nil, false, fmt.Errorf("dhtms sync: query content_attributes: %w", err)
 	}
 	for attrRows.Next() {
 		var ct, csrc, cid, src, val string
 		if err := attrRows.Scan(&ct, &csrc, &cid, &src, &val); err != nil {
 			attrRows.Close()
 			s.metrics.RecordSync("full_build", "error")
-			return nil, fmt.Errorf("dhtms sync: scan content_attributes: %w", err)
+			return nil, false, fmt.Errorf("dhtms sync: scan content_attributes: %w", err)
 		}
 		k := makeCatalogDigest(ct, csrc, cid)
 		altMap[k] = append(altMap[k], [2]string{src, val})
@@ -222,7 +364,7 @@ WHERE key = 'id' AND value <> ''`)
 	if err := attrRows.Err(); err != nil {
 		attrRows.Close()
 		s.metrics.RecordSync("full_build", "error")
-		return nil, fmt.Errorf("dhtms sync: iterate content_attributes: %w", err)
+		return nil, false, fmt.Errorf("dhtms sync: iterate content_attributes: %w", err)
 	}
 	attrRows.Close()
 
@@ -233,7 +375,7 @@ FROM content
 ORDER BY type, source, id`)
 	if err != nil {
 		s.metrics.RecordSync("full_build", "error")
-		return nil, fmt.Errorf("dhtms sync: query content catalog: %w", err)
+		return nil, false, fmt.Errorf("dhtms sync: query content catalog: %w", err)
 	}
 	var nextEntityID uint32 = 1
 	for catRows.Next() {
@@ -243,7 +385,7 @@ ORDER BY type, source, id`)
 		if err := catRows.Scan(&ct, &src, &id, &title, &origTitle, &year, &adult); err != nil {
 			catRows.Close()
 			s.metrics.RecordSync("full_build", "error")
-			return nil, fmt.Errorf("dhtms sync: scan content catalog: %w", err)
+			return nil, false, fmt.Errorf("dhtms sync: scan content catalog: %w", err)
 		}
 		k := makeCatalogDigest(ct, src, id)
 		eid := nextEntityID
@@ -269,14 +411,26 @@ ORDER BY type, source, id`)
 	if err := catRows.Err(); err != nil {
 		catRows.Close()
 		s.metrics.RecordSync("full_build", "error")
-		return nil, fmt.Errorf("dhtms sync: iterate content catalog: %w", err)
+		return nil, false, fmt.Errorf("dhtms sync: iterate content catalog: %w", err)
 	}
 	catRows.Close()
 
 	regSig, err := s.queryRegistrySignature(ctx, tx)
 	if err != nil {
 		s.metrics.RecordSync("full_build", "error")
-		return nil, fmt.Errorf("dhtms sync: read processor_registry signature: %w", err)
+		return nil, false, fmt.Errorf("dhtms sync: read processor_registry signature: %w", err)
+	}
+	if s.bootstrapped && !policyChanged && s.policy != nil && s.policy.RequiresPublicationReview() && regSig != s.lastRegistrySig {
+		stopRenew()
+		expireCtx, expireCancel := context.WithTimeout(ctx, 5*time.Second)
+		_, _ = s.client.PolicyLease(expireCtx, PolicyLeaseRequest{
+			PGLSN: keepaliveLSN,
+			TTLMS: 0,
+		})
+		expireCancel()
+		s.client.AwaitPolicyBuild()
+		s.metrics.observeEligibility(HealthResponse{}, s.policy)
+		s.audioCatchupThrough = -1
 	}
 
 	var hasLegacyFiles bool
@@ -284,7 +438,7 @@ ORDER BY type, source, id`)
 	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM torrent_files LIMIT 1), COALESCE((SELECT reltuples::bigint FROM pg_class WHERE relname = 'torrents'), 0)`).
 		Scan(&hasLegacyFiles, &estTorrents); err != nil {
 		s.metrics.RecordSync("full_build", "error")
-		return nil, fmt.Errorf("dhtms sync: inspect torrent_files/estimate: %w", err)
+		return nil, false, fmt.Errorf("dhtms sync: inspect torrent_files/estimate: %w", err)
 	}
 	s.hasLegacyTorrentFiles = hasLegacyFiles
 	if s.policy != nil && s.policy.RequiresPayloadEvidence() {
@@ -317,7 +471,7 @@ ORDER BY type, source, id`)
 	docRows, err := tx.Query(ctx, docSQL, docArgs...)
 	if err != nil {
 		s.metrics.RecordSync("full_build", "error")
-		return nil, fmt.Errorf("dhtms sync: query torrents snapshot: %w", err)
+		return nil, false, fmt.Errorf("dhtms sync: query torrents snapshot: %w", err)
 	}
 	defer docRows.Close()
 
@@ -380,18 +534,19 @@ ORDER BY type, source, id`)
 	}()
 
 	resp, buildErr := s.client.BuildGeneration(ctx, pr, -1)
+	stopRenew()
 	_ = pr.Close()
 	streamErr := <-streamErrCh
 	if buildErr != nil {
 		s.metrics.RecordSync("full_build", "error")
 		if streamErr != nil {
-			return nil, fmt.Errorf("dhtms sync: build generation: %w (stream: %v)", buildErr, streamErr)
+			return nil, false, fmt.Errorf("dhtms sync: build generation: %w (stream: %v)", buildErr, streamErr)
 		}
-		return nil, fmt.Errorf("dhtms sync: build generation: %w", buildErr)
+		return nil, false, fmt.Errorf("dhtms sync: build generation: %w", buildErr)
 	}
 	if streamErr != nil {
 		s.metrics.RecordSync("full_build", "error")
-		return nil, fmt.Errorf("dhtms sync: stream snapshot: %w", streamErr)
+		return nil, false, fmt.Errorf("dhtms sync: stream snapshot: %w", streamErr)
 	}
 
 	_ = tx.Rollback(context.Background())
@@ -402,12 +557,34 @@ ORDER BY type, source, id`)
 	} else if lsnU64 > s.lastLSN {
 		s.lastLSN = lsnU64
 	}
+	if snapMaxSeq > s.lastSeenSeq {
+		s.lastSeenSeq = snapMaxSeq
+	}
 	s.lastGenerationID = resp.GenerationID
 	s.lastBuildAt = time.Now()
+	s.lastCatalogSyncAt = snapshotCatalogAt
 	s.catalogEntity = entityMap
 	s.pendingRebuild = false
 	s.firstNewHashAt = time.Time{}
 	s.lastRegistrySig = regSig
+
+	// If a revocation arrived mid-build after the snapshot began, immediately
+	// expire the newly swapped generation's lease so reads stay fail-closed
+	// until the post-swap incremental drain applies the pending revocation.
+	postLeaseExpired := false
+	if keepaliveRevoked.Load() {
+		expireLSN := resp.PGLSN
+		if expireLSN == 0 {
+			expireLSN = lsnU64
+		}
+		expireCtx, expireCancel := context.WithTimeout(ctx, 5*time.Second)
+		_, _ = s.client.PolicyLease(expireCtx, PolicyLeaseRequest{
+			PGLSN: expireLSN,
+			TTLMS: 0,
+		})
+		expireCancel()
+		postLeaseExpired = true
+	}
 
 	const deleteChunk = 5000
 	for i := 0; i < len(snapshotSeqs); i += deleteChunk {
@@ -425,7 +602,7 @@ ORDER BY type, source, id`)
 		"num_docs", resp.NumDocs,
 		"pg_lsn", lsnText,
 	)
-	return resp, nil
+	return resp, postLeaseExpired, nil
 }
 
 // buildTorrentExportSQL constructs the authoritative PostgreSQL export query
@@ -488,6 +665,7 @@ func (s *Syncer) buildTorrentExportSQL(filterByHashes bool, includeLegacyTorrent
 	tcJoinSQL := `LEFT JOIN LATERAL (
 	SELECT tc0.content_type, tc0.content_source, tc0.content_id, tc0.video_resolution,
 	       tc0.video_source, tc0.video_codec, tc0.video_3d, tc0.is_anime,
+	       tc0.episodes, tc0.release_group,
 	       tc0.published_at, tc0.seeders, tc0.leechers
 	FROM torrent_contents tc0
 	WHERE tc0.info_hash = torrents.info_hash
@@ -501,6 +679,7 @@ func (s *Syncer) buildTorrentExportSQL(filterByHashes bool, includeLegacyTorrent
 	SELECT DISTINCT ON (tc0.info_hash)
 	       tc0.info_hash, tc0.content_type, tc0.content_source, tc0.content_id,
 	       tc0.video_resolution, tc0.video_source, tc0.video_codec, tc0.video_3d, tc0.is_anime,
+	       tc0.episodes, tc0.release_group,
 	       tc0.published_at, tc0.seeders, tc0.leechers
 	FROM torrent_contents tc0
 	ORDER BY tc0.info_hash, (tc0.content_id IS NOT NULL) DESC, tc0.updated_at DESC
@@ -532,9 +711,13 @@ func (s *Syncer) buildTorrentExportSQL(filterByHashes bool, includeLegacyTorrent
 	COALESCE(tc.video_3d, '') AS video_3d,
 	COALESCE(tc.is_anime, false) AS is_anime,
 	COALESCE(EXTRACT(EPOCH FROM COALESCE(tc.published_at, torrents.created_at))::bigint, 0) AS published_epoch,
-	COALESCE(tc.seeders, -1) AS seeders,
-	COALESCE(tc.leechers, -1) AS leechers,
+	COALESCE(tts_tracker.seeders, tc.seeders, -1) AS seeders,
+	COALESCE(tts_tracker.leechers, tc.leechers, -1) AS leechers,
 	COALESCE(c.release_year, 0) AS release_year,
+	COALESCE(tc.episodes::text, '') AS episodes_json,
+	COALESCE(tc.release_group, '') AS release_group,
+	(tts_tracker.info_hash IS NOT NULL) AS seeders_authoritative,
+	COALESCE(EXTRACT(EPOCH FROM tts_tracker.updated_at)::bigint, 0) AS tracker_checked_at,
 	%s AS file_paths,
 	%s AS file_sizes,
 	%s AS file_exts,
@@ -543,6 +726,8 @@ func (s *Syncer) buildTorrentExportSQL(filterByHashes bool, includeLegacyTorrent
 	(%s) AS payload_exp
 FROM torrents
 %s
+LEFT JOIN torrents_torrent_sources tts_tracker
+	ON tts_tracker.info_hash = torrents.info_hash AND tts_tracker.source = 'tracker'
 LEFT JOIN content c
 	ON c.type = tc.content_type AND c.source = tc.content_source AND c.id = tc.content_id
 LEFT JOIN torrent_file_bundles fb
@@ -553,52 +738,62 @@ LEFT JOIN torrent_file_bundles fb
 }
 
 type exportedTorrentRow struct {
-	infoHash      []byte
-	infoHashV2    []byte
-	doc           BuildDocLine
-	baseOK        bool
-	pubOK         bool
-	payloadExp    uint32
-	isPrivate     bool
-	hasContentRef bool
-	filePaths     []string
-	seeders       int32
-	leechers      int32
-	checkedMin    uint32
+	infoHash             []byte
+	infoHashV2           []byte
+	doc                  BuildDocLine
+	baseOK               bool
+	pubOK                bool
+	payloadExp           uint32
+	isPrivate            bool
+	hasContentRef        bool
+	contentTypeStr       string
+	contentSource        string
+	contentID            string
+	filePaths            []string
+	seeders              int32
+	leechers             int32
+	seedersAuthoritative bool
+	trackerCheckedAt     uint32
+	checkedMin           uint32
 }
 
 func scanExportedRow(rows pgx.Rows, entityMap map[catalogDigest]uint32) (exportedTorrentRow, error) {
 	var (
-		ih             []byte
-		ihv2           []byte
-		name           string
-		sizeBytes      int64
-		isPrivate      bool
-		createdEpoch   int64
-		contentType    string
-		contentSource  string
-		contentID      string
-		videoRes       string
-		videoSrc       string
-		videoCodec     string
-		video3D        string
-		isAnime        bool
-		publishedEpoch int64
-		seeders        int32
-		leechers       int32
-		releaseYear    int32
-		rawFilePaths   []*string
-		rawFileSizes   []*int64
-		rawFileExts    []*string
-		baseOK         bool
-		pubOK          bool
-		payloadExp     int64
+		ih               []byte
+		ihv2             []byte
+		name             string
+		sizeBytes        int64
+		isPrivate        bool
+		createdEpoch     int64
+		contentType      string
+		contentSource    string
+		contentID        string
+		videoRes         string
+		videoSrc         string
+		videoCodec       string
+		video3D          string
+		isAnime          bool
+		publishedEpoch   int64
+		seeders          int32
+		leechers         int32
+		releaseYear      int32
+		episodesJSON     string
+		releaseGroup     string
+		seedersAuth      bool
+		trackerCheckedEp int64
+		rawFilePaths     []*string
+		rawFileSizes     []*int64
+		rawFileExts      []*string
+		baseOK           bool
+		pubOK            bool
+		payloadExp       int64
 	)
 	if err := rows.Scan(
 		&ih, &ihv2, &name, &sizeBytes, &isPrivate, &createdEpoch,
 		&contentType, &contentSource, &contentID, &videoRes,
 		&videoSrc, &videoCodec, &video3D, &isAnime,
 		&publishedEpoch, &seeders, &leechers, &releaseYear,
+		&episodesJSON, &releaseGroup, &seedersAuth, &trackerCheckedEp,
 		&rawFilePaths, &rawFileSizes, &rawFileExts,
 		&baseOK, &pubOK, &payloadExp,
 	); err != nil {
@@ -652,7 +847,7 @@ func scanExportedRow(rows pgx.Rows, entityMap map[catalogDigest]uint32) (exporte
 	if sizeBytes > 0 {
 		sz = uint64(sizeBytes)
 	}
-	var pubEp, crEp, payEp uint32
+	var pubEp, crEp, payEp, trackerCheckedAt uint32
 	if publishedEpoch > 0 {
 		pubEp = uint32(publishedEpoch)
 	}
@@ -662,48 +857,69 @@ func scanExportedRow(rows pgx.Rows, entityMap map[catalogDigest]uint32) (exporte
 	if payloadExp > 0 {
 		payEp = uint32(payloadExp)
 	}
+	if seedersAuth && trackerCheckedEp > 0 {
+		trackerCheckedAt = uint32(trackerCheckedEp)
+	}
+	var checkedMin uint32
+	if trackerCheckedAt > 0 {
+		checkedMin = trackerCheckedAt / 60
+	}
+	epClean := strings.TrimSpace(episodesJSON)
+	if epClean == "{}" {
+		epClean = ""
+	}
+	rgClean := strings.TrimSpace(releaseGroup)
 
 	doc := BuildDocLine{
-		Kind:                "doc",
-		InfoHashV1:          v1Hex,
-		InfoHashV2:          v2Hex,
-		Name:                name,
-		SizeBytes:           sz,
-		ContentType:         ContentTypeToCode(contentType),
-		EntityID:            eid,
-		Year:                yr,
-		PublishedEpoch:      pubEp,
-		CreatedEpoch:        crEp,
-		Resolution:          ResolutionToCode(videoRes),
-		IsAnime:             isAnime,
-		Is3D:                Video3DToCode(video3D) != 0,
-		Video3D:             Video3DToCode(video3D),
-		VideoSource:         VideoSourceToCode(videoSrc),
-		VideoCodec:          VideoCodecToCode(videoCodec),
-		Files:               files,
-		IsPrivate:           isPrivate,
-		Excluded:            !baseOK && !isPrivate,
-		AuthoritativePolicy: true,
-		PubApproved:         baseOK && pubOK,
-		PayloadExpiresEpoch: payEp,
-		Seeders:             seeders,
-		Leechers:            leechers,
-		CheckedEpochMin:     uint32(time.Now().Unix() / 60),
+		Kind:                 "doc",
+		InfoHashV1:           v1Hex,
+		InfoHashV2:           v2Hex,
+		Name:                 name,
+		SizeBytes:            sz,
+		ContentType:          ContentTypeToCode(contentType),
+		EntityID:             eid,
+		Year:                 yr,
+		PublishedEpoch:       pubEp,
+		CreatedEpoch:         crEp,
+		Resolution:           ResolutionToCode(videoRes),
+		IsAnime:              isAnime,
+		Is3D:                 Video3DToCode(video3D) != 0,
+		Video3D:              Video3DToCode(video3D),
+		VideoSource:          VideoSourceToCode(videoSrc),
+		VideoCodec:           VideoCodecToCode(videoCodec),
+		Files:                files,
+		IsPrivate:            isPrivate,
+		Excluded:             !baseOK && !isPrivate,
+		AuthoritativePolicy:  true,
+		PubApproved:          baseOK && pubOK,
+		PayloadExpiresEpoch:  payEp,
+		Seeders:              seeders,
+		Leechers:             leechers,
+		CheckedEpochMin:      checkedMin,
+		EpisodesJson:         epClean,
+		ReleaseGroup:         rgClean,
+		SeedersAuthoritative: seedersAuth,
+		TrackerCheckedAt:     trackerCheckedAt,
 	}
 
 	return exportedTorrentRow{
-		infoHash:      ih,
-		infoHashV2:    ihv2,
-		doc:           doc,
-		baseOK:        baseOK,
-		pubOK:         pubOK,
-		payloadExp:    payEp,
-		isPrivate:     isPrivate,
-		hasContentRef: contentType != "" && contentSource != "" && contentID != "",
-		filePaths:     filePaths,
-		seeders:       seeders,
-		leechers:      leechers,
-		checkedMin:    doc.CheckedEpochMin,
+		infoHash:             ih,
+		infoHashV2:           ihv2,
+		doc:                  doc,
+		baseOK:               baseOK,
+		pubOK:                pubOK,
+		payloadExp:           payEp,
+		isPrivate:            isPrivate,
+		hasContentRef:        contentType != "" && contentSource != "" && contentID != "",
+		contentTypeStr:       contentType,
+		contentSource:        contentSource,
+		contentID:            contentID,
+		filePaths:            filePaths,
+		seeders:              seeders,
+		leechers:             leechers,
+		seedersAuthoritative: seedersAuth,
+		trackerCheckedAt:     trackerCheckedAt,
+		checkedMin:           checkedMin,
 	}, nil
 }
 
@@ -741,8 +957,9 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		s.metrics.RecordSync("incremental", "error")
 		return fmt.Errorf("dhtms sync: health check: %w", err)
 	}
-	if !s.bootstrapped || health.GenerationID == 0 || (s.policy.RequiresEnglishMainAudio() && health.GenerationID != s.lastGenerationID) {
-		_, err := s.fullBuildLocked(ctx)
+	if !s.bootstrapped || health.GenerationID == 0 || health.GenerationID != s.lastGenerationID {
+		policyChanged := !s.bootstrapped || health.GenerationID == 0 || s.policy.RequiresEnglishMainAudio() || health.GenerationID != s.lastGenerationID
+		_, _, err := s.fullBuildLocked(ctx, policyChanged)
 		return err
 	}
 	s.metrics.SetGeneration(health.GenerationID)
@@ -763,12 +980,12 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 				"previous", s.lastRegistrySig,
 				"current", curSig,
 			)
-			_, err := s.fullBuildLocked(ctx)
+			_, _, err := s.fullBuildLocked(ctx, true)
 			return err
 		}
 	}
 
-	catchingUp := s.policy.RequiresEnglishMainAudio() && s.client.awaitPolicyBuild.Load()
+	catchingUp := s.client.awaitPolicyBuild.Load()
 	if catchingUp && s.audioCatchupThrough < 0 {
 		// Fence outbox changes committed during the snapshot, without chasing
 		// unrelated new arrivals indefinitely. Exact seqs alone are deleted.
@@ -814,105 +1031,37 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	// When the governance lease is currently closed, drain all queued outbox
 	// batches before renewing the lease so pending revocations are guaranteed
 	// to apply before dh-tmsd resumes serving.
-	maxBatches := 1
-	if !health.LeaseActive || catchingUp {
-		maxBatches = 32
+	morePending, err := s.drainOutboxLocked(ctx, &nextLSN, !health.LeaseActive || catchingUp, catchingUp, markRebuild)
+	if err != nil {
+		return err
 	}
-	for batch := 0; batch < maxBatches; batch++ {
-		query := "SELECT seq,op,info_hash FROM dhtms_outbox"
-		args := []any{outboxBatchLimit}
-		if catchingUp {
-			query += " WHERE seq <= $2"
-			args = append(args, s.audioCatchupThrough)
-		}
-		rows, err := s.pool.Query(ctx, query+" ORDER BY seq LIMIT $1", args...)
-		if err != nil {
-			s.metrics.RecordSync("incremental", "error")
-			return fmt.Errorf("dhtms sync: query dhtms_outbox: %w", err)
-		}
-
-		changes := make(map[string]*outboxChangeFlags)
-		var seqs []int64
-		catalogDirty := false
-		for rows.Next() {
-			var seq int64
-			var op string
-			var ih []byte
-			if err := rows.Scan(&seq, &op, &ih); err != nil {
-				rows.Close()
-				s.metrics.RecordSync("incremental", "error")
-				return fmt.Errorf("dhtms sync: scan dhtms_outbox: %w", err)
-			}
-			seqs = append(seqs, seq)
-			if op == "catalog" {
-				catalogDirty = true
-				continue
-			}
-			hexHash := hex.EncodeToString(ih)
-			f := changes[hexHash]
-			if f == nil {
-				f = &outboxChangeFlags{rawHash: append([]byte(nil), ih...)}
-				changes[hexHash] = f
-			}
-			switch op {
-			case "delete":
-				f.deleted = true
-			case "upsert":
-				f.upsert = true
-				f.policy = true
-				f.meta = true
-			case "policy":
-				f.policy = true
-				f.policyTable = true
-			case "meta":
-				f.meta = true
-				f.policy = true // name or content_type change can affect adult/namepolicy visibility
-			case "swarm":
-				f.swarm = true
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			s.metrics.RecordSync("incremental", "error")
-			return fmt.Errorf("dhtms sync: iterate dhtms_outbox: %w", err)
-		}
-		rows.Close()
-
-		if len(seqs) == 0 {
-			break
-		}
-		if catalogDirty {
-			markRebuild()
-		}
-		if len(changes) > 0 {
-			if err := s.applyOutboxBatchLocked(ctx, changes, nextLSN); err != nil {
-				s.metrics.RecordSync("incremental", "error")
-				return err
-			}
-		}
-		s.lastLSN = nextLSN
-		if _, delErr := s.pool.Exec(ctx, `DELETE FROM dhtms_outbox WHERE seq = ANY($1::bigint[])`, seqs); delErr != nil {
-			s.logger.Warnw("delete processed dhtms_outbox rows failed", "count", len(seqs), "error", delErr)
-		}
-		s.metrics.AddOutboxApplied(len(seqs))
-		s.metrics.RecordSync("incremental", "ok")
-		nextLSN++
-
-		if len(seqs) < outboxBatchLimit {
-			break
-		}
-		if (!health.LeaseActive || catchingUp) && batch+1 == maxBatches {
-			// More outbox rows remain while the lease is closed: defer lease
-			// renewal until the next tick finishes draining.
-			return nil
-		}
+	if morePending {
+		return nil
 	}
 
 	if !catchingUp && s.pendingRebuild && time.Since(s.firstNewHashAt) >= s.cfg.RebuildDebounce {
-		if _, err := s.fullBuildLocked(ctx); err != nil {
+		_, postLeaseExpired, err := s.fullBuildLocked(ctx, false)
+		if err != nil {
 			return err
 		}
-		return nil
+		if nextLSN <= s.lastLSN {
+			nextLSN = s.lastLSN + 1
+		}
+		catchingUp = s.client.awaitPolicyBuild.Load()
+		if catchingUp && s.audioCatchupThrough < 0 {
+			if err := s.pool.QueryRow(ctx, "SELECT COALESCE(max(seq),0) FROM dhtms_outbox").Scan(&s.audioCatchupThrough); err != nil {
+				return err
+			}
+		}
+		// Immediately drain any revocations or updates committed while the
+		// snapshot build was in flight instead of waiting for the next tick.
+		morePending, err := s.drainOutboxLocked(ctx, &nextLSN, postLeaseExpired || catchingUp, catchingUp, markRebuild)
+		if err != nil {
+			return err
+		}
+		if morePending {
+			return nil
+		}
 	}
 
 	if catchingUp {
@@ -950,6 +1099,278 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	}
 	s.metrics.RecordSync("lease", "ok")
 	return nil
+}
+
+func (s *Syncer) drainOutboxLocked(
+	ctx context.Context,
+	nextLSN *uint64,
+	drainMultiBatch bool,
+	catchingUp bool,
+	markRebuild func(),
+) (bool, error) {
+	maxBatches := 1
+	if drainMultiBatch {
+		maxBatches = 32
+	}
+	for batch := 0; batch < maxBatches; batch++ {
+		query := "SELECT seq,op,info_hash FROM dhtms_outbox"
+		args := []any{outboxBatchLimit}
+		if catchingUp {
+			query += " WHERE seq <= $2"
+			args = append(args, s.audioCatchupThrough)
+		}
+		rows, err := s.pool.Query(ctx, query+" ORDER BY seq LIMIT $1", args...)
+		if err != nil {
+			s.metrics.RecordSync("incremental", "error")
+			return false, fmt.Errorf("dhtms sync: query dhtms_outbox: %w", err)
+		}
+
+		changes := make(map[string]*outboxChangeFlags)
+		var seqs []int64
+		catalogDirty := false
+		catalogDelete := false
+		for rows.Next() {
+			var seq int64
+			var op string
+			var ih []byte
+			if err := rows.Scan(&seq, &op, &ih); err != nil {
+				rows.Close()
+				s.metrics.RecordSync("incremental", "error")
+				return false, fmt.Errorf("dhtms sync: scan dhtms_outbox: %w", err)
+			}
+			seqs = append(seqs, seq)
+			if op == "catalog" {
+				catalogDirty = true
+				continue
+			}
+			if op == "catalog_delete" {
+				catalogDelete = true
+				continue
+			}
+			hexHash := hex.EncodeToString(ih)
+			f := changes[hexHash]
+			if f == nil {
+				f = &outboxChangeFlags{rawHash: append([]byte(nil), ih...)}
+				changes[hexHash] = f
+			}
+			switch op {
+			case "delete":
+				f.deleted = true
+			case "upsert":
+				f.upsert = true
+				f.policy = true
+				f.meta = true
+			case "policy":
+				f.policy = true
+				f.policyTable = true
+			case "meta":
+				f.meta = true
+				f.policy = true // name or content_type change can affect adult/namepolicy visibility
+			case "swarm":
+				f.swarm = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			s.metrics.RecordSync("incremental", "error")
+			return false, fmt.Errorf("dhtms sync: iterate dhtms_outbox: %w", err)
+		}
+		rows.Close()
+
+		if len(seqs) == 0 {
+			break
+		}
+		if catalogDelete {
+			markRebuild()
+		}
+		if catalogDirty {
+			if err := s.syncCatalogDeltaLocked(ctx); err != nil {
+				if errors.Is(err, errCatalogUpsertUnsupported) {
+					markRebuild()
+				} else {
+					s.metrics.RecordSync("incremental", "error")
+					return false, err
+				}
+			}
+		}
+		if len(changes) > 0 {
+			if err := s.applyOutboxBatchLocked(ctx, changes, *nextLSN); err != nil {
+				s.metrics.RecordSync("incremental", "error")
+				return false, err
+			}
+		}
+		s.lastLSN = *nextLSN
+		for _, seq := range seqs {
+			if seq > s.lastSeenSeq {
+				s.lastSeenSeq = seq
+			}
+		}
+		if _, delErr := s.pool.Exec(ctx, `DELETE FROM dhtms_outbox WHERE seq = ANY($1::bigint[])`, seqs); delErr != nil {
+			s.logger.Warnw("delete processed dhtms_outbox rows failed", "count", len(seqs), "error", delErr)
+		}
+		s.metrics.AddOutboxApplied(len(seqs))
+		s.metrics.RecordSync("incremental", "ok")
+		*nextLSN++
+
+		if len(seqs) < outboxBatchLimit {
+			break
+		}
+		if drainMultiBatch && batch+1 == maxBatches {
+			// More outbox rows remain while the lease is closed: defer lease
+			// renewal until the next tick finishes draining.
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Syncer) pushCatalogRowLocked(
+	ctx context.Context,
+	ct, src, id, title, origTitle string,
+	year int32,
+	adult bool,
+	altsJSON string,
+) (uint32, error) {
+	var yr uint16
+	if year > 0 && year <= 65535 {
+		yr = uint16(year)
+	}
+	var alts []AltIdentifier
+	if altsJSON != "" && altsJSON != "[]" {
+		_ = json.Unmarshal([]byte(altsJSON), &alts)
+	}
+	resp, err := s.client.CatalogUpsert(ctx, CatalogUpsertRequest{
+		ContentType:    ContentTypeToCode(ct),
+		Source:         src,
+		ID:             id,
+		Title:          title,
+		OriginalTitle:  origTitle,
+		ReleaseYear:    yr,
+		Adult:          adult,
+		AltIdentifiers: alts,
+	})
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return 0, errCatalogUpsertUnsupported
+		}
+		return 0, fmt.Errorf("dhtms sync: catalog upsert (%s/%s/%s): %w", ct, src, id, err)
+	}
+	if resp.EntityID != 0 {
+		s.catalogEntity[makeCatalogDigest(ct, src, id)] = resp.EntityID
+	}
+	return resp.EntityID, nil
+}
+
+func (s *Syncer) syncCatalogDeltaLocked(ctx context.Context) error {
+	var nowPG time.Time
+	if err := s.pool.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&nowPG); err != nil {
+		return fmt.Errorf("dhtms sync: read catalog sync clock: %w", err)
+	}
+	var since time.Time
+	if !s.lastCatalogSyncAt.IsZero() {
+		since = s.lastCatalogSyncAt.Add(-10 * time.Second)
+	}
+	rows, err := s.pool.Query(ctx, `WITH changed AS (
+	SELECT type, source, id
+	FROM content
+	WHERE updated_at >= $1
+	UNION
+	SELECT ca.content_type AS type, ca.content_source AS source, ca.content_id AS id
+	FROM content_attributes ca
+	WHERE ca.key = 'id' AND ca.updated_at >= $1
+)
+SELECT
+	c.type,
+	c.source,
+	c.id,
+	c.title,
+	COALESCE(c.original_title, ''),
+	COALESCE(c.release_year, 0),
+	COALESCE(c.adult, false),
+	COALESCE((
+		SELECT jsonb_agg(jsonb_build_object('source', ca.source, 'id', ca.value))
+		FROM content_attributes ca
+		WHERE ca.content_type = c.type
+		  AND ca.content_source = c.source
+		  AND ca.content_id = c.id
+		  AND ca.key = 'id'
+		  AND ca.value <> ''
+	), '[]'::jsonb)::text
+FROM changed ch
+JOIN content c
+  ON c.type = ch.type
+ AND c.source = ch.source
+ AND c.id = ch.id`, since)
+	if err != nil {
+		return fmt.Errorf("dhtms sync: query catalog delta: %w", err)
+	}
+	defer rows.Close()
+
+	type catRow struct {
+		ct, src, id, title, origTitle string
+		year                          int32
+		adult                         bool
+		altsJSON                      string
+	}
+	var pending []catRow
+	for rows.Next() {
+		var r catRow
+		if err := rows.Scan(&r.ct, &r.src, &r.id, &r.title, &r.origTitle, &r.year, &r.adult, &r.altsJSON); err != nil {
+			return fmt.Errorf("dhtms sync: scan catalog delta: %w", err)
+		}
+		pending = append(pending, r)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("dhtms sync: iterate catalog delta: %w", err)
+	}
+	rows.Close()
+
+	for _, r := range pending {
+		if _, err := s.pushCatalogRowLocked(ctx, r.ct, r.src, r.id, r.title, r.origTitle, r.year, r.adult, r.altsJSON); err != nil {
+			return err
+		}
+	}
+	s.lastCatalogSyncAt = nowPG
+	return nil
+}
+
+func (s *Syncer) upsertCatalogEntityLocked(ctx context.Context, ct, src, id string) (uint32, error) {
+	if ct == "" || src == "" || id == "" {
+		return 0, nil
+	}
+	k := makeCatalogDigest(ct, src, id)
+	if eid, ok := s.catalogEntity[k]; ok && eid != 0 {
+		return eid, nil
+	}
+	var (
+		title, origTitle, altsJSON string
+		year                       int32
+		adult                      bool
+	)
+	err := s.pool.QueryRow(ctx, `SELECT
+	c.title,
+	COALESCE(c.original_title, ''),
+	COALESCE(c.release_year, 0),
+	COALESCE(c.adult, false),
+	COALESCE((
+		SELECT jsonb_agg(jsonb_build_object('source', ca.source, 'id', ca.value))
+		FROM content_attributes ca
+		WHERE ca.content_type = c.type
+		  AND ca.content_source = c.source
+		  AND ca.content_id = c.id
+		  AND ca.key = 'id'
+		  AND ca.value <> ''
+	), '[]'::jsonb)::text
+FROM content c
+WHERE c.type = $1 AND c.source = $2 AND c.id = $3`, ct, src, id).
+		Scan(&title, &origTitle, &year, &adult, &altsJSON)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("dhtms sync: query content entity (%s/%s/%s): %w", ct, src, id, err)
+	}
+	return s.pushCatalogRowLocked(ctx, ct, src, id, title, origTitle, year, adult, altsJSON)
 }
 
 func (s *Syncer) applyOutboxBatchLocked(
@@ -1040,6 +1461,7 @@ func (s *Syncer) applyOutboxBatchLocked(
 			s.firstNewHashAt = time.Now()
 		}
 	}
+	catalogUpsertUnsupported := false
 	nowUnix := uint32(time.Now().Unix())
 
 	for hexHash, hl := range lookups {
@@ -1061,9 +1483,21 @@ func (s *Syncer) applyOutboxBatchLocked(
 		}
 
 		if rec.hasContentRef && rec.doc.EntityID == 0 {
-			// A new content catalog row was linked after the last generation build;
-			// schedule a debounced rebuild so catalog/entity_id mappings stay current.
-			markRebuild()
+			if catalogUpsertUnsupported {
+				markRebuild()
+			} else {
+				eid, catErr := s.upsertCatalogEntityLocked(ctx, rec.contentTypeStr, rec.contentSource, rec.contentID)
+				if catErr != nil {
+					if errors.Is(catErr, errCatalogUpsertUnsupported) {
+						catalogUpsertUnsupported = true
+						markRebuild()
+					} else {
+						return catErr
+					}
+				} else if eid > 0 {
+					rec.doc.EntityID = eid
+				}
+			}
 		}
 		if !hl.Found || hl.DocID == nil {
 			if !s.shouldIndexNewRecord(rec, nowUnix) {
@@ -1077,24 +1511,28 @@ func (s *Syncer) applyOutboxBatchLocked(
 			}
 			seenNew[canonicalKey] = struct{}{}
 			newL0Items = append(newL0Items, L0UpsertItem{
-				InfoHashV1:     rec.doc.InfoHashV1,
-				InfoHashV2:     rec.doc.InfoHashV2,
-				Name:           rec.doc.Name,
-				SizeBytes:      rec.doc.SizeBytes,
-				ContentType:    rec.doc.ContentType,
-				Resolution:     rec.doc.Resolution,
-				IsAnime:        rec.doc.IsAnime,
-				Is3D:           rec.doc.Is3D,
-				Video3D:        rec.doc.Video3D,
-				VideoSource:    rec.doc.VideoSource,
-				VideoCodec:     rec.doc.VideoCodec,
-				EntityID:       rec.doc.EntityID,
-				Year:           rec.doc.Year,
-				PublishedEpoch: rec.doc.PublishedEpoch,
-				CreatedEpoch:   rec.doc.CreatedEpoch,
-				FilesCount:     uint32(len(rec.doc.Files)),
-				FilePaths:      rec.filePaths,
-				Files:          rec.doc.Files,
+				InfoHashV1:           rec.doc.InfoHashV1,
+				InfoHashV2:           rec.doc.InfoHashV2,
+				Name:                 rec.doc.Name,
+				SizeBytes:            rec.doc.SizeBytes,
+				ContentType:          rec.doc.ContentType,
+				Resolution:           rec.doc.Resolution,
+				IsAnime:              rec.doc.IsAnime,
+				Is3D:                 rec.doc.Is3D,
+				Video3D:              rec.doc.Video3D,
+				VideoSource:          rec.doc.VideoSource,
+				VideoCodec:           rec.doc.VideoCodec,
+				EntityID:             rec.doc.EntityID,
+				Year:                 rec.doc.Year,
+				PublishedEpoch:       rec.doc.PublishedEpoch,
+				CreatedEpoch:         rec.doc.CreatedEpoch,
+				FilesCount:           uint32(len(rec.doc.Files)),
+				FilePaths:            rec.filePaths,
+				Files:                rec.doc.Files,
+				EpisodesJson:         rec.doc.EpisodesJson,
+				ReleaseGroup:         rec.doc.ReleaseGroup,
+				SeedersAuthoritative: rec.seedersAuthoritative,
+				TrackerCheckedAt:     rec.trackerCheckedAt,
 			})
 			newRecords = append(newRecords, rec)
 			continue
@@ -1143,25 +1581,29 @@ func (s *Syncer) applyOutboxBatchLocked(
 		if f.meta {
 			idCopy := docID
 			l0Items = append(l0Items, L0UpsertItem{
-				DocID:          &idCopy,
-				InfoHashV1:     rec.doc.InfoHashV1,
-				InfoHashV2:     rec.doc.InfoHashV2,
-				Name:           rec.doc.Name,
-				SizeBytes:      rec.doc.SizeBytes,
-				ContentType:    rec.doc.ContentType,
-				Resolution:     rec.doc.Resolution,
-				IsAnime:        rec.doc.IsAnime,
-				Is3D:           rec.doc.Is3D,
-				Video3D:        rec.doc.Video3D,
-				VideoSource:    rec.doc.VideoSource,
-				VideoCodec:     rec.doc.VideoCodec,
-				EntityID:       rec.doc.EntityID,
-				Year:           rec.doc.Year,
-				PublishedEpoch: rec.doc.PublishedEpoch,
-				CreatedEpoch:   rec.doc.CreatedEpoch,
-				FilesCount:     uint32(len(rec.doc.Files)),
-				FilePaths:      rec.filePaths,
-				Files:          rec.doc.Files,
+				DocID:                &idCopy,
+				InfoHashV1:           rec.doc.InfoHashV1,
+				InfoHashV2:           rec.doc.InfoHashV2,
+				Name:                 rec.doc.Name,
+				SizeBytes:            rec.doc.SizeBytes,
+				ContentType:          rec.doc.ContentType,
+				Resolution:           rec.doc.Resolution,
+				IsAnime:              rec.doc.IsAnime,
+				Is3D:                 rec.doc.Is3D,
+				Video3D:              rec.doc.Video3D,
+				VideoSource:          rec.doc.VideoSource,
+				VideoCodec:           rec.doc.VideoCodec,
+				EntityID:             rec.doc.EntityID,
+				Year:                 rec.doc.Year,
+				PublishedEpoch:       rec.doc.PublishedEpoch,
+				CreatedEpoch:         rec.doc.CreatedEpoch,
+				FilesCount:           uint32(len(rec.doc.Files)),
+				FilePaths:            rec.filePaths,
+				Files:                rec.doc.Files,
+				EpisodesJson:         rec.doc.EpisodesJson,
+				ReleaseGroup:         rec.doc.ReleaseGroup,
+				SeedersAuthoritative: rec.seedersAuthoritative,
+				TrackerCheckedAt:     rec.trackerCheckedAt,
 			})
 		}
 
@@ -1175,12 +1617,16 @@ func (s *Syncer) applyOutboxBatchLocked(
 				v := uint32(rec.leechers)
 				lPtr = &v
 			}
-			if sPtr != nil || lPtr != nil {
+			if f.swarm || sPtr != nil || lPtr != nil || rec.seedersAuthoritative {
+				authCopy := rec.seedersAuthoritative
+				chkCopy := rec.trackerCheckedAt
 				swarmItems = append(swarmItems, SwarmUpdateItem{
-					DocID:           &docID,
-					Seeders:         sPtr,
-					Leechers:        lPtr,
-					CheckedEpochMin: rec.checkedMin,
+					DocID:                &docID,
+					Seeders:              sPtr,
+					Leechers:             lPtr,
+					CheckedEpochMin:      rec.checkedMin,
+					SeedersAuthoritative: &authCopy,
+					TrackerCheckedAt:     &chkCopy,
 				})
 			}
 		}
@@ -1251,12 +1697,16 @@ func (s *Syncer) applyOutboxBatchLocked(
 					v := uint32(rec.leechers)
 					lPtr = &v
 				}
-				if sPtr != nil || lPtr != nil {
+				if sPtr != nil || lPtr != nil || rec.seedersAuthoritative {
+					authCopy := rec.seedersAuthoritative
+					chkCopy := rec.trackerCheckedAt
 					swarmItems = append(swarmItems, SwarmUpdateItem{
-						DocID:           &idCopy,
-						Seeders:         sPtr,
-						Leechers:        lPtr,
-						CheckedEpochMin: rec.checkedMin,
+						DocID:                &idCopy,
+						Seeders:              sPtr,
+						Leechers:             lPtr,
+						CheckedEpochMin:      rec.checkedMin,
+						SeedersAuthoritative: &authCopy,
+						TrackerCheckedAt:     &chkCopy,
 					})
 				}
 			}

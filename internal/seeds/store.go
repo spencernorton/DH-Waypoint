@@ -25,10 +25,10 @@ type Store struct {
 	// prefixes instead of re-scanning them from the start of the index every
 	// cycle. Each cursor wraps cleanly back to empty when a pass exhausts its
 	// partition.
-	cursorMu         sync.Mutex
-	recheckCursorAt  time.Time
-	recheckCursorH   []byte
-	neverCursorH     []byte
+	cursorMu            sync.Mutex
+	recheckCursorAt     time.Time
+	recheckCursorH      []byte
+	neverCursorH        []byte
 	payloadTableMu      sync.Mutex
 	payloadTableChecked bool
 	hasPayloadTable     bool
@@ -126,11 +126,61 @@ limit $2::bigint`
 	return hashes, lastAt, lastHash, rawCount, nil
 }
 
+// queryFreshNeverChecked selects up to limit never-checked public movie/TV
+// torrents created in the last 48 hours, newest first, so newly crawled
+// releases get authoritative tracker seeder counts ahead of the linear
+// hash-order backlog.
+func (s *Store) queryFreshNeverChecked(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	limit int,
+	seen map[string]struct{},
+) (hashes [][]byte, err error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	adm, admArgs := s.selectionAdmissionAt(2)
+	sql := `
+select t.info_hash
+from torrents t
+where t.created_at >= now() - interval '48 hours'
+  and not exists (select 1 from torrent_tracker_seeds s where s.info_hash = t.info_hash)
+  and exists (
+    select 1 from torrent_contents c
+    where c.info_hash = t.info_hash
+      and c.content_type in ('movie', 'tv_show')
+  )
+  AND ` + adm + `
+order by t.created_at desc, t.info_hash desc
+limit $1::bigint`
+	rows, qErr := pool.Query(ctx, sql, append([]any{limit}, admArgs...)...)
+	if qErr != nil {
+		return nil, qErr
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var h []byte
+		if scanErr := rows.Scan(&h); scanErr != nil {
+			return nil, scanErr
+		}
+		if _, dup := seen[string(h)]; dup {
+			continue
+		}
+		seen[string(h)] = struct{}{}
+		hashes = append(hashes, h)
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return nil, rowsErr
+	}
+	return hashes, nil
+}
+
 func (s *Store) queryNeverChecked(
 	ctx context.Context,
 	pool *pgxpool.Pool,
 	limit int,
 	afterHash []byte,
+	exclude [][]byte,
 	seen map[string]struct{},
 ) (hashes [][]byte, lastHash []byte, rawCount int, err error) {
 	if limit <= 0 {
@@ -138,28 +188,28 @@ func (s *Store) queryNeverChecked(
 	}
 	var sql string
 	var args []any
+	nextParam := 2
+	where := `not exists (select 1 from torrent_tracker_seeds s where s.info_hash = t.info_hash)`
+	args = append(args, limit)
 	if len(afterHash) > 0 {
-		adm, admArgs := s.selectionAdmissionAt(3)
-		sql = `
-select t.info_hash
-from torrents t
-where t.info_hash > $2
-  and not exists (select 1 from torrent_tracker_seeds s where s.info_hash = t.info_hash)
-  AND ` + adm + `
-order by t.info_hash asc
-limit $1::bigint`
-		args = append([]any{limit, afterHash}, admArgs...)
-	} else {
-		adm, admArgs := s.selectionAdmissionAt(2)
-		sql = `
-select t.info_hash
-from torrents t
-where not exists (select 1 from torrent_tracker_seeds s where s.info_hash = t.info_hash)
-  AND ` + adm + `
-order by t.info_hash asc
-limit $1::bigint`
-		args = append([]any{limit}, admArgs...)
+		where = fmt.Sprintf(`t.info_hash > $%d and %s`, nextParam, where)
+		args = append(args, afterHash)
+		nextParam++
 	}
+	if len(exclude) > 0 {
+		where = fmt.Sprintf(`%s and not (t.info_hash = any($%d::bytea[]))`, where, nextParam)
+		args = append(args, exclude)
+		nextParam++
+	}
+	adm, admArgs := s.selectionAdmissionAt(nextParam)
+	sql = `
+select t.info_hash
+from torrents t
+where ` + where + `
+  AND ` + adm + `
+order by t.info_hash asc
+limit $1::bigint`
+	args = append(args, admArgs...)
 	rows, qErr := pool.Query(ctx, sql, args...)
 	if qErr != nil {
 		return nil, nil, 0, qErr
@@ -314,22 +364,38 @@ func (s *Store) SelectStale(ctx context.Context, minAge time.Duration, limit int
 	if neverLimit < 0 {
 		neverLimit = 0
 	}
+	var freshNever [][]byte
+	if neverLimit > 0 {
+		freshLimit := (neverLimit + 1) / 2
+		fGot, fErr := s.queryFreshNeverChecked(ctx, pool, freshLimit, seen)
+		if fErr != nil {
+			return nil, fmt.Errorf("seeds: select fresh never-checked: %w", fErr)
+		}
+		freshNever = fGot
+	}
+	linearNeverLimit := neverLimit - len(freshNever)
+	var excludeNever [][]byte
+	if len(priorityNever) > 0 || len(freshNever) > 0 {
+		excludeNever = make([][]byte, 0, len(priorityNever)+len(freshNever))
+		excludeNever = append(excludeNever, priorityNever...)
+		excludeNever = append(excludeNever, freshNever...)
+	}
 	var neverChecked [][]byte
 	nextNeverH := startNeverH
 
-	if neverLimit > 0 {
-		got, lastH, rawN, qErr := s.queryNeverChecked(ctx, pool, neverLimit, startNeverH, seen)
+	if linearNeverLimit > 0 {
+		got, lastH, rawN, qErr := s.queryNeverChecked(ctx, pool, linearNeverLimit, startNeverH, excludeNever, seen)
 		if qErr != nil {
 			return nil, fmt.Errorf("seeds: select never-checked: %w", qErr)
 		}
 		neverChecked = append(neverChecked, got...)
-		if rawN == neverLimit && len(lastH) > 0 {
+		if rawN == linearNeverLimit && len(lastH) > 0 {
 			nextNeverH = lastH
 		} else if len(startNeverH) > 0 {
 			// Exhausted the tail past the cursor; wrap cleanly to the start.
 			nextNeverH = nil
-			if rem := neverLimit - len(neverChecked); rem > 0 {
-				wrapGot, wH, wRaw, wErr := s.queryNeverChecked(ctx, pool, rem, nil, seen)
+			if rem := linearNeverLimit - len(neverChecked); rem > 0 {
+				wrapGot, wH, wRaw, wErr := s.queryNeverChecked(ctx, pool, rem, nil, excludeNever, seen)
 				if wErr != nil {
 					return nil, fmt.Errorf("seeds: select never-checked wrap: %w", wErr)
 				}
@@ -341,7 +407,7 @@ func (s *Store) SelectStale(ctx context.Context, minAge time.Duration, limit int
 		}
 	}
 
-	extraLimit := limit - len(priorityNever) - len(priorityRecheck) - len(rechecks) - len(neverChecked)
+	extraLimit := limit - len(priorityNever) - len(priorityRecheck) - len(rechecks) - len(freshNever) - len(neverChecked)
 	if extraLimit > 0 {
 		got, lastAt, lastH, rawN, qErr := s.queryRechecks(ctx, pool, minAge, extraLimit, nextRecheckAt, nextRecheckH, seen)
 		if qErr != nil {
@@ -379,10 +445,11 @@ func (s *Store) SelectStale(ctx context.Context, minAge time.Duration, limit int
 	}
 	s.cursorMu.Unlock()
 
-	// Preserve never-checked first, followed by oldest rechecks, with approved
-	// priority hashes leading each class.
-	out := make([][]byte, 0, len(priorityNever)+len(neverChecked)+len(priorityRecheck)+len(rechecks))
+	// Preserve never-checked first (priority approved, then fresh <48h movie/TV,
+	// then linear backlog), followed by oldest rechecks.
+	out := make([][]byte, 0, len(priorityNever)+len(freshNever)+len(neverChecked)+len(priorityRecheck)+len(rechecks))
 	out = append(out, priorityNever...)
+	out = append(out, freshNever...)
 	out = append(out, neverChecked...)
 	out = append(out, priorityRecheck...)
 	out = append(out, rechecks...)
@@ -483,7 +550,7 @@ where tc.info_hash = agg.info_hash
 func (s *Store) Persist(ctx context.Context, hashes [][]byte, outcomes map[string]*ScrapeOutcome) (upserted, cleared int, err error) {
 	err = s.withAdmission(ctx, hashes, true, func(tx pgx.Tx, allowed [][]byte) error {
 		var e error
-		upserted, cleared, e = persist(ctx, tx, allowed, outcomes)
+		upserted, cleared, e = persist(ctx, tx, allowed, outcomes, 0)
 		return e
 	})
 	if err != nil {
@@ -492,7 +559,7 @@ func (s *Store) Persist(ctx context.Context, hashes [][]byte, outcomes map[strin
 	return
 }
 
-func persist(ctx context.Context, tx pgx.Tx, hashes [][]byte, outcomes map[string]*ScrapeOutcome) (upserted, cleared int, err error) {
+func persist(ctx context.Context, tx pgx.Tx, hashes [][]byte, outcomes map[string]*ScrapeOutcome, configuredTrackers int) (upserted, cleared int, err error) {
 
 	const (
 		opUpsert = iota
@@ -503,23 +570,32 @@ func persist(ctx context.Context, tx pgx.Tx, hashes [][]byte, outcomes map[strin
 
 	for _, h := range hashes {
 		o := outcomes[string(h)]
+		trackerKnown := o != nil && o.TrackerKnown
+		if !trackerKnown && configuredTrackers > 0 {
+			responded := 0
+			if o != nil {
+				responded = o.RespondedTrackers
+			}
+			if !quorumMet(responded, configuredTrackers) {
+				// Below per-hash tracker quorum: preserve any existing ledger and
+				// tracker source row rather than wiping stored seeders based on a
+				// degraded subset or a failed chunk.
+				continue
+			}
+		}
 		var seeders, leechers, completed *int32
 		var best *string
-		trackerKnown := false
-		if o != nil {
-			trackerKnown = o.TrackerKnown
-			if o.TrackerKnown {
-				sv, lv, cv := o.Seeders, o.Leechers, o.Completed
-				seeders, leechers, completed = &sv, &lv, &cv
-				if o.BestTracker != "" {
-					bt := o.BestTracker
-					best = &bt
-				}
+		if trackerKnown {
+			sv, lv, cv := o.Seeders, o.Leechers, o.Completed
+			seeders, leechers, completed = &sv, &lv, &cv
+			if o.BestTracker != "" {
+				bt := o.BestTracker
+				best = &bt
 			}
 		}
 		batch.Queue(ledgerUpsertSQL, h, trackerKnown, seeders, leechers, completed, best)
 
-		if o != nil && o.TrackerKnown {
+		if trackerKnown {
 			batch.Queue(sourceUpsertSQL, h, o.Seeders, o.Leechers)
 			kinds = append(kinds, opUpsert)
 		} else {
@@ -528,10 +604,14 @@ func persist(ctx context.Context, tx pgx.Tx, hashes [][]byte, outcomes map[strin
 		}
 	}
 
+	if len(kinds) == 0 {
+		return 0, 0, nil
+	}
+
 	br := tx.SendBatch(ctx, batch)
 	defer br.Close()
 
-	for i := range hashes {
+	for i := range kinds {
 		if _, e := br.Exec(); e != nil { // ledger upsert
 			return upserted, cleared, fmt.Errorf("seeds: ledger upsert: %w", e)
 		}

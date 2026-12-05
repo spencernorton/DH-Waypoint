@@ -64,7 +64,7 @@ func New(c Config) (*Service, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return nil, errors.New("invalid_armiger_url")
 	}
-	if c.MinConfidence < 0 || c.MinConfidence > 1 || c.Concurrency < 1 || c.Concurrency > 16 || c.Timeout <= 0 || c.Timeout > time.Minute {
+	if c.MinConfidence < 0 || c.MinConfidence > 1 || c.Concurrency < 1 || c.Concurrency > 32 || c.Timeout <= 0 || c.Timeout > time.Minute {
 		return nil, errors.New("invalid_service_bounds")
 	}
 	id := v1.Identity{ID: "armiger-ultra", Version: "1.0.0", ModelVersion: "armiger-" + c.ArmigerVersion,

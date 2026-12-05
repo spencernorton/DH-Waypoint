@@ -1,10 +1,11 @@
 use crate::builder::{build_empty_generation, build_generation_from_ndjson, BuildFileInput};
 use arc_swap::ArcSwap;
-use dh_tms_core::CorePlane;
-use dh_tms_format::catalog::MmapContentCatalog;
+use dh_tms_core::{CorePlane, DocExtrasPlane, DocExtrasRow};
+use dh_tms_format::catalog::{ContentRecord, MmapContentCatalog};
 use dh_tms_format::{read_current_manifest, FormatError};
 use dh_tms_grammar::{
-    parse_release_name, tokenize_alnum, EpisodeSpec, CT_UNKNOWN, NUM_CONTENT_TYPES,
+    parse_json_episodes, parse_release_name, resolve_episodes, tokenize_alnum, EpisodeSpec,
+    CT_UNKNOWN, NUM_CONTENT_TYPES,
 };
 use dh_tms_hashdir::{encode_hex, parse_info_hash_hex, HashDir, InfoHash};
 use dh_tms_policy::{PolicyError, PolicyOp, PolicyPlane, PolicyTier, RevokeReason};
@@ -14,10 +15,11 @@ use dh_tms_search::{
     MAX_VIDEO_SOURCE,
 };
 use dh_tms_swarm::{SwarmError, SwarmPlane, SwarmUpdate};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::io::BufRead;
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -152,6 +154,44 @@ pub struct FileEntryResp {
     pub extension: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CatalogAltIdentifier {
+    pub source: String,
+    pub id: String,
+}
+
+#[derive(Default)]
+struct HydratedCatalogFields {
+    content_source: Option<String>,
+    content_id: Option<String>,
+    content_title: Option<String>,
+    alt_identifiers: Vec<CatalogAltIdentifier>,
+    year: u16,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CatalogUpsertRequest {
+    #[serde(default)]
+    pub content_type: u8,
+    pub source: String,
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub original_title: String,
+    #[serde(default, alias = "year")]
+    pub release_year: u16,
+    #[serde(default)]
+    pub adult: bool,
+    #[serde(default)]
+    pub alt_identifiers: Vec<CatalogAltIdentifier>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CatalogUpsertResponse {
+    pub ok: bool,
+    pub entity_id: u32,
+}
+
 #[derive(Debug, Serialize)]
 pub struct DocHit {
     pub doc_id: u32,
@@ -170,14 +210,28 @@ pub struct DocHit {
     pub video_source: u8,
     pub video_codec: u8,
     pub entity_id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alt_identifiers: Vec<CatalogAltIdentifier>,
     pub year: u16,
     pub published_epoch: u32,
     pub created_epoch: u32,
     pub files_count: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub episodes_json: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub seeders: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub leechers: Option<u32>,
+    pub seeders_authoritative: bool,
+    pub tracker_checked_at: u32,
     pub peak_seeders: u16,
     pub checked_epoch_min: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -453,6 +507,10 @@ pub struct SwarmUpdateItem {
     pub checked_epoch_min: u32,
     #[serde(default)]
     pub tracker_id: u8,
+    #[serde(default)]
+    pub seeders_authoritative: Option<bool>,
+    #[serde(default)]
+    pub tracker_checked_at: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -531,6 +589,14 @@ pub struct L0UpsertItem {
     pub file_paths: Vec<String>,
     #[serde(default)]
     pub files: Vec<BuildFileInput>,
+    #[serde(default)]
+    pub episodes_json: Option<String>,
+    #[serde(default)]
+    pub release_group: Option<String>,
+    #[serde(default)]
+    pub seeders_authoritative: bool,
+    #[serde(default)]
+    pub tracker_checked_at: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -549,14 +615,450 @@ pub struct L0UpsertResponse {
     pub doc_ids: Vec<u32>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct CatalogOverlayWalEntry {
+    entity_id: u32,
+    content_type: u8,
+    source: String,
+    id: String,
+    title: String,
+    original_title: String,
+    year: u16,
+    adult: bool,
+    alt_identifiers: Vec<(String, String)>,
+}
+
+/// In-memory L0 catalog overlay layered over an immutable `MmapContentCatalog`,
+/// assigning monotonic `entity_id`s above `mmap_catalog.len()` and persisting
+/// live upserts to a compact generation-scoped JSONL WAL.
+pub struct L0CatalogOverlay {
+    next_entity_id: u32,
+    by_id: HashMap<u32, ContentRecord>,
+    by_canonical: HashMap<(u8, String, String), u32>,
+    by_alt: HashMap<(u8, String, String), Vec<u32>>,
+    wal_path: PathBuf,
+}
+
+impl L0CatalogOverlay {
+    pub fn open(wal_path: PathBuf, min_next_entity_id: u32) -> Result<Self, DaemonError> {
+        let mut ov = Self {
+            next_entity_id: min_next_entity_id.max(1),
+            by_id: HashMap::new(),
+            by_canonical: HashMap::new(),
+            by_alt: HashMap::new(),
+            wal_path,
+        };
+        if ov.wal_path.exists() {
+            let f = File::open(&ov.wal_path)
+                .map_err(|e| DaemonError::Internal(format!("open catalog l0 wal: {e}")))?;
+            let file_len = f
+                .metadata()
+                .map_err(|e| DaemonError::Internal(format!("stat catalog l0 wal: {e}")))?
+                .len();
+            let mut rdr = BufReader::new(f);
+            let mut valid_offset: u64 = 0;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = match rdr.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                if !line.ends_with('\n') {
+                    // Partial trailing crash line without newline terminator.
+                    break;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    valid_offset = valid_offset.saturating_add(n as u64);
+                    continue;
+                }
+                let Ok(ent) = serde_json::from_str::<CatalogOverlayWalEntry>(trimmed) else {
+                    break; // ignore truncated/corrupt trailing crash line
+                };
+                let rec = ContentRecord {
+                    entity_id: ent.entity_id,
+                    content_type: ent.content_type,
+                    year: ent.year,
+                    adult: ent.adult,
+                    source: ent.source,
+                    id: ent.id,
+                    title: ent.title,
+                    original_title: ent.original_title,
+                    strict_title_hashes: Vec::new(),
+                    family_hashes: Vec::new(),
+                    alt_identifiers: ent.alt_identifiers,
+                };
+                ov.apply_mem(rec);
+                valid_offset = valid_offset.saturating_add(n as u64);
+            }
+            drop(rdr);
+            if valid_offset < file_len {
+                let trunc_f = OpenOptions::new()
+                    .write(true)
+                    .open(&ov.wal_path)
+                    .map_err(|e| DaemonError::Internal(format!("truncate catalog l0 wal: {e}")))?;
+                trunc_f
+                    .set_len(valid_offset)
+                    .map_err(|e| DaemonError::Internal(format!("set_len catalog l0 wal: {e}")))?;
+                trunc_f
+                    .sync_data()
+                    .map_err(|e| DaemonError::Internal(format!("sync catalog l0 wal: {e}")))?;
+            }
+        }
+        Ok(ov)
+    }
+
+    fn apply_mem(&mut self, rec: ContentRecord) {
+        let eid = rec.entity_id;
+        if eid >= self.next_entity_id {
+            self.next_entity_id = eid.saturating_add(1);
+        }
+        if let Some(old) = self.by_id.remove(&eid) {
+            self.by_canonical
+                .remove(&(old.content_type, old.source, old.id));
+            for (asrc, aval) in old.alt_identifiers {
+                if let Some(list) = self.by_alt.get_mut(&(old.content_type, asrc, aval)) {
+                    list.retain(|&id| id != eid);
+                }
+            }
+        }
+        self.by_canonical
+            .insert((rec.content_type, rec.source.clone(), rec.id.clone()), eid);
+        for (asrc, aval) in &rec.alt_identifiers {
+            let list = self
+                .by_alt
+                .entry((rec.content_type, asrc.clone(), aval.clone()))
+                .or_default();
+            if !list.contains(&eid) {
+                list.push(eid);
+            }
+        }
+        self.by_id.insert(eid, rec);
+    }
+
+    pub fn get_by_entity_id(&self, entity_id: u32) -> Option<ContentRecord> {
+        self.by_id.get(&entity_id).cloned()
+    }
+
+    pub fn contains_entity_id(&self, entity_id: u32) -> bool {
+        self.by_id.contains_key(&entity_id)
+    }
+
+    pub fn find_by_canonical(&self, ct: u8, source: &str, id: &str) -> Option<ContentRecord> {
+        if let Some(&eid) = self
+            .by_canonical
+            .get(&(ct, source.to_string(), id.to_string()))
+        {
+            return self.by_id.get(&eid).cloned();
+        }
+        if ct != 0 {
+            if let Some(&eid) = self
+                .by_canonical
+                .get(&(0, source.to_string(), id.to_string()))
+            {
+                return self.by_id.get(&eid).cloned();
+            }
+        } else {
+            for probe_ct in [1u8, 2u8] {
+                if let Some(&eid) =
+                    self.by_canonical
+                        .get(&(probe_ct, source.to_string(), id.to_string()))
+                {
+                    return self.by_id.get(&eid).cloned();
+                }
+            }
+            for rec in self.by_id.values() {
+                if rec.source == source && rec.id == id {
+                    return Some(rec.clone());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn find_by_alt_id(&self, ct: u8, attr_source: &str, attr_val: &str) -> Vec<ContentRecord> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_key = |probe_ct: u8| {
+            if let Some(ids) =
+                self.by_alt
+                    .get(&(probe_ct, attr_source.to_string(), attr_val.to_string()))
+            {
+                for &eid in ids {
+                    if seen.insert(eid) {
+                        if let Some(rec) = self.by_id.get(&eid) {
+                            out.push(rec.clone());
+                        }
+                    }
+                }
+            }
+        };
+        push_key(ct);
+        if ct != 0 {
+            push_key(0);
+        } else {
+            for probe_ct in [1u8, 2u8] {
+                push_key(probe_ct);
+            }
+            for ((_, s, v), ids) in &self.by_alt {
+                if s == attr_source && v == attr_val {
+                    for &eid in ids {
+                        if seen.insert(eid) {
+                            if let Some(rec) = self.by_id.get(&eid) {
+                                out.push(rec.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn upsert(&mut self, mut rec: ContentRecord) -> Result<u32, DaemonError> {
+        if rec.entity_id == 0 {
+            if let Some(&existing) =
+                self.by_canonical
+                    .get(&(rec.content_type, rec.source.clone(), rec.id.clone()))
+            {
+                rec.entity_id = existing;
+            } else {
+                let eid = self.next_entity_id.max(1);
+                self.next_entity_id = eid.saturating_add(1);
+                rec.entity_id = eid;
+            }
+        }
+        let ent = CatalogOverlayWalEntry {
+            entity_id: rec.entity_id,
+            content_type: rec.content_type,
+            source: rec.source.clone(),
+            id: rec.id.clone(),
+            title: rec.title.clone(),
+            original_title: rec.original_title.clone(),
+            year: rec.year,
+            adult: rec.adult,
+            alt_identifiers: rec.alt_identifiers.clone(),
+        };
+        let mut line =
+            serde_json::to_vec(&ent).map_err(|e| DaemonError::Internal(e.to_string()))?;
+        line.push(b'\n');
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.wal_path)
+            .map_err(|e| DaemonError::Internal(format!("open catalog l0 wal: {e}")))?;
+        f.write_all(&line)
+            .map_err(|e| DaemonError::Internal(format!("write catalog l0 wal: {e}")))?;
+        f.flush()
+            .map_err(|e| DaemonError::Internal(format!("flush catalog l0 wal: {e}")))?;
+        f.sync_data()
+            .map_err(|e| DaemonError::Internal(format!("sync catalog l0 wal: {e}")))?;
+        let eid = rec.entity_id;
+        self.apply_mem(rec);
+        Ok(eid)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SwarmAuthWalEntry {
+    doc_id: u32,
+    #[serde(default)]
+    clear: bool,
+    #[serde(default)]
+    seeders_authoritative: bool,
+    #[serde(default)]
+    tracker_checked_at: u32,
+}
+
+/// Durable generation-scoped JSONL WAL persisting live `(seeders_authoritative, tracker_checked_at)`
+/// overrides alongside `swarm.wal` so tracker authority survives daemon restarts.
+struct SwarmAuthOverlay {
+    entries: HashMap<u32, (bool, u32)>,
+    wal_path: PathBuf,
+}
+
+impl SwarmAuthOverlay {
+    fn open(wal_path: PathBuf) -> Result<Self, DaemonError> {
+        let mut ov = Self {
+            entries: HashMap::new(),
+            wal_path,
+        };
+        if ov.wal_path.exists() {
+            let f = File::open(&ov.wal_path)
+                .map_err(|e| DaemonError::Internal(format!("open swarm auth wal: {e}")))?;
+            let file_len = f
+                .metadata()
+                .map_err(|e| DaemonError::Internal(format!("stat swarm auth wal: {e}")))?
+                .len();
+            let mut rdr = BufReader::new(f);
+            let mut valid_offset: u64 = 0;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = match rdr.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                if !line.ends_with('\n') {
+                    break;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    valid_offset = valid_offset.saturating_add(n as u64);
+                    continue;
+                }
+                let Ok(ent) = serde_json::from_str::<SwarmAuthWalEntry>(trimmed) else {
+                    break;
+                };
+                if ent.clear {
+                    ov.entries.remove(&ent.doc_id);
+                } else {
+                    ov.entries.insert(
+                        ent.doc_id,
+                        (ent.seeders_authoritative, ent.tracker_checked_at),
+                    );
+                }
+                valid_offset = valid_offset.saturating_add(n as u64);
+            }
+            drop(rdr);
+            if valid_offset < file_len {
+                let trunc_f = OpenOptions::new()
+                    .write(true)
+                    .open(&ov.wal_path)
+                    .map_err(|e| DaemonError::Internal(format!("truncate swarm auth wal: {e}")))?;
+                trunc_f
+                    .set_len(valid_offset)
+                    .map_err(|e| DaemonError::Internal(format!("set_len swarm auth wal: {e}")))?;
+                trunc_f
+                    .sync_data()
+                    .map_err(|e| DaemonError::Internal(format!("sync swarm auth wal: {e}")))?;
+            }
+        }
+        Ok(ov)
+    }
+
+    fn get(&self, doc_id: u32) -> Option<(bool, u32)> {
+        self.entries.get(&doc_id).copied()
+    }
+
+    fn append_entries(&self, records: &[SwarmAuthWalEntry]) -> Result<(), DaemonError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut buf = Vec::with_capacity(records.len() * 64);
+        for rec in records {
+            let line = serde_json::to_vec(rec)
+                .map_err(|e| DaemonError::Internal(format!("encode swarm auth wal: {e}")))?;
+            buf.extend_from_slice(&line);
+            buf.push(b'\n');
+        }
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.wal_path)
+            .map_err(|e| DaemonError::Internal(format!("open swarm auth wal: {e}")))?;
+        f.write_all(&buf)
+            .map_err(|e| DaemonError::Internal(format!("write swarm auth wal: {e}")))?;
+        f.flush()
+            .map_err(|e| DaemonError::Internal(format!("flush swarm auth wal: {e}")))?;
+        f.sync_data()
+            .map_err(|e| DaemonError::Internal(format!("sync swarm auth wal: {e}")))?;
+        Ok(())
+    }
+
+    fn set_batch(&mut self, updates: &[(u32, bool, u32)]) -> Result<(), DaemonError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let records: Vec<SwarmAuthWalEntry> = updates
+            .iter()
+            .map(|&(doc_id, auth, checked_at)| SwarmAuthWalEntry {
+                doc_id,
+                clear: false,
+                seeders_authoritative: auth,
+                tracker_checked_at: checked_at,
+            })
+            .collect();
+        self.append_entries(&records)?;
+        for &(doc_id, auth, checked_at) in updates {
+            self.entries.insert(doc_id, (auth, checked_at));
+        }
+        Ok(())
+    }
+
+    fn clear_present(&mut self, doc_ids: &[u32]) -> Result<(), DaemonError> {
+        let mut records = Vec::new();
+        for &doc_id in doc_ids {
+            if self.entries.contains_key(&doc_id) {
+                records.push(SwarmAuthWalEntry {
+                    doc_id,
+                    clear: true,
+                    seeders_authoritative: false,
+                    tracker_checked_at: 0,
+                });
+            }
+        }
+        if records.is_empty() {
+            return Ok(());
+        }
+        self.append_entries(&records)?;
+        for rec in &records {
+            self.entries.remove(&rec.doc_id);
+        }
+        Ok(())
+    }
+
+    fn compact(&mut self) -> Result<(), DaemonError> {
+        if !self.wal_path.exists() && self.entries.is_empty() {
+            return Ok(());
+        }
+        let tmp_path = self.wal_path.with_extension("wal.tmp");
+        let mut buf = Vec::with_capacity(self.entries.len() * 64);
+        for (&doc_id, &(auth, checked_at)) in &self.entries {
+            let rec = SwarmAuthWalEntry {
+                doc_id,
+                clear: false,
+                seeders_authoritative: auth,
+                tracker_checked_at: checked_at,
+            };
+            let line = serde_json::to_vec(&rec)
+                .map_err(|e| DaemonError::Internal(format!("encode swarm auth wal: {e}")))?;
+            buf.extend_from_slice(&line);
+            buf.push(b'\n');
+        }
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .map_err(|e| DaemonError::Internal(format!("open swarm auth tmp wal: {e}")))?;
+        f.write_all(&buf)
+            .map_err(|e| DaemonError::Internal(format!("write swarm auth tmp wal: {e}")))?;
+        f.flush()
+            .map_err(|e| DaemonError::Internal(format!("flush swarm auth tmp wal: {e}")))?;
+        f.sync_data()
+            .map_err(|e| DaemonError::Internal(format!("sync swarm auth tmp wal: {e}")))?;
+        drop(f);
+        std::fs::rename(&tmp_path, &self.wal_path)
+            .map_err(|e| DaemonError::Internal(format!("rename swarm auth wal: {e}")))?;
+        Ok(())
+    }
+}
+
 pub struct DaemonEngine {
     pub generation_id: u64,
     pub core: CorePlane,
+    pub extras: Option<DocExtrasPlane>,
     pub hash_dir: HashDir,
     pub policy: PolicyPlane,
     pub swarm: SwarmPlane,
     pub catalog: MmapContentCatalog,
+    pub l0_catalog: RwLock<L0CatalogOverlay>,
     pub search: CustomSearchPlane,
+    swarm_auth_overrides: RwLock<SwarmAuthOverlay>,
     pub allow_clock_override: bool,
 }
 
@@ -584,6 +1086,7 @@ impl DaemonEngine {
         }
 
         let core = CorePlane::open(&gen_dir, Some(gid))?;
+        let extras = DocExtrasPlane::open_optional(&gen_dir, Some(gid), core.num_docs)?;
         let hash_dir = HashDir::open(&gen_dir, Some(gid))?;
         let policy = PolicyPlane::open(
             &gen_dir,
@@ -595,18 +1098,45 @@ impl DaemonEngine {
         )?;
         let swarm = SwarmPlane::open(&gen_wal_dir, &gen_wal_dir.join("swarm.wal"), Some(gid))?;
         let catalog = MmapContentCatalog::open(&gen_dir.join("catalog.bin"), Some(gid))?;
+        let l0_catalog =
+            L0CatalogOverlay::open(gen_wal_dir.join("catalog_l0.wal"), catalog.len() as u32)?;
         let search = CustomSearchPlane::open(&gen_dir, &gen_wal_dir.join("l0.wal"), Some(gid))?;
+        let swarm_auth_overrides = SwarmAuthOverlay::open(gen_wal_dir.join("swarm_auth.wal"))?;
 
-        Ok(Self {
+        let eng = Self {
             generation_id: gid,
             core,
+            extras,
             hash_dir,
             policy,
             swarm,
             catalog,
+            l0_catalog: RwLock::new(l0_catalog),
             search,
+            swarm_auth_overrides: RwLock::new(swarm_auth_overrides),
             allow_clock_override: false,
-        })
+        };
+
+        // Re-inject catalog title / original_title search terms (weight 1200) for any
+        // replayed L0 docs linked to a catalog entity so restart parity matches live upserts.
+        for (doc_id, entity_id) in eng.search.l0.doc_entities() {
+            if let Some(rec) = eng.get_by_entity_id(entity_id)? {
+                let mut extra_terms: Vec<(u64, u16)> = Vec::new();
+                for t in tokenize_alnum(&rec.title) {
+                    extra_terms.push((term_hash(&t, eng.search.term_seed), 1200));
+                }
+                if !rec.original_title.is_empty() {
+                    for t in tokenize_alnum(&rec.original_title) {
+                        extra_terms.push((term_hash(&t, eng.search.term_seed), 1200));
+                    }
+                }
+                if !extra_terms.is_empty() {
+                    eng.search.l0.add_extra_terms_mem(doc_id, &extra_terms);
+                }
+            }
+        }
+
+        Ok(eng)
     }
 
     pub fn health(&self) -> HealthResponse {
@@ -722,6 +1252,135 @@ impl DaemonEngine {
             .ok_or_else(|| DaemonError::BadRequest("info_hash not found in generation".into()))
     }
 
+    pub fn get_by_entity_id(&self, entity_id: u32) -> Result<Option<ContentRecord>, DaemonError> {
+        if entity_id == 0 {
+            return Ok(None);
+        }
+        if let Some(rec) = self.l0_catalog.read().get_by_entity_id(entity_id) {
+            return Ok(Some(rec));
+        }
+        Ok(self.catalog.get_by_entity_id(entity_id)?)
+    }
+
+    pub fn find_by_canonical(
+        &self,
+        ct: u8,
+        source: &str,
+        id: &str,
+    ) -> Result<Option<ContentRecord>, DaemonError> {
+        if let Some(rec) = self.l0_catalog.read().find_by_canonical(ct, source, id) {
+            return Ok(Some(rec));
+        }
+        if let Some(rec) = self.catalog.find_by_key(ct, source, id)? {
+            if let Some(ov) = self.l0_catalog.read().get_by_entity_id(rec.entity_id) {
+                return Ok(Some(ov));
+            }
+            return Ok(Some(rec));
+        }
+        Ok(None)
+    }
+
+    pub fn find_by_alt_id(
+        &self,
+        ct: u8,
+        attr_source: &str,
+        attr_val: &str,
+    ) -> Result<Vec<ContentRecord>, DaemonError> {
+        let l0 = self.l0_catalog.read();
+        let mut out = l0.find_by_alt_id(ct, attr_source, attr_val);
+        let mut seen: HashSet<u32> = out.iter().map(|r| r.entity_id).collect();
+        for rec in self.catalog.find_by_alt_id(ct, attr_source, attr_val)? {
+            if seen.contains(&rec.entity_id) || l0.contains_entity_id(rec.entity_id) {
+                continue;
+            }
+            seen.insert(rec.entity_id);
+            out.push(rec);
+        }
+        Ok(out)
+    }
+
+    pub fn handle_catalog_upsert(
+        &self,
+        req: CatalogUpsertRequest,
+    ) -> Result<CatalogUpsertResponse, DaemonError> {
+        let source = req.source.trim().to_string();
+        let id = req.id.trim().to_string();
+        if source.is_empty() || id.is_empty() {
+            return Err(DaemonError::BadRequest(
+                "catalog upsert requires non-empty source and id".into(),
+            ));
+        }
+        let mut existing_eid = self
+            .catalog
+            .find_by_key(req.content_type, &source, &id)?
+            .map(|r| r.entity_id)
+            .unwrap_or(0);
+        if existing_eid == 0 && req.content_type == 0 {
+            for probe_ct in [1u8, 2u8] {
+                if let Some(r) = self.catalog.find_by_key(probe_ct, &source, &id)? {
+                    existing_eid = r.entity_id;
+                    break;
+                }
+            }
+        }
+        let alt_identifiers: Vec<(String, String)> = req
+            .alt_identifiers
+            .into_iter()
+            .filter_map(|a| {
+                let s = a.source.trim().to_string();
+                let v = a.id.trim().to_string();
+                if s.is_empty() || v.is_empty() {
+                    None
+                } else {
+                    Some((s, v))
+                }
+            })
+            .collect();
+        let rec = ContentRecord {
+            entity_id: existing_eid,
+            content_type: req.content_type,
+            year: req.release_year,
+            adult: req.adult,
+            source,
+            id,
+            title: req.title,
+            original_title: req.original_title,
+            strict_title_hashes: Vec::new(),
+            family_hashes: Vec::new(),
+            alt_identifiers,
+        };
+        let entity_id = self.l0_catalog.write().upsert(rec)?;
+        Ok(CatalogUpsertResponse {
+            ok: true,
+            entity_id,
+        })
+    }
+
+    fn hydrate_catalog_fields(&self, entity_id: u32) -> Result<HydratedCatalogFields, DaemonError> {
+        if entity_id == 0 {
+            return Ok(HydratedCatalogFields::default());
+        }
+        if let Some(rec) = self.get_by_entity_id(entity_id)? {
+            let content_source = (!rec.source.is_empty()).then_some(rec.source);
+            let content_id = (!rec.id.is_empty()).then_some(rec.id);
+            let content_title = (!rec.title.is_empty()).then_some(rec.title);
+            let alt_identifiers = rec
+                .alt_identifiers
+                .into_iter()
+                .filter(|(s, v)| !s.is_empty() && !v.is_empty())
+                .map(|(source, id)| CatalogAltIdentifier { source, id })
+                .collect();
+            return Ok(HydratedCatalogFields {
+                content_source,
+                content_id,
+                content_title,
+                alt_identifiers,
+                year: rec.year,
+            });
+        }
+        Ok(HydratedCatalogFields::default())
+    }
+
     fn hydrate_hit(
         &self,
         doc_id: u32,
@@ -729,6 +1388,7 @@ impl DaemonEngine {
         include_files: bool,
     ) -> Result<DocHit, DaemonError> {
         let l0_ov = self.search.l0.get_doc(doc_id);
+        let swarm_auth_override = self.swarm_auth_overrides.read().get(doc_id);
         if (doc_id as usize) >= self.core.num_docs {
             let ov = l0_ov
                 .ok_or_else(|| DaemonError::Internal(format!("missing dynamic L0 doc {doc_id}")))?;
@@ -741,6 +1401,15 @@ impl DaemonEngine {
                 String::new()
             };
             let sw = self.swarm.read(doc_id)?;
+            let HydratedCatalogFields {
+                content_source,
+                content_id,
+                content_title,
+                alt_identifiers,
+                year: catalog_year,
+            } = self.hydrate_catalog_fields(ov.entity_id)?;
+            let (seeders_authoritative, tracker_checked_at) =
+                swarm_auth_override.unwrap_or((ov.seeders_authoritative, ov.tracker_checked_at));
             let files = if include_files {
                 Some(
                     ov.files
@@ -770,12 +1439,20 @@ impl DaemonEngine {
                 video_source: ov.video_source,
                 video_codec: ov.video_codec,
                 entity_id: ov.entity_id,
-                year: ov.year,
+                content_source,
+                content_id,
+                content_title,
+                alt_identifiers,
+                year: if ov.year != 0 { ov.year } else { catalog_year },
                 published_epoch: ov.published_epoch,
                 created_epoch: ov.created_epoch,
                 files_count: ov.files_count,
+                episodes_json: ov.episodes_json,
+                release_group: ov.release_group,
                 seeders: sw.seeders,
                 leechers: sw.leechers,
+                seeders_authoritative,
+                tracker_checked_at,
                 peak_seeders: sw.peak_seeders,
                 checked_epoch_min: sw.checked_epoch_min,
                 files,
@@ -813,6 +1490,34 @@ impl DaemonEngine {
             String::new()
         };
         let sw = self.swarm.read(doc_id)?;
+        let HydratedCatalogFields {
+            content_source,
+            content_id,
+            content_title,
+            alt_identifiers,
+            year: catalog_year,
+        } = self.hydrate_catalog_fields(meta.entity_id)?;
+        let (episodes_json, release_group, base_auth, base_checked_at) = if let Some(ref ov) = l0_ov
+        {
+            (
+                ov.episodes_json.clone(),
+                ov.release_group.clone(),
+                ov.seeders_authoritative,
+                ov.tracker_checked_at,
+            )
+        } else if let Some(ref extras) = self.extras {
+            let row: DocExtrasRow = extras.get(doc_id)?;
+            (
+                row.episodes_json,
+                row.release_group,
+                row.seeders_authoritative,
+                row.tracker_checked_at,
+            )
+        } else {
+            (None, None, false, 0)
+        };
+        let (seeders_authoritative, tracker_checked_at) =
+            swarm_auth_override.unwrap_or((base_auth, base_checked_at));
         let (mut name, files) = if include_files {
             let full = self.core.hydrate_full(doc_id)?;
             let fl = full
@@ -846,12 +1551,24 @@ impl DaemonEngine {
             video_source,
             video_codec,
             entity_id: meta.entity_id,
-            year: meta.year,
+            content_source,
+            content_id,
+            content_title,
+            alt_identifiers,
+            year: if meta.year != 0 {
+                meta.year
+            } else {
+                catalog_year
+            },
             published_epoch: meta.published_epoch,
             created_epoch: meta.created_epoch,
             files_count: meta.files_count,
+            episodes_json,
+            release_group,
             seeders: sw.seeders,
             leechers: sw.leechers,
+            seeders_authoritative,
+            tracker_checked_at,
             peak_seeders: sw.peak_seeders,
             checked_epoch_min: sw.checked_epoch_min,
             files,
@@ -995,22 +1712,18 @@ impl DaemonEngine {
             } else {
                 req.content_source.as_str()
             };
-            let mut resolved = self
-                .catalog
-                .find_by_key(effective_ct, src, &req.content_id)?;
+            let mut resolved = self.find_by_canonical(effective_ct, src, &req.content_id)?;
             if resolved.is_none() {
                 resolved = self
-                    .catalog
                     .find_by_alt_id(effective_ct, src, &req.content_id)?
                     .into_iter()
                     .next();
             }
             if resolved.is_none() && effective_ct == 0 {
                 for probe_ct in [1u8, 2u8] {
-                    resolved = self.catalog.find_by_key(probe_ct, src, &req.content_id)?;
+                    resolved = self.find_by_canonical(probe_ct, src, &req.content_id)?;
                     if resolved.is_none() {
                         resolved = self
-                            .catalog
                             .find_by_alt_id(probe_ct, src, &req.content_id)?
                             .into_iter()
                             .next();
@@ -1387,13 +2100,42 @@ impl DaemonEngine {
         })
     }
 
+    fn current_swarm_auth(&self, doc_id: u32) -> Result<(bool, u32), DaemonError> {
+        if let Some(ov) = self.swarm_auth_overrides.read().get(doc_id) {
+            return Ok(ov);
+        }
+        if let Some(l0) = self.search.l0.get_doc(doc_id) {
+            return Ok((l0.seeders_authoritative, l0.tracker_checked_at));
+        }
+        if (doc_id as usize) < self.core.num_docs {
+            if let Some(ref extras) = self.extras {
+                let row = extras.get(doc_id)?;
+                return Ok((row.seeders_authoritative, row.tracker_checked_at));
+            }
+        }
+        Ok((false, 0))
+    }
+
     pub fn handle_swarm_update(
         &self,
         req: SwarmUpdateRequest,
     ) -> Result<SwarmUpdateResponse, DaemonError> {
         let mut updates = Vec::with_capacity(req.updates.len());
+        let mut auth_updates: Vec<(u32, bool, u32)> = Vec::new();
+        let mut pending_auth: HashMap<u32, (bool, u32)> = HashMap::new();
         for item in req.updates {
             let doc_id = self.resolve_doc_id(item.doc_id, item.info_hash.as_deref())?;
+            if item.seeders_authoritative.is_some() || item.tracker_checked_at.is_some() {
+                let (cur_auth, cur_checked) = if let Some(&prev) = pending_auth.get(&doc_id) {
+                    prev
+                } else {
+                    self.current_swarm_auth(doc_id)?
+                };
+                let next_auth = item.seeders_authoritative.unwrap_or(cur_auth);
+                let next_checked = item.tracker_checked_at.unwrap_or(cur_checked);
+                pending_auth.insert(doc_id, (next_auth, next_checked));
+                auth_updates.push((doc_id, next_auth, next_checked));
+            }
             updates.push(SwarmUpdate {
                 doc_id,
                 seeders: item.seeders,
@@ -1403,6 +2145,9 @@ impl DaemonEngine {
             });
         }
         let seq = self.swarm.update_batch_durable(&updates, req.sync)?;
+        if !auth_updates.is_empty() {
+            self.swarm_auth_overrides.write().set_batch(&auth_updates)?;
+        }
         Ok(SwarmUpdateResponse {
             ok: true,
             seq,
@@ -1442,6 +2187,7 @@ impl DaemonEngine {
 
     pub fn handle_swarm_checkpoint(&self) -> Result<serde_json::Value, DaemonError> {
         let seq = self.swarm.checkpoint()?;
+        self.swarm_auth_overrides.write().compact()?;
         Ok(serde_json::json!({ "ok": true, "checkpoint_seq": seq }))
     }
 
@@ -1519,6 +2265,18 @@ impl DaemonEngine {
             for t in &pr.title_tokens {
                 terms.push((term_hash(t, self.search.term_seed), 1500));
             }
+            if item.entity_id != 0 {
+                if let Some(rec) = self.get_by_entity_id(item.entity_id)? {
+                    for t in tokenize_alnum(&rec.title) {
+                        terms.push((term_hash(&t, self.search.term_seed), 1200));
+                    }
+                    if !rec.original_title.is_empty() {
+                        for t in tokenize_alnum(&rec.original_title) {
+                            terms.push((term_hash(&t, self.search.term_seed), 1200));
+                        }
+                    }
+                }
+            }
             for t in &pr.raw_tokens {
                 terms.push((term_hash(t, self.search.term_seed), 600));
             }
@@ -1545,7 +2303,23 @@ impl DaemonEngine {
             } else {
                 files.len() as u32
             };
-            let eps: Vec<EpisodeSpec> = pr.episodes;
+            let episodes_json = item
+                .episodes_json
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "{}")
+                .map(ToOwned::to_owned);
+            let release_group = item
+                .release_group
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let json_eps = episodes_json
+                .as_deref()
+                .map(parse_json_episodes)
+                .unwrap_or_default();
+            let eps: Vec<EpisodeSpec> = resolve_episodes(&json_eps, &pr.episodes);
             if item.video_3d > 3 {
                 return Err(DaemonError::BadRequest(format!(
                     "video_3d {} exceeds supported range 0..=3",
@@ -1598,6 +2372,10 @@ impl DaemonEngine {
                 size_bytes: item.size_bytes,
                 files_count,
                 files,
+                episodes_json,
+                release_group,
+                seeders_authoritative: item.seeders_authoritative,
+                tracker_checked_at: item.tracker_checked_at,
             });
         }
         let upserted = self
@@ -1605,6 +2383,11 @@ impl DaemonEngine {
             .l0
             .upsert_batch(&batch, req.sync)
             .map_err(|e| DaemonError::Internal(e.to_string()))?;
+        if !assigned_ids.is_empty() {
+            self.swarm_auth_overrides
+                .write()
+                .clear_present(&assigned_ids)?;
+        }
         Ok(L0UpsertResponse {
             ok: true,
             upserted,

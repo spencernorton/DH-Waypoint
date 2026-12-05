@@ -163,13 +163,23 @@ func postgresLetterRanges() string {
 // grouping or pagination. A source-complete quarantine cannot reappear after
 // recrawl. Snapshot expiry does not confer or revoke its visibility authority.
 func (p *Policy) TorrentCondition(table string) clause.Expr {
+	return p.torrentCondition(table, p.PublicationGateCondition)
+}
+
+// CandidateTorrentCondition applies the full policy to a query already
+// walking an index, such as a bounded page in publication order.
+func (p *Policy) CandidateTorrentCondition(table string) clause.Expr {
+	return p.torrentCondition(table, p.PublicationCandidateGate)
+}
+
+func (p *Policy) torrentCondition(table string, publicationGate func(string) (clause.Expr, bool)) clause.Expr {
 	validateServingTable(table)
 	// Keep positive-review joins ahead of the many anti-joins. PostgreSQL's
 	// bounded join-order search otherwise starts with the catalogue and can
 	// scan it before discovering that no current approval exists.
 	sql := "TRUE"
 	args := []any{}
-	if gate, ok := p.PublicationGateCondition(table); ok {
+	if gate, ok := publicationGate(table); ok {
 		sql += " AND " + gate.SQL
 		args = append(args, gate.Vars...)
 	}
@@ -330,11 +340,26 @@ func (p *Policy) reviewedAudioSQL() string {
 // or filtered batches without forcing PostgreSQL to materialize an unhashed
 // semi-join SubPlan over all approved reviews on every row.
 func (p *Policy) PublicationApprovedSQL(table string) (clause.Expr, bool) {
+	return p.publicationApprovedSQL(table, false)
+}
+
+// PublicationCandidateGate checks the same review policy using a correlated
+// hash lookup. The subquery boundary prevents PostgreSQL from turning a
+// bounded search into a scan of the entire publication review set.
+func (p *Policy) PublicationCandidateGate(table string) (clause.Expr, bool) {
+	return p.publicationApprovedSQL(table, true)
+}
+
+func (p *Policy) publicationApprovedSQL(table string, correlated bool) (clause.Expr, bool) {
 	if !p.RequiresPublicationReview() {
 		return clause.Expr{}, false
 	}
 	validateServingTable(table)
 	root := table + ".info_hash"
+	var boundary string
+	if correlated {
+		boundary = " OFFSET 0"
+	}
 	return clause.Expr{
 		SQL: `EXISTS (
  SELECT 1 FROM processor_publication_reviews review
@@ -347,7 +372,7 @@ func (p *Policy) PublicationApprovedSQL(table string) (clause.Expr, bool) {
  AND reviewer.execution_generation=review.execution_generation
  AND reviewer.manifest->'processor'=review.processor_identity
  AND review.processor_identity->>'artifact_digest'=?
- AND jsonb_exists(reviewer.manifest->'capabilities','policy')` + p.reviewedAudioSQL() + `)`,
+ AND jsonb_exists(reviewer.manifest->'capabilities','policy')` + p.reviewedAudioSQL() + boundary + `)`,
 		Vars: []any{p.requiredProcessor, PublicationReviewPolicy, p.requiredArtifact},
 	}, true
 }

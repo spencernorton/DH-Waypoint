@@ -2,6 +2,7 @@ package blocking
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"testing"
 	"time"
@@ -75,3 +76,40 @@ func TestFilterSkipsDatabaseFlushWhenBufferAndIgnoredAreEmpty(t *testing.T) {
 	}
 }
 
+func TestShouldFlushThresholds(t *testing.T) {
+	now := time.Now()
+	m := &manager{
+		buffer:        make(map[protocol.InfoHash]struct{}, 10000),
+		ignored:       map[protocol.InfoHash]struct{}{{1}: {}},
+		maxBufferSize: 10000,
+		maxFlushWait:  time.Hour,
+		lastFlushedAt: now.Add(-30 * time.Minute),
+	}
+	if m.shouldFlush() {
+		t.Fatal("shouldFlush = true before maxBufferSize or maxFlushWait elapsed")
+	}
+
+	// Wait threshold (1h).
+	m.lastFlushedAt = now.Add(-61 * time.Minute)
+	if !m.shouldFlush() {
+		t.Fatal("shouldFlush = false after maxFlushWait elapsed")
+	}
+
+	// Count threshold (10000 combined entries across buffer + ignored).
+	m.lastFlushedAt = now
+	for i := uint32(2); i < 10000; i++ {
+		var raw [20]byte
+		binary.BigEndian.PutUint32(raw[:4], i)
+		m.buffer[protocol.InfoHashV1(raw)] = struct{}{}
+	}
+	// len(ignored)==1 + len(buffer)==9998 == 9999 < 10000.
+	if m.shouldFlush() {
+		t.Fatalf("shouldFlush = true at %d entries, want false below maxBufferSize", len(m.buffer)+len(m.ignored))
+	}
+	var last [20]byte
+	binary.BigEndian.PutUint32(last[:4], 10000)
+	m.buffer[protocol.InfoHashV1(last)] = struct{}{}
+	if !m.shouldFlush() {
+		t.Fatalf("shouldFlush = false at %d entries, want true at maxBufferSize", len(m.buffer)+len(m.ignored))
+	}
+}

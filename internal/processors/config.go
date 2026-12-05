@@ -40,7 +40,7 @@ func (c Config) Validate() error {
 	if c.PayloadVerifierToken != "" && (len(c.PayloadVerifierToken) < 32 || len(c.PayloadVerifierToken) > 256) {
 		return fmt.Errorf("invalid payload verifier credential bounds")
 	}
-	if c.Concurrency < 1 || c.Concurrency > 16 || c.QueueCapacity < 1 || c.QueueCapacity > 100000 || c.RetainedJobs < c.QueueCapacity || c.RetainedJobs > 1000000 || c.ScanBatch < 1 || c.ScanBatch > 256 || c.MaxAttempts < 1 || c.MaxAttempts > 5 || c.RequestTimeout < 100*time.Millisecond || c.RequestTimeout > time.Minute || c.PollInterval < 100*time.Millisecond || c.PollInterval > time.Minute || c.Retention < time.Hour || c.Retention > 30*24*time.Hour {
+	if c.Concurrency < 1 || c.Concurrency > 32 || c.QueueCapacity < 1 || c.QueueCapacity > 100000 || c.RetainedJobs < c.QueueCapacity || c.RetainedJobs > 1000000 || c.ScanBatch < 1 || c.ScanBatch > 256 || c.MaxAttempts < 1 || c.MaxAttempts > 5 || c.RequestTimeout < 100*time.Millisecond || c.RequestTimeout > time.Minute || c.PollInterval < 100*time.Millisecond || c.PollInterval > time.Minute || c.Retention < time.Hour || c.Retention > 30*24*time.Hour {
 		return fmt.Errorf("invalid processor resource bounds")
 	}
 	if c.PolicyMaxRetryWindow < 0 || c.PolicyMaxRetryWindow > 7*24*time.Hour {

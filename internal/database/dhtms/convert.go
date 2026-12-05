@@ -2,11 +2,15 @@ package dhtms
 
 import (
 	"database/sql"
+	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/spencernorton/DH-Waypoint/internal/model"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 )
+
+const sourceKeyDHT = "dht"
 
 // DocHitToTorrentContent converts a dh-tmsd hit into a model.TorrentContent
 // compatible with legacy v1 Torznab and REST v1 consumers (skipping pure-v2
@@ -34,13 +38,6 @@ func DocHitToTorrentContent(hit DocHit, contentSource, contentID string) (model.
 	if hit.CreatedEpoch == 0 {
 		createdAt = publishedAt
 	}
-	updatedAt := publishedAt
-	if hit.CheckedEpochMin > 0 {
-		checked := time.Unix(int64(hit.CheckedEpochMin)*60, 0).UTC()
-		if checked.After(updatedAt) {
-			updatedAt = checked
-		}
-	}
 
 	var seeders, leechers model.NullUint
 	if hit.Seeders != nil {
@@ -54,16 +51,46 @@ func DocHitToTorrentContent(hit DocHit, contentSource, contentID string) (model.
 		filesCount = model.NewNullUint(uint(hit.FilesCount))
 	}
 
-	sources := []model.TorrentsTorrentSource{
-		{
-			Source:      model.SourceKeyTracker,
-			InfoHash:    ih,
-			Seeders:     seeders,
-			Leechers:    leechers,
-			PublishedAt: sql.NullTime{Time: publishedAt, Valid: true},
-			CreatedAt:   createdAt,
-			UpdatedAt:   updatedAt,
-		},
+	updatedAt := publishedAt
+	if createdAt.After(updatedAt) {
+		updatedAt = createdAt
+	}
+
+	var sources []model.TorrentsTorrentSource
+	if hit.SeedersAuthoritative {
+		trackerTime := publishedAt
+		switch {
+		case hit.TrackerCheckedAt > 0:
+			trackerTime = time.Unix(int64(hit.TrackerCheckedAt), 0).UTC()
+		case hit.CheckedEpochMin > 0:
+			trackerTime = time.Unix(int64(hit.CheckedEpochMin)*60, 0).UTC()
+		}
+		if trackerTime.After(updatedAt) {
+			updatedAt = trackerTime
+		}
+		sources = []model.TorrentsTorrentSource{
+			{
+				Source:      model.SourceKeyTracker,
+				InfoHash:    ih,
+				Seeders:     seeders,
+				Leechers:    leechers,
+				PublishedAt: sql.NullTime{Time: publishedAt, Valid: true},
+				CreatedAt:   createdAt,
+				UpdatedAt:   trackerTime,
+			},
+		}
+	} else {
+		sources = []model.TorrentsTorrentSource{
+			{
+				Source:      sourceKeyDHT,
+				InfoHash:    ih,
+				Seeders:     seeders,
+				Leechers:    leechers,
+				PublishedAt: sql.NullTime{Time: publishedAt, Valid: true},
+				CreatedAt:   createdAt,
+				UpdatedAt:   updatedAt,
+			},
+		}
 	}
 
 	ct := CodeToContentType(hit.ContentType)
@@ -104,10 +131,60 @@ func DocHitToTorrentContent(hit DocHit, contentSource, contentID string) (model.
 			Sources:     sources,
 		},
 	}
-	if contentSource != "" && contentID != "" {
-		tc.ContentSource = model.NewNullString(contentSource)
-		tc.ContentID = model.NewNullString(contentID)
+
+	resolvedSource := strings.TrimSpace(hit.ContentSource)
+	resolvedID := strings.TrimSpace(hit.ContentID)
+	if resolvedSource == "" || resolvedID == "" {
+		resolvedSource = strings.TrimSpace(contentSource)
+		resolvedID = strings.TrimSpace(contentID)
 	}
+	if resolvedSource != "" && resolvedID != "" {
+		tc.ContentSource = model.NewNullString(resolvedSource)
+		tc.ContentID = model.NewNullString(resolvedID)
+		tc.Content.Source = resolvedSource
+		tc.Content.ID = resolvedID
+	}
+	if ct.Valid {
+		tc.Content.Type = ct.ContentType
+	}
+	if title := strings.TrimSpace(hit.ContentTitle); title != "" {
+		tc.Content.Title = title
+	}
+	if hit.Year > 0 {
+		tc.Content.ReleaseYear = model.Year(hit.Year)
+	}
+	if len(hit.AltIdentifiers) > 0 {
+		attrs := make([]model.ContentAttribute, 0, len(hit.AltIdentifiers))
+		for _, alt := range hit.AltIdentifiers {
+			src := strings.TrimSpace(alt.Source)
+			val := strings.TrimSpace(alt.ID)
+			if src == "" || val == "" {
+				continue
+			}
+			attrs = append(attrs, model.ContentAttribute{
+				ContentType:   tc.Content.Type,
+				ContentSource: tc.Content.Source,
+				ContentID:     tc.Content.ID,
+				Source:        src,
+				Key:           "id",
+				Value:         val,
+			})
+		}
+		if len(attrs) > 0 {
+			tc.Content.Attributes = attrs
+		}
+	}
+
+	if epRaw := strings.TrimSpace(hit.EpisodesJson); epRaw != "" && epRaw != "{}" {
+		var eps model.Episodes
+		if err := json.Unmarshal([]byte(epRaw), &eps); err == nil && len(eps) > 0 {
+			tc.Episodes = eps
+		}
+	}
+	if rg := strings.TrimSpace(hit.ReleaseGroup); rg != "" {
+		tc.ReleaseGroup = model.NewNullString(rg)
+	}
+
 	return tc, true
 }
 

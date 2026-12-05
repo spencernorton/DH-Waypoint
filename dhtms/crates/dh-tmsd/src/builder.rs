@@ -1,10 +1,10 @@
 use ahash::{AHashMap, AHashSet};
-use dh_tms_core::{MetaRow, StreamingCoreWriter};
+use dh_tms_core::{MetaRow, StreamingCoreWriter, StreamingDocExtrasWriter};
 use dh_tms_format::catalog::{ContentRecord, MmapContentCatalog};
 use dh_tms_format::{publish_generation, stage_generation_dir, CurrentManifest, FormatError};
 use dh_tms_grammar::{
-    evaluate_serving_adult, extract_trigrams, parse_release_name, tokenize_alnum, EpisodeSpec,
-    NamePolicyMatcher, CT_UNKNOWN, CT_XXX,
+    evaluate_serving_adult, extract_trigrams, parse_json_episodes, parse_release_name,
+    resolve_episodes, tokenize_alnum, EpisodeSpec, NamePolicyMatcher, CT_UNKNOWN, CT_XXX,
 };
 use dh_tms_hashdir::{build_and_save_hash_dir, parse_info_hash_hex, InfoHash};
 use dh_tms_policy::PolicyState;
@@ -112,6 +112,14 @@ pub struct BuildDocRecord {
     pub leechers: i32,
     #[serde(default)]
     pub checked_epoch_min: u32,
+    #[serde(default)]
+    pub episodes_json: Option<String>,
+    #[serde(default)]
+    pub release_group: Option<String>,
+    #[serde(default)]
+    pub seeders_authoritative: bool,
+    #[serde(default)]
+    pub tracker_checked_at: u32,
 }
 
 fn default_ct() -> u8 {
@@ -183,6 +191,8 @@ pub fn build_empty_generation(out_root: &Path) -> Result<CurrentManifest, Format
 
     let core_w = StreamingCoreWriter::new(&staged_dir, gen_id, 0, Vec::new())?;
     core_w.finish(&[], &[String::new()])?;
+    let extras_w = StreamingDocExtrasWriter::new(&staged_dir, gen_id, 0)?;
+    extras_w.finish(0)?;
     build_and_save_hash_dir(&staged_dir, gen_id, hash_seed, &[], &[])?;
     PolicyState::new(0).save(&staged_dir, gen_id)?;
     SwarmPlane::create(&staged_dir, gen_id, &[])
@@ -219,7 +229,9 @@ impl ParsedDoc {
             .iter()
             .map(|f| 32 + f.path.len() + f.extension.len())
             .sum();
-        192 + self.doc.name.len() + fbytes
+        let extra_bytes = self.doc.episodes_json.as_ref().map_or(0, String::len)
+            + self.doc.release_group.as_ref().map_or(0, String::len);
+        192 + self.doc.name.len() + fbytes + extra_bytes
     }
 
     fn cmp_physical(&self, other: &Self) -> Ordering {
@@ -396,6 +408,15 @@ fn write_parsed_doc<W: Write>(w: &mut W, p: &ParsedDoc) -> Result<(), FormatErro
     if p.doc.is_3d {
         flags |= 1 << 12;
     }
+    if p.doc.seeders_authoritative {
+        flags |= 1 << 13;
+    }
+    if p.doc.episodes_json.is_some() {
+        flags |= 1 << 14;
+    }
+    if p.doc.release_group.is_some() {
+        flags |= 1 << 15;
+    }
     write_u16(w, flags)?;
     w.write_all(&p.v1)?;
     if let Some(v2) = p.v2 {
@@ -415,7 +436,14 @@ fn write_parsed_doc<W: Write>(w: &mut W, p: &ParsedDoc) -> Result<(), FormatErro
     write_i32(w, p.doc.seeders)?;
     write_i32(w, p.doc.leechers)?;
     write_u32(w, p.doc.checked_epoch_min)?;
+    write_u32(w, p.doc.tracker_checked_at)?;
     write_str(w, &p.doc.name)?;
+    if let Some(ref ep) = p.doc.episodes_json {
+        write_str(w, ep)?;
+    }
+    if let Some(ref rg) = p.doc.release_group {
+        write_str(w, rg)?;
+    }
     write_u32(w, p.doc.files.len() as u32)?;
     for f in &p.doc.files {
         write_str(w, &f.path)?;
@@ -457,7 +485,18 @@ fn read_parsed_doc<R: Read>(r: &mut R) -> Result<Option<ParsedDoc>, FormatError>
     let seeders = read_i32(r)?;
     let leechers = read_i32(r)?;
     let checked_epoch_min = read_u32(r)?;
+    let tracker_checked_at = read_u32(r)?;
     let name = read_str(r)?;
+    let episodes_json = if (flags & (1 << 14)) != 0 {
+        Some(read_str(r)?)
+    } else {
+        None
+    };
+    let release_group = if (flags & (1 << 15)) != 0 {
+        Some(read_str(r)?)
+    } else {
+        None
+    };
     let fcnt = read_u32(r)? as usize;
     let mut files = Vec::with_capacity(fcnt.min(1024));
     for _ in 0..fcnt {
@@ -501,6 +540,10 @@ fn read_parsed_doc<R: Read>(r: &mut R) -> Result<Option<ParsedDoc>, FormatError>
             seeders,
             leechers,
             checked_epoch_min,
+            episodes_json,
+            release_group,
+            seeders_authoritative: (flags & (1 << 13)) != 0,
+            tracker_checked_at,
         },
         v1,
         has_v1,
@@ -801,6 +844,7 @@ where
     ext_map.insert(String::new(), 0);
 
     let mut core_w = StreamingCoreWriter::new(staged_dir, gen_id, cap_hint, Vec::new())?;
+    let mut extras_w = StreamingDocExtrasWriter::new(staged_dir, gen_id, cap_hint)?;
     let mut sb = CustomSearchBuilder::new(
         gen_id,
         term_seed,
@@ -1004,6 +1048,12 @@ where
         metas.push(meta);
         swarm_init.push((doc.seeders, doc.leechers, doc.checked_epoch_min));
         core_w.push_doc(&doc.name, &file_tuples, &ext_map)?;
+        extras_w.push_doc(
+            doc.episodes_json.as_deref(),
+            doc.release_group.as_deref(),
+            doc.seeders_authoritative,
+            doc.tracker_checked_at,
+        )?;
 
         sb.facet_ct[ct as usize].insert(d);
         if (res as usize) < 10 {
@@ -1040,7 +1090,12 @@ where
         for &fh in &parsed.family_hashes {
             sb.family_title_to_docs.entry(fh).or_default().insert(d);
         }
-        let eps: Vec<EpisodeSpec> = parsed.episodes.clone();
+        let json_eps = doc
+            .episodes_json
+            .as_deref()
+            .map(parse_json_episodes)
+            .unwrap_or_default();
+        let eps: Vec<EpisodeSpec> = resolve_episodes(&json_eps, &parsed.episodes);
         sb.index_doc_episodes(d, doc.entity_id, &eps);
 
         let ent_toks: &[String] = entity_tokens
@@ -1095,6 +1150,7 @@ where
 
     // Save and immediately drop each large structure sequentially to minimize peak RSS.
     core_w.finish(&metas, &ext_vocab)?;
+    extras_w.finish(doc_idx)?;
     drop(metas);
     drop(ext_vocab);
     drop(ext_map);
@@ -1391,6 +1447,10 @@ mod tests {
                         files_count: 1,
                         file_paths: vec![],
                         files: vec![],
+                        episodes_json: None,
+                        release_group: None,
+                        seeders_authoritative: false,
+                        tracker_checked_at: 0,
                     }],
                     sync: true,
                 })
@@ -1610,6 +1670,10 @@ mod tests {
                 files_count: 1,
                 file_paths: vec![],
                 files: vec![],
+                episodes_json: None,
+                release_group: None,
+                seeders_authoritative: false,
+                tracker_checked_at: 0,
             }],
             sync: true,
         });
@@ -1642,6 +1706,10 @@ mod tests {
                         files_count: 1,
                         file_paths: vec![],
                         files: vec![],
+                        episodes_json: None,
+                        release_group: None,
+                        seeders_authoritative: false,
+                        tracker_checked_at: 0,
                     },
                     L0UpsertItem {
                         doc_id: Some(0),
@@ -1663,6 +1731,10 @@ mod tests {
                         files_count: 1,
                         file_paths: vec![],
                         files: vec![],
+                        episodes_json: None,
+                        release_group: None,
+                        seeders_authoritative: false,
+                        tracker_checked_at: 0,
                     },
                 ],
                 sync: true,

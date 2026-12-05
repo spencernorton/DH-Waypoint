@@ -199,3 +199,132 @@ func TestIsSeasonOnlyPack(t *testing.T) {
 		})
 	}
 }
+
+func runBackstopResultTest(
+	t *testing.T,
+	ceiling int64,
+	torrent model.Torrent,
+) classification.Result {
+	t.Helper()
+
+	c, search, tmdbClient := newBackstopTestClassifier(t, ceiling)
+	anyCtx := mock.MatchedBy(func(ctx any) bool {
+		_, ok := ctx.(context.Context)
+		return ok
+	})
+	search.On("ContentBySearch", anyCtx, mock.Anything, mock.Anything, mock.Anything).
+		Return(model.Content{}, classification.ErrUnmatched).Maybe()
+	tmdbClient.On("SearchTv", anyCtx, mock.Anything).
+		Return(tmdb.SearchTvResponse{}, nil).Maybe()
+	tmdbClient.On("SearchMovie", anyCtx, mock.Anything).
+		Return(tmdb.SearchMovieResponse{}, nil).Maybe()
+	tmdbClient.On("TvDetails", anyCtx, mock.Anything).
+		Return(tmdb.TvDetailsResponse{}, nil).Maybe()
+	tmdbClient.On("MovieDetails", anyCtx, mock.Anything).
+		Return(tmdb.MovieDetailsResponse{}, nil).Maybe()
+	tmdbClient.On("FindByID", anyCtx, mock.Anything).
+		Return(tmdb.FindByIDResponse{}, nil).Maybe()
+
+	source, err := yamlSourceProvider{rawSourceProvider: coreSourceProvider{}}.source()
+	if err != nil {
+		t.Fatal("failed to load core source:", err)
+	}
+	runner, err := c.Compile(source)
+	if err != nil {
+		t.Fatal("failed to compile:", err)
+	}
+	result, err := runner.Run(context.Background(), "default", Flags{}, torrent)
+	if err != nil {
+		t.Logf("run error (may be expected): %v", err)
+	}
+	return result
+}
+
+func TestSmallBareSeasonSingleFileWithYearRevertsToMovie(t *testing.T) {
+	t.Parallel()
+
+	const ceiling = int64(4 * testGiB)
+	singleFile := func(name string, sz uint) model.Torrent {
+		return model.Torrent{
+			Name:        name,
+			Size:        sz,
+			FilesStatus: model.FilesStatusSingle,
+			Extension:   model.NewNullString("mkv"),
+		}
+	}
+
+	// 1. Get Out encoder metadata with S91 classifies directly as movie.
+	getOut := runBackstopResultTest(t, ceiling, singleFile(
+		"Get Out 2017  (1080p x265 10bit S91 Joy).mkv",
+		uint(1500*1024*1024),
+	))
+	assert.True(t, getOut.ContentType.Valid)
+	assert.Equal(t, model.ContentTypeMovie, getOut.ContentType.ContentType)
+	assert.Equal(t, "Get Out", getOut.BaseTitle.String)
+	assert.Equal(t, model.Year(2017), getOut.Date.Year)
+	assert.Empty(t, getOut.Episodes)
+
+	// 2. Small single-file bare-season match with a year demotes back to movie.
+	demotedMovie := runBackstopResultTest(t, ceiling, singleFile(
+		"Some.Movie.2019.S08.Rip.mkv",
+		uint(1500*1024*1024),
+	))
+	assert.True(t, demotedMovie.ContentType.Valid)
+	assert.Equal(t, model.ContentTypeMovie, demotedMovie.ContentType.ContentType)
+	assert.Equal(t, model.Year(2019), demotedMovie.Date.Year)
+	assert.Empty(t, demotedMovie.Episodes)
+
+	// 3. Explicit "Season N" wording stays tv_show even when single-file and small.
+	explicitSeason := runBackstopResultTest(t, ceiling, singleFile(
+		"Mini.Series.2020.Season.1.mkv",
+		uint(1500*1024*1024),
+	))
+	assert.True(t, explicitSeason.ContentType.Valid)
+	assert.Equal(t, model.ContentTypeTvShow, explicitSeason.ContentType.ContentType)
+
+	// 4. Real TV shows without movie shape remain tv_show.
+	simpsons := runBackstopResultTest(t, ceiling, singleFile(
+		"The Simpsons S35.mkv",
+		uint(25*testGiB),
+	))
+	assert.True(t, simpsons.ContentType.Valid)
+	assert.Equal(t, model.ContentTypeTvShow, simpsons.ContentType.ContentType)
+	assert.Equal(t, model.Episodes{35: {}}, simpsons.Episodes)
+
+	buildingGiants := runBackstopResultTest(t, ceiling, singleFile(
+		"Building Giants S05E09.mkv",
+		uint(900*1024*1024),
+	))
+	assert.True(t, buildingGiants.ContentType.Valid)
+	assert.Equal(t, model.ContentTypeTvShow, buildingGiants.ContentType.ContentType)
+	assert.Equal(t, model.Episodes{5: {9: {}}}, buildingGiants.Episodes)
+
+	// 5. Explicit Season/Part/Ep wording MUST stay tv_show even on small single-file releases with a year.
+	for _, tvName := range []string{
+		"Fargo.2014.Season.5.Part.2.1080p.mkv",
+		"The.Crown.2016.S03.Part.4.1080p.WEB-DL.mkv",
+		"The.Bear.2022.S02.1080p.Ep04.mkv",
+	} {
+		res := runBackstopResultTest(t, ceiling, singleFile(tvName, uint(1200*1024*1024)))
+		assert.True(t, res.ContentType.Valid, "%s should have valid ContentType", tvName)
+		assert.Equal(t, model.ContentTypeTvShow, res.ContentType.ContentType, "%s must stay tv_show", tvName)
+	}
+
+	// 6. Parenthesized TV season with trailing tech specs MUST stay tv_show.
+	for _, tvParen := range []string{
+		"Show Name (S01 1080p x265).mkv",
+		"Anime (S02 BD 1080p).mkv",
+	} {
+		res := runBackstopResultTest(t, ceiling, singleFile(tvParen, uint(1200*1024*1024)))
+		assert.True(t, res.ContentType.Valid, "%s should have valid ContentType", tvParen)
+		assert.Equal(t, model.ContentTypeTvShow, res.ContentType.ContentType, "%s must stay tv_show", tvParen)
+	}
+
+	doctorWho := runBackstopResultTest(t, ceiling, singleFile(
+		"Doctor Who S01.mkv",
+		uint(12*testGiB),
+	))
+	assert.True(t, doctorWho.ContentType.Valid)
+	assert.Equal(t, model.ContentTypeTvShow, doctorWho.ContentType.ContentType)
+	assert.Equal(t, model.Episodes{1: {}}, doctorWho.Episodes)
+}

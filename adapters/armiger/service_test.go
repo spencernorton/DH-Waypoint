@@ -163,3 +163,18 @@ func TestSingleFileExtensionSynthesizedForArmiger(t *testing.T) {
 		t.Fatalf("expected synthesized single file, got %+v", got.Files)
 	}
 }
+
+func TestConcurrencyCapRaisedTo32WithDefaultUnchanged(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.Concurrency != 2 {
+		t.Fatalf("DefaultConfig().Concurrency = %d, want 2", cfg.Concurrency)
+	}
+	cfg.Concurrency = 32
+	if _, err := New(cfg); err != nil {
+		t.Fatalf("New with Concurrency=32 failed: %v", err)
+	}
+	cfg.Concurrency = 33
+	if _, err := New(cfg); err == nil {
+		t.Fatal("New with Concurrency=33 was accepted")
+	}
+}

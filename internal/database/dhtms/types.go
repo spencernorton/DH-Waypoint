@@ -56,31 +56,63 @@ type FileEntry struct {
 	Extension string `json:"extension"`
 }
 
+// AltIdentifier is a secondary external catalog identifier (e.g. imdb, tvdb).
+type AltIdentifier struct {
+	Source string `json:"source"`
+	ID     string `json:"id"`
+}
+
+// CatalogUpsertRequest mirrors POST /v1/catalog/upsert.
+type CatalogUpsertRequest struct {
+	ContentType    uint8           `json:"content_type,omitempty"`
+	Source         string          `json:"source"`
+	ID             string          `json:"id"`
+	Title          string          `json:"title"`
+	OriginalTitle  string          `json:"original_title,omitempty"`
+	ReleaseYear    uint16          `json:"release_year,omitempty"`
+	Adult          bool            `json:"adult,omitempty"`
+	AltIdentifiers []AltIdentifier `json:"alt_identifiers,omitempty"`
+}
+
+// CatalogUpsertResponse mirrors POST /v1/catalog/upsert.
+type CatalogUpsertResponse struct {
+	OK       bool   `json:"ok"`
+	EntityID uint32 `json:"entity_id"`
+}
+
 // DocHit represents a single authorized torrent hit returned by dh-tmsd.
 type DocHit struct {
-	DocID           uint32      `json:"doc_id"`
-	Score           float32     `json:"score"`
-	InfoHashV1      string      `json:"info_hash_v1,omitempty"`
-	InfoHashV2      string      `json:"info_hash_v2,omitempty"`
-	MagnetXT        string      `json:"magnet_xt"`
-	Name            string      `json:"name"`
-	SizeBytes       uint64      `json:"size_bytes"`
-	ContentType     uint8       `json:"content_type"`
-	Resolution      uint8       `json:"resolution"`
-	IsAnime         bool        `json:"is_anime,omitempty"`
-	Video3D         uint8       `json:"video_3d,omitempty"`
-	VideoSource     uint8       `json:"video_source,omitempty"`
-	VideoCodec      uint8       `json:"video_codec,omitempty"`
-	EntityID        uint32      `json:"entity_id"`
-	Year            uint16      `json:"year"`
-	PublishedEpoch  uint32      `json:"published_epoch"`
-	CreatedEpoch    uint32      `json:"created_epoch"`
-	FilesCount      uint32      `json:"files_count"`
-	Seeders         *uint32     `json:"seeders,omitempty"`
-	Leechers        *uint32     `json:"leechers,omitempty"`
-	PeakSeeders     uint16      `json:"peak_seeders"`
-	CheckedEpochMin uint32      `json:"checked_epoch_min"`
-	Files           []FileEntry `json:"files,omitempty"`
+	DocID                uint32          `json:"doc_id"`
+	Score                float32         `json:"score"`
+	InfoHashV1           string          `json:"info_hash_v1,omitempty"`
+	InfoHashV2           string          `json:"info_hash_v2,omitempty"`
+	MagnetXT             string          `json:"magnet_xt"`
+	Name                 string          `json:"name"`
+	SizeBytes            uint64          `json:"size_bytes"`
+	ContentType          uint8           `json:"content_type"`
+	Resolution           uint8           `json:"resolution"`
+	IsAnime              bool            `json:"is_anime,omitempty"`
+	Video3D              uint8           `json:"video_3d,omitempty"`
+	VideoSource          uint8           `json:"video_source,omitempty"`
+	VideoCodec           uint8           `json:"video_codec,omitempty"`
+	EntityID             uint32          `json:"entity_id"`
+	ContentSource        string          `json:"content_source,omitempty"`
+	ContentID            string          `json:"content_id,omitempty"`
+	ContentTitle         string          `json:"content_title,omitempty"`
+	AltIdentifiers       []AltIdentifier `json:"alt_identifiers,omitempty"`
+	Year                 uint16          `json:"year"`
+	PublishedEpoch       uint32          `json:"published_epoch"`
+	CreatedEpoch         uint32          `json:"created_epoch"`
+	FilesCount           uint32          `json:"files_count"`
+	EpisodesJson         string          `json:"episodes_json,omitempty"`
+	ReleaseGroup         string          `json:"release_group,omitempty"`
+	Seeders              *uint32         `json:"seeders,omitempty"`
+	Leechers             *uint32         `json:"leechers,omitempty"`
+	SeedersAuthoritative bool            `json:"seeders_authoritative,omitempty"`
+	TrackerCheckedAt     uint32          `json:"tracker_checked_at,omitempty"`
+	PeakSeeders          uint16          `json:"peak_seeders"`
+	CheckedEpochMin      uint32          `json:"checked_epoch_min"`
+	Files                []FileEntry     `json:"files,omitempty"`
 }
 
 // FilterClause defines one conjunctive filter branch evaluated as an OR
@@ -279,12 +311,14 @@ type PolicyLeaseResponse struct {
 
 // SwarmUpdateItem is a single tracker scrape result for POST /v1/swarm/update.
 type SwarmUpdateItem struct {
-	DocID           *uint32 `json:"doc_id,omitempty"`
-	InfoHash        string  `json:"info_hash,omitempty"`
-	Seeders         *uint32 `json:"seeders,omitempty"`
-	Leechers        *uint32 `json:"leechers,omitempty"`
-	CheckedEpochMin uint32  `json:"checked_epoch_min"`
-	TrackerID       uint8   `json:"tracker_id,omitempty"`
+	DocID                *uint32 `json:"doc_id,omitempty"`
+	InfoHash             string  `json:"info_hash,omitempty"`
+	Seeders              *uint32 `json:"seeders,omitempty"`
+	Leechers             *uint32 `json:"leechers,omitempty"`
+	CheckedEpochMin      uint32  `json:"checked_epoch_min"`
+	TrackerID            uint8   `json:"tracker_id,omitempty"`
+	SeedersAuthoritative *bool   `json:"seeders_authoritative,omitempty"`
+	TrackerCheckedAt     *uint32 `json:"tracker_checked_at,omitempty"`
 }
 
 // SwarmUpdateRequest mirrors POST /v1/swarm/update.
@@ -327,25 +361,29 @@ type SwarmCheckpointResponse struct {
 
 // L0UpsertItem describes a live insert or metadata update overlaid on the active generation.
 type L0UpsertItem struct {
-	DocID          *uint32          `json:"doc_id,omitempty"`
-	InfoHashV1     string           `json:"info_hash_v1,omitempty"`
-	InfoHashV2     string           `json:"info_hash_v2,omitempty"`
-	Name           string           `json:"name"`
-	SizeBytes      uint64           `json:"size_bytes,omitempty"`
-	ContentType    uint8            `json:"content_type"`
-	Resolution     uint8            `json:"resolution,omitempty"`
-	IsAnime        bool             `json:"is_anime,omitempty"`
-	Is3D           bool             `json:"is_3d,omitempty"`
-	Video3D        uint8            `json:"video_3d,omitempty"`
-	VideoSource    uint8            `json:"video_source,omitempty"`
-	VideoCodec     uint8            `json:"video_codec,omitempty"`
-	EntityID       uint32           `json:"entity_id,omitempty"`
-	Year           uint16           `json:"year,omitempty"`
-	PublishedEpoch uint32           `json:"published_epoch"`
-	CreatedEpoch   uint32           `json:"created_epoch"`
-	FilesCount     uint32           `json:"files_count,omitempty"`
-	FilePaths      []string         `json:"file_paths,omitempty"`
-	Files          []BuildFileInput `json:"files,omitempty"`
+	DocID                *uint32          `json:"doc_id,omitempty"`
+	InfoHashV1           string           `json:"info_hash_v1,omitempty"`
+	InfoHashV2           string           `json:"info_hash_v2,omitempty"`
+	Name                 string           `json:"name"`
+	SizeBytes            uint64           `json:"size_bytes,omitempty"`
+	ContentType          uint8            `json:"content_type"`
+	Resolution           uint8            `json:"resolution,omitempty"`
+	IsAnime              bool             `json:"is_anime,omitempty"`
+	Is3D                 bool             `json:"is_3d,omitempty"`
+	Video3D              uint8            `json:"video_3d,omitempty"`
+	VideoSource          uint8            `json:"video_source,omitempty"`
+	VideoCodec           uint8            `json:"video_codec,omitempty"`
+	EntityID             uint32           `json:"entity_id,omitempty"`
+	Year                 uint16           `json:"year,omitempty"`
+	PublishedEpoch       uint32           `json:"published_epoch"`
+	CreatedEpoch         uint32           `json:"created_epoch"`
+	FilesCount           uint32           `json:"files_count,omitempty"`
+	FilePaths            []string         `json:"file_paths,omitempty"`
+	Files                []BuildFileInput `json:"files,omitempty"`
+	EpisodesJson         string           `json:"episodes_json,omitempty"`
+	ReleaseGroup         string           `json:"release_group,omitempty"`
+	SeedersAuthoritative bool             `json:"seeders_authoritative,omitempty"`
+	TrackerCheckedAt     uint32           `json:"tracker_checked_at,omitempty"`
 }
 
 // L0UpsertRequest mirrors POST /v1/l0/upsert.
@@ -414,36 +452,40 @@ type BuildFileInput struct {
 
 // BuildDocLine is a torrent document NDJSON record streamed to POST /v1/generation/build.
 type BuildDocLine struct {
-	Kind                string           `json:"kind"`
-	InfoHashV1          string           `json:"info_hash_v1,omitempty"`
-	InfoHashV2          string           `json:"info_hash_v2,omitempty"`
-	Name                string           `json:"name"`
-	SizeBytes           uint64           `json:"size_bytes"`
-	ContentType         uint8            `json:"content_type"`
-	EntityID            uint32           `json:"entity_id,omitempty"`
-	Year                uint16           `json:"year,omitempty"`
-	PublishedEpoch      uint32           `json:"published_epoch"`
-	CreatedEpoch        uint32           `json:"created_epoch"`
-	Resolution          uint8            `json:"resolution,omitempty"`
-	IsAnime             bool             `json:"is_anime,omitempty"`
-	Is3D                bool             `json:"is_3d,omitempty"`
-	Video3D             uint8            `json:"video_3d,omitempty"`
-	VideoSource         uint8            `json:"video_source,omitempty"`
-	VideoCodec          uint8            `json:"video_codec,omitempty"`
-	Files               []BuildFileInput `json:"files,omitempty"`
-	IsPrivate           bool             `json:"is_private,omitempty"`
-	Quarantined         bool             `json:"quarantined,omitempty"`
-	PrivacyTainted      bool             `json:"privacy_tainted,omitempty"`
-	Excluded            bool             `json:"excluded,omitempty"`
-	Held                bool             `json:"held,omitempty"`
-	AuthoritativePolicy bool             `json:"authoritative_policy,omitempty"`
-	Adult               bool             `json:"adult,omitempty"`
-	NameBlocked         bool             `json:"name_blocked,omitempty"`
-	PubApproved         bool             `json:"pub_approved,omitempty"`
-	PayloadExpiresEpoch uint32           `json:"payload_expires_epoch,omitempty"`
-	Seeders             int32            `json:"seeders"`
-	Leechers            int32            `json:"leechers"`
-	CheckedEpochMin     uint32           `json:"checked_epoch_min,omitempty"`
+	Kind                 string           `json:"kind"`
+	InfoHashV1           string           `json:"info_hash_v1,omitempty"`
+	InfoHashV2           string           `json:"info_hash_v2,omitempty"`
+	Name                 string           `json:"name"`
+	SizeBytes            uint64           `json:"size_bytes"`
+	ContentType          uint8            `json:"content_type"`
+	EntityID             uint32           `json:"entity_id,omitempty"`
+	Year                 uint16           `json:"year,omitempty"`
+	PublishedEpoch       uint32           `json:"published_epoch"`
+	CreatedEpoch         uint32           `json:"created_epoch"`
+	Resolution           uint8            `json:"resolution,omitempty"`
+	IsAnime              bool             `json:"is_anime,omitempty"`
+	Is3D                 bool             `json:"is_3d,omitempty"`
+	Video3D              uint8            `json:"video_3d,omitempty"`
+	VideoSource          uint8            `json:"video_source,omitempty"`
+	VideoCodec           uint8            `json:"video_codec,omitempty"`
+	Files                []BuildFileInput `json:"files,omitempty"`
+	IsPrivate            bool             `json:"is_private,omitempty"`
+	Quarantined          bool             `json:"quarantined,omitempty"`
+	PrivacyTainted       bool             `json:"privacy_tainted,omitempty"`
+	Excluded             bool             `json:"excluded,omitempty"`
+	Held                 bool             `json:"held,omitempty"`
+	AuthoritativePolicy  bool             `json:"authoritative_policy,omitempty"`
+	Adult                bool             `json:"adult,omitempty"`
+	NameBlocked          bool             `json:"name_blocked,omitempty"`
+	PubApproved          bool             `json:"pub_approved,omitempty"`
+	PayloadExpiresEpoch  uint32           `json:"payload_expires_epoch,omitempty"`
+	Seeders              int32            `json:"seeders"`
+	Leechers             int32            `json:"leechers"`
+	CheckedEpochMin      uint32           `json:"checked_epoch_min,omitempty"`
+	EpisodesJson         string           `json:"episodes_json,omitempty"`
+	ReleaseGroup         string           `json:"release_group,omitempty"`
+	SeedersAuthoritative bool             `json:"seeders_authoritative,omitempty"`
+	TrackerCheckedAt     uint32           `json:"tracker_checked_at,omitempty"`
 }
 
 // BuildGenerationResponse mirrors POST /v1/generation/build.

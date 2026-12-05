@@ -19,6 +19,10 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo/metainforequester"
 )
 
+// maxMetaInfoPeerAttempts bounds serial BEP-9 fetch attempts per infohash so a
+// long list of dead or firewalled peers cannot stall a metadata worker.
+const maxMetaInfoPeerAttempts = 8
+
 // errCsamBlocklistBlocked is returned by doRequestMetaInfo when the
 // CSAM blocklist's defense-in-depth IsBlocked check rejects a hash
 // at the network-egress site. Distinct sentinel so peerrep / banning
@@ -29,10 +33,25 @@ var errCsamBlocklistBlocked = errors.New("csam blocklist: hash blocked, BEP-9 fe
 // matches the built-in banned-keyword list. Nothing of it is stored.
 var errBannedKeyword = errors.New("csam blocklist: metadata matched a banned keyword, dropped before storage")
 
+// errMetaInfoPeersExhausted is returned by doRequestMetaInfo when every
+// attempted peer failed to deliver metadata (e.g., dial timeout or firewall).
+var errMetaInfoPeersExhausted = errors.New("metainfo: all attempted peers failed")
+
 func (c *crawler) runRequestMetaInfo(ctx context.Context) {
 	_ = c.requestMetaInfo.Run(ctx, func(req infoHashWithPeers) {
 		mi, reqErr := c.doRequestMetaInfo(ctx, req.infoHash, req.peers)
 		if reqErr != nil {
+			// When direct announce_peer peers all fail to serve metadata (e.g.,
+			// firewalled announcer), fall back non-blockingly to get_peers with
+			// directPeers cleared so other swarm peers can still yield metadata.
+			if len(req.directPeers) > 0 && req.node.IsValid() && errors.Is(reqErr, errMetaInfoPeersExhausted) && c.getPeers != nil {
+				fallback := req.nodeHasPeersForHash
+				fallback.directPeers = nil
+				select {
+				case c.getPeers.In() <- fallback:
+				default:
+				}
+			}
 			return
 		}
 
@@ -203,7 +222,12 @@ func (c *crawler) doRequestMetaInfo(
 		errsMutex.Unlock()
 	}
 
-	for _, p := range peers {
+	limit := min(len(peers), maxMetaInfoPeerAttempts)
+	for _, p := range peers[:limit] {
+		if ctx.Err() != nil {
+			addErr(ctx.Err())
+			break
+		}
 		res, err := c.metainfoRequester.Request(ctx, hash, p)
 		if err != nil {
 			addErr(err)
@@ -272,5 +296,8 @@ func (c *crawler) doRequestMetaInfo(
 		return res, nil
 	}
 
-	return metainforequester.Response{}, errors.Join(errs...)
+	if ctx.Err() != nil {
+		return metainforequester.Response{}, errors.Join(errs...)
+	}
+	return metainforequester.Response{}, errors.Join(append([]error{errMetaInfoPeersExhausted}, errs...)...)
 }

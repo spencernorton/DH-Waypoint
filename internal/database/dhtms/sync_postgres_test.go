@@ -629,26 +629,102 @@ VALUES (decode($1, 'hex'), true, 'mvcc_lower_seq_hold', repeat('a', 64))`, hB)
 	require.NoError(t, err)
 	require.False(t, hlAAdult.Eligible, "content.adult=true trigger + expired-lease SyncOnce must revoke hA before serving resumes")
 
-	// 4. Catalog sync: Post-build new content row emits 'catalog' op -> triggers debounced FullBuild
-	//    so Lookup returns entity_found=true for the newly inserted entity!
+	// 4. Catalog sync: Post-build new content row + alt IDs + L0 torrent sync via /v1/catalog/upsert
+	//    with ZERO FullBuild, and are immediately searchable by tmdb/tvdb/imdb!
 	hGenBefore, err := cli.Health(ctx)
 	require.NoError(t, err)
+	hC := strings.Repeat("3c", 20)
 	_, err = pool.Exec(ctx, `
 INSERT INTO content (type, source, id, title, original_title, release_year, adult, created_at, updated_at)
-VALUES ('movie', 'tmdb', '702', 'Post Build Entity', 'Post Build Entity', 2025, false, now(), now())`)
+VALUES ('tv_show', 'tmdb', '702', 'Post Build Entity', 'Post Build Entity', 2025, false, now(), now())`)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `
+INSERT INTO content_attributes (content_type, content_source, content_id, source, key, value, created_at, updated_at)
+VALUES ('tv_show', 'tmdb', '702', 'tvdb', 'id', '887766', now(), now()),
+       ('tv_show', 'tmdb', '702', 'imdb', 'id', 'tt7020001', now(), now())`)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `
+INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, updated_at)
+VALUES (decode($1, 'hex'), 'Post.Build.Entity.S02E04.1080p.WEB-DL-NTb', 3000000000, false, 'single', now(), now())`, hC)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `
+INSERT INTO torrent_contents (info_hash, content_type, content_source, content_id, episodes, release_group, video_resolution, seeders, leechers, published_at, size, created_at, updated_at)
+VALUES (decode($1, 'hex'), 'tv_show', 'tmdb', '702', '{"2":{"4":{}}}'::jsonb, 'NTb', 'V1080p', 0, 0, now(), 3000000000, now(), now())`, hC)
 	require.NoError(t, err)
 	require.NoError(t, syncer.SyncOnce(ctx))
 
 	hGenAfter, err := cli.Health(ctx)
 	require.NoError(t, err)
-	require.Greater(t, hGenAfter.GenerationID, hGenBefore.GenerationID, "new content insert must trigger catalog rebuild")
+	require.Equal(t, hGenBefore.GenerationID, hGenAfter.GenerationID, "new content insert must sync via L0 catalog overlay without triggering FullBuild")
 
-	luNew, err := cli.Lookup(ctx, LookupRequest{ContentType: 1, ContentSource: "tmdb", ContentID: "702", Tier: TierBase, Limit: 10})
-	require.NoError(t, err)
-	require.True(t, luNew.EntityFound, "post-rebuild lookup for new content row must report entity_found=true")
+	for _, ref := range []struct{ src, id string }{{"tmdb", "702"}, {"tvdb", "887766"}, {"imdb", "tt7020001"}} {
+		luNew, err := cli.Lookup(ctx, LookupRequest{ContentType: 2, ContentSource: ref.src, ContentID: ref.id, Tier: TierBase, Limit: 10})
+		require.NoError(t, err)
+		require.True(t, luNew.EntityFound, "L0 catalog lookup for %s:%s must report entity_found=true", ref.src, ref.id)
+		require.Len(t, luNew.Linked, 1, "L0 torrent must be linked immediately for %s:%s", ref.src, ref.id)
+		require.Equal(t, hC, luNew.Linked[0].InfoHashV1)
+		require.Equal(t, "NTb", luNew.Linked[0].ReleaseGroup)
+		require.False(t, luNew.Linked[0].SeedersAuthoritative)
+	}
 	luMissing, err := cli.Lookup(ctx, LookupRequest{ContentType: 1, ContentSource: "tmdb", ContentID: "999999", Tier: TierBase, Limit: 10})
 	require.NoError(t, err)
 	require.False(t, luMissing.EntityFound, "absent content row must report entity_found=false")
+
+	// 5. Migration 00105 triggers:
+	//    (a) torrent_contents.episodes + release_group updates propagate via 'meta'
+	_, err = pool.Exec(ctx, `
+UPDATE torrent_contents
+SET episodes = '{"2":{"5":{}}}'::jsonb, release_group = 'FLUX'
+WHERE info_hash = decode($1, 'hex')`, hC)
+	require.NoError(t, err)
+	require.NoError(t, syncer.SyncOnce(ctx))
+	luUpdated, err := cli.Lookup(ctx, LookupRequest{ContentType: 2, ContentSource: "tmdb", ContentID: "702", Tier: TierBase, Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, luUpdated.Linked, 1)
+	require.Equal(t, "FLUX", luUpdated.Linked[0].ReleaseGroup)
+	require.Contains(t, luUpdated.Linked[0].EpisodesJson, `"5"`)
+
+	//    (b) torrents_torrent_sources(source='tracker') insert & delete propagate
+	//        seeders_authoritative & tracker_checked_at via 'swarm'
+	_, err = pool.Exec(ctx, `
+INSERT INTO torrent_sources (key, name, created_at, updated_at)
+VALUES ('tracker', 'Tracker', now(), now())
+ON CONFLICT (key) DO NOTHING`)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `
+INSERT INTO torrents_torrent_sources (source, info_hash, seeders, leechers, created_at, updated_at)
+VALUES ('tracker', decode($1, 'hex'), 0, 0, now(), now())`, hC)
+	require.NoError(t, err)
+	require.NoError(t, syncer.SyncOnce(ctx))
+	luAuth, err := cli.Lookup(ctx, LookupRequest{ContentType: 2, ContentSource: "tmdb", ContentID: "702", Tier: TierBase, Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, luAuth.Linked, 1)
+	require.True(t, luAuth.Linked[0].SeedersAuthoritative, "00105 tracker source insert must propagate seeders_authoritative=true")
+	require.Greater(t, luAuth.Linked[0].TrackerCheckedAt, uint32(0))
+
+	_, err = pool.Exec(ctx, `
+DELETE FROM torrents_torrent_sources
+WHERE source = 'tracker' AND info_hash = decode($1, 'hex')`, hC)
+	require.NoError(t, err)
+	require.NoError(t, syncer.SyncOnce(ctx))
+	luCleared, err := cli.Lookup(ctx, LookupRequest{ContentType: 2, ContentSource: "tmdb", ContentID: "702", Tier: TierBase, Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, luCleared.Linked, 1)
+	require.False(t, luCleared.Linked[0].SeedersAuthoritative, "00105 tracker source delete must clear seeders_authoritative")
+	require.Zero(t, luCleared.Linked[0].TrackerCheckedAt)
+
+	//    (c) content_attributes DELETE emits 'catalog_delete' -> rebuild clears deleted alt ID!
+	_, err = pool.Exec(ctx, `
+DELETE FROM content_attributes
+WHERE content_type = 'tv_show' AND content_source = 'tmdb' AND content_id = '702' AND source = 'tvdb' AND key = 'id'`)
+	require.NoError(t, err)
+	var catDelCount int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT COUNT(*) FROM dhtms_outbox WHERE op = 'catalog_delete'`).Scan(&catDelCount))
+	require.Equal(t, 1, catDelCount, "00105 content_attributes DELETE must emit op='catalog_delete'")
+	require.NoError(t, syncer.SyncOnce(ctx))
+	luDeletedAlt, err := cli.Lookup(ctx, LookupRequest{ContentType: 2, ContentSource: "tvdb", ContentID: "887766", Tier: TierBase, Limit: 10})
+	require.NoError(t, err)
+	require.False(t, luDeletedAlt.EntityFound, "deleted tvdb alt ID must no longer resolve after catalog_delete rebuild")
 }
 
 type postSnapshotTransport struct {

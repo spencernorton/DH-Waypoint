@@ -16,12 +16,21 @@ type Responder interface {
 	Respond(context.Context, dht.RecvMsg) (dht.Return, error)
 }
 
+// AnnouncedPeer carries a validated inbound announce_peer notification so the
+// crawler can fast-path freshly announced infohashes directly to metadata fetch.
+type AnnouncedPeer struct {
+	InfoHash protocol.ID
+	Addr     netip.AddrPort
+	From     netip.AddrPort
+}
+
 type responder struct {
 	nodeID                   protocol.ID
 	nodeIDv6                 protocol.ID
 	kTable                   ktable.Table
 	tokenSecret              []byte
 	sampleInfoHashesInterval int64
+	announcedPeers           chan<- AnnouncedPeer
 }
 
 // maxPeersPerReply bounds a get_peers reply. UDP does not prove where a query
@@ -163,9 +172,17 @@ func (r responder) Respond(_ context.Context, msg dht.RecvMsg) (ret dht.Return, 
 			return
 		}
 
+		fromAddr := netip.AddrPortFrom(msg.From.Addr().Unmap(), msg.From.Port())
+		peerAddr := netip.AddrPortFrom(msg.From.Addr().Unmap(), msg.AnnouncePort())
 		r.kTable.BatchCommand(ktable.PutHash{ID: args.InfoHash, Peers: []ktable.HashPeer{{
-			Addr: netip.AddrPortFrom(msg.From.Addr().Unmap(), msg.AnnouncePort()),
+			Addr: peerAddr,
 		}}})
+		if r.announcedPeers != nil && protocol.IsPublicAddr(peerAddr.Addr()) && peerAddr.Port() != 0 {
+			select {
+			case r.announcedPeers <- AnnouncedPeer{InfoHash: args.InfoHash, Addr: peerAddr, From: fromAddr}:
+			default:
+			}
+		}
 	case dht.QSampleInfohashes:
 		result := r.kTable.SampleHashesAndNodes()
 		samples := make(dht.CompactInfohashes, 0, len(result.Hashes))

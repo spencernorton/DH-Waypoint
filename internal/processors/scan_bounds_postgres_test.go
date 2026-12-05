@@ -516,12 +516,12 @@ func TestSbScanBoundAdmitsFirstHashOfEachClass(t *testing.T) {
 	require.Equal(t, 1.0, sbAdmission(s, "bounded"))
 	var jobs [][]byte
 	require.NoError(t, p.QueryRow(testContext, `SELECT array_agg(info_hash ORDER BY info_hash) FROM processor_jobs`).Scan(&jobs))
-	require.Equal(t, [][]byte{r1, o1, c1}, jobs)
+	require.Equal(t, [][]byte{r1, o2, c1}, jobs)
 	var states []string
 	require.NoError(t, p.QueryRow(testContext, `SELECT array_agg(state ORDER BY info_hash) FROM processor_reprocess_requests`).Scan(&states))
 	require.Equal(t, []string{"queued", "ready"}, states)
-	_, ok := sbOutbox(t, p, o2)
-	require.True(t, ok, "the second outbox hash waits for the next tick")
+	_, ok := sbOutbox(t, p, o1)
+	require.True(t, ok, "the older fresh outbox hash waits for the next tick")
 	var cursor []byte
 	require.NoError(t, p.QueryRow(testContext, `SELECT scan_after FROM processor_control`).Scan(&cursor))
 	require.Equal(t, c1, cursor, "the cursor stops at the last processed hash")

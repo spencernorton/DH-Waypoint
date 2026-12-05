@@ -429,3 +429,532 @@ fn empty_volume_boot_ndjson_generation_build_and_hot_reload() {
     srv.join().unwrap();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn l0_catalog_upsert_and_full_hit_hydration_zero_fullbuild() {
+    let base = std::env::temp_dir().join(format!(
+        "dh_tmsd_l0_cat_hydrate_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let db_root = base.join("db");
+    let wal_dir = base.join("wal");
+    let sock_path = base.join("dh-tmsd.sock");
+    let tok = "catalog-hydrate-token";
+
+    let host = Arc::new(
+        EngineHost::open_or_init(&db_root, &wal_dir, 1, 60_000, false)
+            .expect("open_or_init must succeed"),
+    );
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let sock_clone = sock_path.clone();
+    let host_clone = Arc::clone(&host);
+    let shut_clone = Arc::clone(&shutdown);
+    let srv = std::thread::spawn(move || {
+        serve_unix(
+            host_clone,
+            &sock_clone,
+            Some(Arc::new(tok.to_string())),
+            shut_clone,
+        )
+        .unwrap();
+    });
+    for _ in 0..100 {
+        if sock_path.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as u32;
+    let base_checked_at = now_s - 300;
+    let h_base = "aa".repeat(20);
+    let h_dht_zero = "bb".repeat(20);
+    let h_l0 = "cc".repeat(20);
+
+    // Build initial generation with 1 catalog entity + 2 docs (one tracker-authoritative with episodes_json/release_group, one DHT bloom-zero).
+    let ndjson = format!(
+        concat!(
+            r#"{{"kind":"header","pg_lsn":10,"lease_ttl_ms":60000,"pg_lsn_text":"0/A"}}"#,
+            "\n",
+            r#"{{"kind":"catalog","entity_id":1,"content_type":2,"source":"tmdb","id":"1399","title":"Fictional Thrones","year":2011,"alt_identifiers":[["imdb","tt0944947"]]}}"#,
+            "\n",
+            r#"{{"kind":"doc","info_hash_v1":"{h_base}","name":"Fictional.Thrones.Special.Release.1080p.WEB-DL-NTb","size_bytes":4000000000,"content_type":2,"entity_id":1,"year":2011,"published_epoch":{now},"created_epoch":{now},"authoritative_policy":true,"pub_approved":true,"seeders":42,"leechers":5,"episodes_json":"{{\"2\":{{\"4\":{{}}}}}}","release_group":"NTb","seeders_authoritative":true,"tracker_checked_at":{checked}}}"#,
+            "\n",
+            r#"{{"kind":"doc","info_hash_v1":"{h_dht_zero}","name":"Fictional.Thrones.Fresh.DHT.1080p.WEB-DL-FLUX","size_bytes":3500000000,"content_type":2,"entity_id":1,"year":2011,"published_epoch":{now},"created_epoch":{now},"authoritative_policy":true,"pub_approved":true,"seeders":0,"leechers":0,"episodes_json":"{{\"2\":{{\"5\":{{}}}}}}","release_group":"FLUX","seeders_authoritative":false,"tracker_checked_at":0}}"#,
+            "\n"
+        ),
+        h_base = h_base,
+        h_dht_zero = h_dht_zero,
+        now = now_s,
+        checked = base_checked_at,
+    );
+    let (st, built) = unix_req(
+        &sock_path,
+        "POST",
+        "/v1/generation/build",
+        Some(&ndjson),
+        Some(tok),
+    );
+    assert_eq!(st, 200, "build failed: {built}");
+    let gen_id = built["generation_id"].as_u64().unwrap();
+
+    // 1. Verify base doc indexed episodes_json (S02E04 NOT in release name!) and hydrated all fields!
+    let (st, lu_base) = unix_req(
+        &sock_path,
+        "POST",
+        "/v1/lookup",
+        Some(
+            r#"{"content_type":2,"content_source":"imdb","content_id":"tt0944947","season":2,"episode":4,"tier":"pub"}"#,
+        ),
+        Some(tok),
+    );
+    assert_eq!(st, 200, "lookup base failed: {lu_base}");
+    assert_eq!(lu_base["entity_found"], true);
+    let linked = lu_base["linked"].as_array().unwrap();
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0]["info_hash_v1"], h_base);
+    assert_eq!(linked[0]["content_source"], "tmdb");
+    assert_eq!(linked[0]["content_id"], "1399");
+    assert_eq!(linked[0]["content_title"], "Fictional Thrones");
+    assert_eq!(linked[0]["episodes_json"], r#"{"2":{"4":{}}}"#);
+    assert_eq!(linked[0]["release_group"], "NTb");
+    assert_eq!(linked[0]["seeders_authoritative"], true);
+    assert_eq!(linked[0]["tracker_checked_at"], base_checked_at);
+
+    // 1b. Verify non-authoritative DHT bloom-zero doc preserves seeders_authoritative=false, tracker_checked_at=0!
+    let (st, lu_dht) = unix_req(
+        &sock_path,
+        "POST",
+        "/v1/lookup",
+        Some(
+            r#"{"content_type":2,"content_source":"tmdb","content_id":"1399","season":2,"episode":5,"tier":"pub"}"#,
+        ),
+        Some(tok),
+    );
+    assert_eq!(st, 200);
+    let dht_linked = lu_dht["linked"].as_array().unwrap();
+    assert_eq!(dht_linked.len(), 1);
+    assert_eq!(dht_linked[0]["info_hash_v1"], h_dht_zero);
+    assert_eq!(dht_linked[0]["seeders"], 0);
+    assert_eq!(dht_linked[0]["seeders_authoritative"], false);
+    assert_eq!(dht_linked[0]["tracker_checked_at"], 0);
+
+    // 2. Unauthenticated /v1/catalog/upsert rejected with 401!
+    let (st, _) = unix_req(
+        &sock_path,
+        "POST",
+        "/v1/catalog/upsert",
+        Some(r#"{"content_type":2,"source":"tmdb","id":"9999","title":"Unauth"}"#),
+        None,
+    );
+    assert_eq!(st, 401);
+
+    // 3. Upsert a brand-new TV catalog entity via /v1/catalog/upsert (with tvdb + imdb alt IDs) -> monotonic entity_id > 1!
+    let (st, cat_resp) = unix_req(
+        &sock_path,
+        "POST",
+        "/v1/catalog/upsert",
+        Some(
+            r#"{"content_type":2,"source":"tmdb","id":"9001","title":"Brand New Series","original_title":"Brand New Series","release_year":2026,"alt_identifiers":[{"source":"tvdb","id":"445566"},{"source":"imdb","id":"tt7654321"}]}"#,
+        ),
+        Some(tok),
+    );
+    assert_eq!(st, 200, "catalog upsert failed: {cat_resp}");
+    let new_eid = cat_resp["entity_id"].as_u64().unwrap();
+    assert!(
+        new_eid >= 2,
+        "new entity_id must be above mmap catalog len: {new_eid}"
+    );
+
+    // 4. Insert a live L0 torrent linked to new_eid with episodes_json S04E07 + release_group + tracker_checked_at!
+    let l0_checked = now_s - 60;
+    let l0_req = format!(
+        r#"{{"docs":[{{"info_hash_v1":"{h_l0}","name":"Brand.New.Series.Cut.2160p.WEB-DL","size_bytes":6000000000,"content_type":2,"resolution":8,"entity_id":{eid},"year":2026,"published_epoch":{now},"created_epoch":{now},"episodes_json":"{{\"4\":{{\"7\":{{}}}}}}","release_group":"FLUX","seeders_authoritative":true,"tracker_checked_at":{chk}}}],"sync":true}}"#,
+        h_l0 = h_l0,
+        eid = new_eid,
+        now = now_s,
+        chk = l0_checked,
+    );
+    let (st, l0_resp) = unix_req(
+        &sock_path,
+        "POST",
+        "/v1/l0/upsert",
+        Some(&l0_req),
+        Some(tok),
+    );
+    assert_eq!(st, 200, "l0 upsert failed: {l0_resp}");
+    let dyn_doc_id = l0_resp["doc_ids"][0].as_u64().unwrap();
+    let grant = format!(
+        r#"{{"ops":[{{"op":"grant_base","doc_id":{dyn_doc_id}}},{{"op":"grant_pub","doc_id":{dyn_doc_id}}}],"pg_lsn":11,"sync":true,"rebuild_snapshot":true}}"#
+    );
+    let (st, _) = unix_req(
+        &sock_path,
+        "POST",
+        "/v1/policy/batch",
+        Some(&grant),
+        Some(tok),
+    );
+    assert_eq!(st, 200);
+
+    // 5. Immediately searchable by tmdb, tvdb, AND imdb (with season=4, episode=7 from episodes_json!) with ZERO FullBuild!
+    for (src, id) in [("tmdb", "9001"), ("tvdb", "445566"), ("imdb", "tt7654321")] {
+        let q = format!(
+            r#"{{"content_type":2,"content_source":"{src}","content_id":"{id}","season":4,"episode":7,"tier":"pub"}}"#
+        );
+        let (st, lu) = unix_req(&sock_path, "POST", "/v1/lookup", Some(&q), Some(tok));
+        assert_eq!(st, 200, "lookup {src}:{id} failed: {lu}");
+        assert_eq!(lu["entity_found"], true, "entity_found for {src}:{id}");
+        let hits = lu["linked"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "expected 1 hit for {src}:{id}, got {lu}");
+        assert_eq!(hits[0]["info_hash_v1"], h_l0);
+        assert_eq!(hits[0]["content_source"], "tmdb");
+        assert_eq!(hits[0]["content_id"], "9001");
+        assert_eq!(hits[0]["content_title"], "Brand New Series");
+        assert_eq!(hits[0]["year"], 2026);
+        assert_eq!(hits[0]["episodes_json"], r#"{"4":{"7":{}}}"#);
+        assert_eq!(hits[0]["release_group"], "FLUX");
+        assert_eq!(hits[0]["seeders_authoritative"], true);
+        assert_eq!(hits[0]["tracker_checked_at"], l0_checked);
+        assert_eq!(hits[0]["alt_identifiers"].as_array().unwrap().len(), 2);
+    }
+
+    // 6. Updating existing mmap entity 1 with a new tvdb alt ID reuses entity_id=1 and makes base docs searchable by tvdb!
+    let (st, upd_resp) = unix_req(
+        &sock_path,
+        "POST",
+        "/v1/catalog/upsert",
+        Some(
+            r#"{"content_type":2,"source":"tmdb","id":"1399","title":"Fictional Thrones","release_year":2011,"alt_identifiers":[{"source":"imdb","id":"tt0944947"},{"source":"tvdb","id":"121361"}]}"#,
+        ),
+        Some(tok),
+    );
+    assert_eq!(st, 200, "update existing entity failed: {upd_resp}");
+    assert_eq!(upd_resp["entity_id"], 1);
+    let (st, lu_tvdb) = unix_req(
+        &sock_path,
+        "POST",
+        "/v1/lookup",
+        Some(r#"{"content_type":2,"content_source":"tvdb","content_id":"121361","tier":"pub"}"#),
+        Some(tok),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(lu_tvdb["entity_found"], true);
+    assert_eq!(lu_tvdb["linked"].as_array().unwrap().len(), 2);
+
+    // Generation ID NEVER incremented (ZERO FullBuild)!
+    let (st, health) = unix_req(&sock_path, "GET", "/v1/health", None, None);
+    assert_eq!(st, 200);
+    assert_eq!(health["generation_id"], gen_id);
+
+    shutdown.store(true, Ordering::Release);
+    srv.join().unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_swarm_auth_wal_catalog_wal_truncation_and_l0_title_term_replay() {
+    use dh_tmsd::engine::{
+        CatalogAltIdentifier, CatalogUpsertRequest, DaemonEngine, L0UpsertItem, L0UpsertRequest,
+        LookupRequest, SearchRequest, SwarmUpdateItem, SwarmUpdateRequest,
+    };
+    use std::io::Write;
+
+    let base = std::env::temp_dir().join(format!("dhtms_restart_wal_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let db_root = base.join("db");
+    let wal_dir = base.join("wal");
+    std::fs::create_dir_all(&db_root).unwrap();
+    std::fs::create_dir_all(&wal_dir).unwrap();
+
+    let host = EngineHost::open_or_init(&db_root, &wal_dir, 1, 60_000, false)
+        .expect("open_or_init must succeed");
+
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as u32;
+    let h_base = "1a".repeat(20);
+    let h_l0 = "2b".repeat(20);
+
+    let ndjson = format!(
+        concat!(
+            r#"{{"kind":"header","pg_lsn":10,"lease_ttl_ms":60000,"pg_lsn_text":"0/A"}}"#,
+            "\n",
+            r#"{{"kind":"catalog","entity_id":1,"content_type":2,"source":"tmdb","id":"1399","title":"Fictional Thrones","year":2011,"alt_identifiers":[["imdb","tt0944947"]]}}"#,
+            "\n",
+            r#"{{"kind":"doc","info_hash_v1":"{h_base}","name":"Fictional.Thrones.S01E01.1080p.WEB-DL","size_bytes":2000000000,"content_type":2,"entity_id":1,"year":2011,"published_epoch":{now},"created_epoch":{now},"authoritative_policy":true,"pub_approved":true,"seeders":0,"leechers":0,"seeders_authoritative":false,"tracker_checked_at":0}}"#,
+            "\n"
+        ),
+        h_base = h_base,
+        now = now_s,
+    );
+    let built = host
+        .build_and_swap(std::io::Cursor::new(ndjson.as_bytes()))
+        .expect("build_and_swap");
+    let gen_id = built.generation_id;
+    let gen_wal_dir = wal_dir.join(format!("gen-{gen_id:016x}"));
+
+    {
+        let eng = host.load();
+
+        // 1. NIT1: content_type=0 upsert for existing mmap TV entity (ct=2) reuses entity_id=1.
+        let upd = eng
+            .handle_catalog_upsert(CatalogUpsertRequest {
+                content_type: 0,
+                source: "tmdb".into(),
+                id: "1399".into(),
+                title: "Fictional Thrones".into(),
+                original_title: String::new(),
+                release_year: 2011,
+                adult: false,
+                alt_identifiers: vec![
+                    CatalogAltIdentifier {
+                        source: "imdb".into(),
+                        id: "tt0944947".into(),
+                    },
+                    CatalogAltIdentifier {
+                        source: "tvdb".into(),
+                        id: "121361".into(),
+                    },
+                ],
+            })
+            .expect("catalog upsert ct=0");
+        assert_eq!(
+            upd.entity_id, 1,
+            "ct=0 must probe mmap 1u8/2u8 and reuse entity_id=1"
+        );
+
+        // 2. B4: Set authoritative tracker verdict via handle_swarm_update, then send a
+        //    partial update with seeders_authoritative=None -> must preserve true!
+        let checked_1 = now_s - 120;
+        let checked_2 = now_s - 30;
+        eng.handle_swarm_update(SwarmUpdateRequest {
+            updates: vec![SwarmUpdateItem {
+                doc_id: Some(0),
+                info_hash: None,
+                seeders: Some(18),
+                leechers: Some(3),
+                checked_epoch_min: checked_1 / 60,
+                tracker_id: 1,
+                seeders_authoritative: Some(true),
+                tracker_checked_at: Some(checked_1),
+            }],
+            sync: true,
+        })
+        .expect("swarm update 1");
+        eng.handle_swarm_update(SwarmUpdateRequest {
+            updates: vec![SwarmUpdateItem {
+                doc_id: Some(0),
+                info_hash: None,
+                seeders: Some(21),
+                leechers: Some(4),
+                checked_epoch_min: checked_2 / 60,
+                tracker_id: 1,
+                seeders_authoritative: None,
+                tracker_checked_at: Some(checked_2),
+            }],
+            sync: true,
+        })
+        .expect("swarm update 2 partial");
+
+        // 3. SF6: Upsert a new L0 catalog entity with distinctive title + original_title,
+        //    and link an L0 doc whose release name does NOT contain those words.
+        let cat = eng
+            .handle_catalog_upsert(CatalogUpsertRequest {
+                content_type: 2,
+                source: "tmdb".into(),
+                id: "95479".into(),
+                title: "Severance".into(),
+                original_title: "Lumon Chronicles".into(),
+                release_year: 2022,
+                adult: false,
+                alt_identifiers: vec![CatalogAltIdentifier {
+                    source: "tvdb".into(),
+                    id: "371980".into(),
+                }],
+            })
+            .expect("catalog upsert new");
+        assert!(cat.entity_id >= 2);
+
+        let l0_resp = eng
+            .handle_l0_upsert(L0UpsertRequest {
+                docs: vec![L0UpsertItem {
+                    doc_id: None,
+                    info_hash_v1: Some(h_l0.clone()),
+                    info_hash_v2: None,
+                    name: "Screener.Cut.2026.1080p.WEB-DL".into(),
+                    size_bytes: 3_000_000_000,
+                    content_type: 2,
+                    resolution: 3,
+                    is_anime: false,
+                    is_3d: false,
+                    video_3d: 0,
+                    video_source: 0,
+                    video_codec: 0,
+                    entity_id: cat.entity_id,
+                    year: 2026,
+                    published_epoch: now_s,
+                    created_epoch: now_s,
+                    files_count: 1,
+                    file_paths: Vec::new(),
+                    files: Vec::new(),
+                    episodes_json: None,
+                    release_group: Some("FLUX".into()),
+                    seeders_authoritative: false,
+                    tracker_checked_at: 0,
+                }],
+                sync: true,
+            })
+            .expect("l0 upsert");
+        let dyn_id = l0_resp.doc_ids[0];
+        let grant_body = format!(
+            r#"{{"ops":[{{"op":"grant_base","doc_id":{dyn_id}}},{{"op":"grant_pub","doc_id":{dyn_id}}}],"pg_lsn":11,"sync":true,"rebuild_snapshot":true}}"#
+        );
+        eng.handle_policy_batch(grant_body.as_bytes())
+            .expect("grant policy");
+    }
+    drop(host);
+
+    // 4. Simulate partial trailing crash writes on BOTH catalog_l0.wal (SF2) and swarm_auth.wal (B4).
+    for wal_name in ["catalog_l0.wal", "swarm_auth.wal"] {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(gen_wal_dir.join(wal_name))
+            .unwrap();
+        f.write_all(br#"{"doc_id":999,"truncated_crash"#).unwrap();
+        f.flush().unwrap();
+    }
+
+    // 5. Reopen DaemonEngine from disk (simulating daemon restart!).
+    let reopened = DaemonEngine::open(&db_root, &wal_dir, 12, 60_000)
+        .expect("reopen DaemonEngine after crash-truncated WALs");
+
+    // Verify B4: seeders_authoritative=true and tracker_checked_at survived restart AND partial update!
+    let lu = reopened
+        .handle_lookup(LookupRequest {
+            entity_id: 0,
+            content_type: 2,
+            content_source: "tmdb".into(),
+            content_id: "1399".into(),
+            titles: Vec::new(),
+            year: 0,
+            season: None,
+            episode: None,
+            tier: "pub".into(),
+            limit: 10,
+            include_files: false,
+            require_v1: false,
+            now_epoch: None,
+        })
+        .expect("lookup after restart");
+    assert_eq!(lu.linked.len(), 1);
+    assert_eq!(lu.linked[0].info_hash_v1.as_deref(), Some(h_base.as_str()));
+    assert_eq!(lu.linked[0].seeders, Some(21));
+    assert!(
+        lu.linked[0].seeders_authoritative,
+        "seeders_authoritative=true must survive restart and partial swarm update"
+    );
+    assert_eq!(
+        lu.linked[0].tracker_checked_at,
+        now_s - 30,
+        "tracker_checked_at must survive restart"
+    );
+
+    // Verify SF6: replayed L0 doc is still searchable by catalog title AND original_title!
+    for q in ["severance", "lumon chronicles"] {
+        let sr = reopened
+            .handle_search(SearchRequest {
+                query: q.into(),
+                mode: "and".into(),
+                tier: "pub".into(),
+                limit: 10,
+                tv_season: None,
+                tv_episode: None,
+                include_facets: false,
+                include_files: false,
+                any_clauses: Vec::new(),
+                min_seeders: None,
+                require_v1: false,
+                now_epoch: None,
+            })
+            .expect("search replayed l0 by catalog title");
+        assert_eq!(
+            sr.docs.len(),
+            1,
+            "replayed L0 doc must remain searchable by catalog term '{q}' after restart"
+        );
+        assert_eq!(sr.docs[0].info_hash_v1.as_deref(), Some(h_l0.as_str()));
+    }
+
+    // Verify SF2 + B4 truncation recovery: subsequent appends after reopen MUST NOT glue onto
+    // the truncated crash bytes and MUST survive a second restart!
+    let cat2 = reopened
+        .handle_catalog_upsert(CatalogUpsertRequest {
+            content_type: 1,
+            source: "tmdb".into(),
+            id: "77777".into(),
+            title: "Post Crash Movie".into(),
+            original_title: String::new(),
+            release_year: 2025,
+            adult: false,
+            alt_identifiers: vec![CatalogAltIdentifier {
+                source: "imdb".into(),
+                id: "tt7777700".into(),
+            }],
+        })
+        .expect("post-truncation catalog upsert");
+    reopened
+        .handle_swarm_update(SwarmUpdateRequest {
+            updates: vec![SwarmUpdateItem {
+                doc_id: Some(0),
+                info_hash: None,
+                seeders: Some(25),
+                leechers: Some(5),
+                checked_epoch_min: now_s / 60,
+                tracker_id: 1,
+                seeders_authoritative: Some(true),
+                tracker_checked_at: Some(now_s),
+            }],
+            sync: true,
+        })
+        .expect("post-truncation swarm update");
+    drop(reopened);
+
+    let reopened2 =
+        DaemonEngine::open(&db_root, &wal_dir, 13, 60_000).expect("second reopen must succeed");
+    assert!(
+        reopened2
+            .find_by_canonical(1, "tmdb", "77777")
+            .unwrap()
+            .is_some_and(|r| r.entity_id == cat2.entity_id),
+        "catalog upsert appended after crash-line truncation must survive next restart"
+    );
+    let lu2 = reopened2
+        .handle_lookup(LookupRequest {
+            entity_id: 0,
+            content_type: 2,
+            content_source: "tmdb".into(),
+            content_id: "1399".into(),
+            titles: Vec::new(),
+            year: 0,
+            season: None,
+            episode: None,
+            tier: "pub".into(),
+            limit: 10,
+            include_files: false,
+            require_v1: false,
+            now_epoch: None,
+        })
+        .expect("lookup after second restart");
+    assert_eq!(lu2.linked[0].tracker_checked_at, now_s);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
