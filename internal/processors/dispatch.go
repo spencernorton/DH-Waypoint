@@ -12,10 +12,11 @@ import (
 // the oldest due job and reserves every other successful claim for that order.
 // Hints never grant a lease or alter a prepared job, a retry time or a review.
 type dispatchOrder struct {
-	gate       chan struct{}
-	mappedTurn bool
-	mapped     []string
-	retryAfter time.Time
+	gate            chan struct{}
+	mappedTurn      bool
+	mapped          []string
+	retryAfter      time.Time
+	leaseProjection bool
 }
 
 func (order *dispatchOrder) claimed(id string) {
