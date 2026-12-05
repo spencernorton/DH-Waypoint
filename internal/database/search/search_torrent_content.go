@@ -65,7 +65,9 @@ func (s search) TorrentContent(ctx context.Context, options ...query.Option) (To
 
 func (s search) torrentContent(ctx context.Context, serial bool, options ...query.Option) (TorrentContentResult, error) {
 	underlyingDB := s.q.TorrentContent.WithContext(ctx).UnderlyingDB()
-	hasPayloadGate := s.adultPolicy != nil && s.adultPolicy.RequiresPayloadEvidence()
+	hasPayloadGate := s.adultPolicy.RequiresPayloadEvidence()
+	consumerFeed, _ := ctx.Value(torznabFeedKey{}).(bool)
+	pointReview := consumerFeed && s.adultPolicy.RequiresEnglishMainAudio() && !hasPayloadGate
 	bm25Enabled := !hasPayloadGate &&
 		ResolveBM25Mode() != BM25ModeOff &&
 		HasParadeDBBM25(ctx, underlyingDB)
@@ -106,6 +108,9 @@ func (s search) torrentContent(ctx context.Context, serial bool, options ...quer
 			candidates := q.TorrentContent.WithContext(ctx).ReadDB()
 			if s.adultPolicy != nil {
 				predicate := s.adultPolicy.TorrentCondition(model.TableNameTorrentContent)
+				if pointReview {
+					predicate = s.adultPolicy.CandidateTorrentCondition(model.TableNameTorrentContent)
+				}
 				base = base.Scopes(func(d gen.Dao) gen.Dao {
 					do := d.(*gen.DO)
 					do.ReplaceDB(do.UnderlyingDB().Where(predicate))
@@ -174,6 +179,14 @@ func TorrentContentDefaultHydrate() query.Option {
 		HydrateTorrentContentTorrent(),
 		HydrateTorrentContentContent(),
 	)
+}
+
+type torznabFeedKey struct{}
+
+// WithTorznabFeed tells the searcher that a bounded Torznab page can walk
+// the publication order index and check its review by hash as it goes.
+func WithTorznabFeed(ctx context.Context) context.Context {
+	return context.WithValue(ctx, torznabFeedKey{}, true)
 }
 
 // TorrentContentTorznabOption is the lean default option for Torznab searches,
