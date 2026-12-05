@@ -2,15 +2,19 @@ package seeds
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"testing"
 	"time"
 
+	"github.com/anacrolix/torrent/types/infohash"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 )
 
 func seedsTestPool(t *testing.T) *pgxpool.Pool {
@@ -39,7 +43,7 @@ func seedsTestPool(t *testing.T) *pgxpool.Pool {
 			_ = conn.Close(context.Background())
 		}
 	})
-	_, err = pool.Exec(ctx, `create table torrents(info_hash bytea primary key,info_hash_v2 bytea,name text not null default 'Synthetic.Allowed.Release',private boolean not null default false);
+	_, err = pool.Exec(ctx, `create table torrents(info_hash bytea primary key,info_hash_v2 bytea,name text not null default 'Synthetic.Allowed.Release',private boolean not null default false,created_at timestamptz not null default now());
 create table torrent_tracker_seeds(info_hash bytea primary key,tracker_known boolean,seeders int,leechers int,completed int,best_tracker text,checked_at timestamptz,peak_seeders int,prev_seeders int,last_positive_at timestamptz);
 create table torrents_torrent_sources(source text,info_hash bytea,seeders int,leechers int,created_at timestamptz,updated_at timestamptz,primary key(source,info_hash));
 create table torrent_liveness(info_hash bytea primary key,status text,last_qb_state text,suspect_first_seen_at timestamptz,suspect_observations int default 0,last_observed_at timestamptz,blacklisted_at timestamptz,next_revalidate_at timestamptz,alive_source text,updated_at timestamptz);
@@ -105,4 +109,261 @@ func TestPostgresLeechersPositiveHistoryAndCoverage(t *testing.T) {
 	var status string
 	require.NoError(t, pool.QueryRow(ctx, `select status from torrent_liveness where info_hash=$1`, hash).Scan(&status))
 	require.Equal(t, "dead", status)
+}
+
+func seedRunnerWithSeededRow(t *testing.T, pool *pgxpool.Pool, trackerURLs []string) *Runner {
+	t.Helper()
+	cfg := NewDefaultConfig()
+	cfg.BatchSize = 16
+	cfg.MinRescrapeAge = time.Hour
+	cfg.Concurrency = len(trackerURLs)
+	cfg.PerTrackerInterval = 0
+	cfg.ScrapeTimeout = 2 * time.Second
+	cfg.TrackerUrls = trackerURLs
+	lp := lazy.New(func() (*pgxpool.Pool, error) { return pool, nil })
+	return NewRunner(cfg, lp, nil, nil, zap.NewNop().Sugar())
+}
+
+func insertStaleSeededTorrent(t *testing.T, pool *pgxpool.Pool, id uint32, seeders int) []byte {
+	t.Helper()
+	ctx := context.Background()
+	h := make([]byte, 20)
+	binary.BigEndian.PutUint32(h[16:], id)
+	_, err := pool.Exec(ctx, `insert into torrents(info_hash,name,private,created_at) values($1,$2,false,now()-interval '72 hours')`, h, fmt.Sprintf("Synthetic.Release.%d", id))
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `insert into torrent_contents(id,info_hash,content_type,seeders,leechers) values($1,$2,'movie',$3,1)`, fmt.Sprintf("c-%d", id), h, seeders)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `insert into torrent_tracker_seeds(info_hash,tracker_known,seeders,leechers,completed,best_tracker,checked_at,peak_seeders,last_positive_at)
+ values($1,true,$2,1,5,'udp://prior:1337',now()-interval '48 hours',$2,now()-interval '48 hours')`, h, seeders)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `insert into torrents_torrent_sources(source,info_hash,seeders,leechers,created_at,updated_at)
+ values('tracker',$1,$2,1,now()-interval '48 hours',now()-interval '48 hours')`, h, seeders)
+	require.NoError(t, err)
+	return h
+}
+
+func TestPostgresOfflineCircuitBreakerPreservesExistingSeeders(t *testing.T) {
+	ctx := context.Background()
+	pool := seedsTestPool(t)
+	h := insertStaleSeededTorrent(t, pool, 1, 42)
+	trackers := []string{"udp://t1.invalid:80", "udp://t2.invalid:80", "udp://t3.invalid:80"}
+	r := seedRunnerWithSeededRow(t, pool, trackers)
+	r.scraper.scrape = func(context.Context, string, []infohash.T) ([]scrapeItem, error) {
+		return nil, errors.New("network unreachable")
+	}
+
+	st, err := r.RunBatch(ctx, true)
+	require.ErrorIs(t, err, ErrAllTrackersUnreachable)
+	require.Zero(t, st.RespondedTrackers)
+	require.Zero(t, st.SourcesCleared)
+	require.Zero(t, st.SourcesUpserted)
+
+	var ledgerKnown bool
+	var ledgerSeeders, sourceSeeders, contentSeeders int
+	require.NoError(t, pool.QueryRow(ctx, `select tracker_known,seeders from torrent_tracker_seeds where info_hash=$1`, h).Scan(&ledgerKnown, &ledgerSeeders))
+	require.True(t, ledgerKnown)
+	require.Equal(t, 42, ledgerSeeders)
+	require.NoError(t, pool.QueryRow(ctx, `select seeders from torrents_torrent_sources where source='tracker' and info_hash=$1`, h).Scan(&sourceSeeders))
+	require.Equal(t, 42, sourceSeeders)
+	require.NoError(t, pool.QueryRow(ctx, `select seeders from torrent_contents where info_hash=$1`, h).Scan(&contentSeeders))
+	require.Equal(t, 42, contentSeeders)
+}
+
+func TestPostgresQuorumProtectionPreservesUnknownWhileUpsertingKnown(t *testing.T) {
+	ctx := context.Background()
+	pool := seedsTestPool(t)
+	hPos := insertStaleSeededTorrent(t, pool, 1, 10)
+	hZero := insertStaleSeededTorrent(t, pool, 2, 15)
+	hUnk := insertStaleSeededTorrent(t, pool, 3, 77)
+
+	trackers := []string{"udp://t1.invalid:80", "udp://t2.invalid:80", "udp://t3.invalid:80"}
+	r := seedRunnerWithSeededRow(t, pool, trackers)
+	r.scraper.scrape = func(_ context.Context, trackerURL string, chunk []infohash.T) ([]scrapeItem, error) {
+		if trackerURL != "udp://t1.invalid:80" {
+			return nil, errors.New("tracker offline")
+		}
+		items := make([]scrapeItem, len(chunk))
+		for i, ih := range chunk {
+			switch string(ih[:]) {
+			case string(hPos):
+				items[i] = scrapeItem{Seeders: 25, Leechers: 3, Completed: 100}
+			case string(hZero):
+				items[i] = scrapeItem{Seeders: 0, Leechers: 0, Completed: 9}
+			default:
+				items[i] = scrapeItem{} // unknown to t1
+			}
+		}
+		return items, nil
+	}
+
+	st, err := r.RunBatch(ctx, true)
+	require.NoError(t, err)
+	require.Equal(t, 1, st.RespondedTrackers)
+	require.Equal(t, 2, st.SourcesUpserted)
+	require.Zero(t, st.SourcesCleared, "1 of 3 responding trackers must not clear unknown tracker sources")
+
+	var posSeeders, zeroSeeders, unkSourceSeeders, unkContentSeeders int
+	require.NoError(t, pool.QueryRow(ctx, `select seeders from torrent_contents where info_hash=$1`, hPos).Scan(&posSeeders))
+	require.Equal(t, 25, posSeeders)
+	require.NoError(t, pool.QueryRow(ctx, `select seeders from torrent_contents where info_hash=$1`, hZero).Scan(&zeroSeeders))
+	require.Equal(t, 0, zeroSeeders)
+	require.NoError(t, pool.QueryRow(ctx, `select seeders from torrents_torrent_sources where source='tracker' and info_hash=$1`, hUnk).Scan(&unkSourceSeeders))
+	require.Equal(t, 77, unkSourceSeeders, "unknown hash must keep existing tracker source row under degraded quorum")
+	require.NoError(t, pool.QueryRow(ctx, `select seeders from torrent_contents where info_hash=$1`, hUnk).Scan(&unkContentSeeders))
+	require.Equal(t, 77, unkContentSeeders, "unknown hash must keep denormalized seeders under degraded quorum")
+}
+
+func TestPostgresHealthyCyclePersistsAndClearsUnknown(t *testing.T) {
+	ctx := context.Background()
+	pool := seedsTestPool(t)
+	hPos := insertStaleSeededTorrent(t, pool, 1, 10)
+	hZero := insertStaleSeededTorrent(t, pool, 2, 15)
+	hUnk := insertStaleSeededTorrent(t, pool, 3, 77)
+
+	trackers := []string{"udp://t1.invalid:80", "udp://t2.invalid:80", "udp://t3.invalid:80"}
+	r := seedRunnerWithSeededRow(t, pool, trackers)
+	r.scraper.scrape = func(_ context.Context, trackerURL string, chunk []infohash.T) ([]scrapeItem, error) {
+		if trackerURL == "udp://t3.invalid:80" {
+			return nil, errors.New("one tracker down")
+		}
+		items := make([]scrapeItem, len(chunk))
+		for i, ih := range chunk {
+			switch string(ih[:]) {
+			case string(hPos):
+				items[i] = scrapeItem{Seeders: 31, Leechers: 4, Completed: 80}
+			case string(hZero):
+				items[i] = scrapeItem{Seeders: 0, Leechers: 0, Completed: 5}
+			default:
+				items[i] = scrapeItem{} // unknown to both healthy trackers
+			}
+		}
+		return items, nil
+	}
+
+	st, err := r.RunBatch(ctx, true)
+	require.NoError(t, err)
+	require.Equal(t, 2, st.RespondedTrackers)
+	require.Equal(t, 2, st.SourcesUpserted)
+	require.Equal(t, 1, st.SourcesCleared, "healthy quorum (>=2 of 3) clears unknown tracker sources")
+
+	var posSeeders, zeroSeeders int
+	var unkContentSeeders *int
+	var unkSourceCount int
+	require.NoError(t, pool.QueryRow(ctx, `select seeders from torrent_contents where info_hash=$1`, hPos).Scan(&posSeeders))
+	require.Equal(t, 31, posSeeders)
+	require.NoError(t, pool.QueryRow(ctx, `select seeders from torrent_contents where info_hash=$1`, hZero).Scan(&zeroSeeders))
+	require.Equal(t, 0, zeroSeeders)
+	require.NoError(t, pool.QueryRow(ctx, `select count(*) from torrents_torrent_sources where source='tracker' and info_hash=$1`, hUnk).Scan(&unkSourceCount))
+	require.Zero(t, unkSourceCount)
+	require.NoError(t, pool.QueryRow(ctx, `select seeders from torrent_contents where info_hash=$1`, hUnk).Scan(&unkContentSeeders))
+	require.Nil(t, unkContentSeeders)
+}
+
+func TestPostgresPerHashQuorumPreservesFailedChunkUnknowns(t *testing.T) {
+	ctx := context.Background()
+	pool := seedsTestPool(t)
+	hChunk0 := insertStaleSeededTorrent(t, pool, 1, 55)
+	hChunk1 := insertStaleSeededTorrent(t, pool, 2, 66)
+	hChunkFail := insertStaleSeededTorrent(t, pool, 3, 88)
+
+	trackers := []string{"udp://t1.invalid:80", "udp://t2.invalid:80", "udp://t3.invalid:80"}
+	r := seedRunnerWithSeededRow(t, pool, trackers)
+	r.cfg.MaxHashesPerPacket = 1
+	r.scraper.cfg.MaxHashesPerPacket = 1
+	// t1 starts on chunk 0, t2 starts on chunk 1; both answer chunks 0 & 1
+	// (2/3 per-hash quorum -> MUST clear), while ALL trackers fail chunk 2
+	// (hChunkFail -> 0/3 per-hash quorum -> MUST preserve!).
+	r.scraper.scrape = func(_ context.Context, trackerURL string, chunk []infohash.T) ([]scrapeItem, error) {
+		if trackerURL == "udp://t3.invalid:80" {
+			return nil, errors.New("t3 offline")
+		}
+		if len(chunk) == 1 && string(chunk[0][:]) == string(hChunkFail) {
+			return nil, errors.New("chunk failed")
+		}
+		return make([]scrapeItem, len(chunk)), nil // valid all-zero (unknown) response
+	}
+
+	st, err := r.RunBatch(ctx, true)
+	require.NoError(t, err)
+	require.Equal(t, 2, st.RespondedTrackers, "batch saw 2 distinct responding trackers")
+	require.Equal(t, 2, st.SourcesCleared, "only hashes whose chunks reached per-hash quorum should clear")
+
+	for _, clearedHash := range [][]byte{hChunk0, hChunk1} {
+		var srcCount int
+		var contentSeeders *int
+		require.NoError(t, pool.QueryRow(ctx, `select count(*) from torrents_torrent_sources where source='tracker' and info_hash=$1`, clearedHash).Scan(&srcCount))
+		require.Zero(t, srcCount, "unknown hash with 2/3 per-hash responders must clear stale tracker source")
+		require.NoError(t, pool.QueryRow(ctx, `select seeders from torrent_contents where info_hash=$1`, clearedHash).Scan(&contentSeeders))
+		require.Nil(t, contentSeeders)
+	}
+
+	var failSourceSeeders, failContentSeeders, failLedgerSeeders int
+	var failLedgerKnown bool
+	require.NoError(t, pool.QueryRow(ctx, `select seeders from torrents_torrent_sources where source='tracker' and info_hash=$1`, hChunkFail).Scan(&failSourceSeeders))
+	require.Equal(t, 88, failSourceSeeders, "unknown hash whose chunk failed must preserve existing tracker source")
+	require.NoError(t, pool.QueryRow(ctx, `select seeders from torrent_contents where info_hash=$1`, hChunkFail).Scan(&failContentSeeders))
+	require.Equal(t, 88, failContentSeeders, "unknown hash whose chunk failed must preserve denormalized seeders")
+	require.NoError(t, pool.QueryRow(ctx, `select tracker_known, seeders from torrent_tracker_seeds where info_hash=$1`, hChunkFail).Scan(&failLedgerKnown, &failLedgerSeeders))
+	require.True(t, failLedgerKnown)
+	require.Equal(t, 88, failLedgerSeeders, "unknown hash whose chunk failed must preserve ledger row")
+}
+
+func TestPostgresSelectStaleFreshMovieTVPriorityLane(t *testing.T) {
+	ctx := context.Background()
+	pool := seedsTestPool(t)
+	store := NewStore(lazy.New(func() (*pgxpool.Pool, error) { return pool, nil }))
+
+	makeHash := func(id uint32) []byte {
+		h := make([]byte, 20)
+		binary.BigEndian.PutUint32(h[16:], id)
+		return h
+	}
+	// Seed 10 old (>72h) never-checked torrents with low hash IDs (1..10).
+	for i := uint32(1); i <= 10; i++ {
+		h := makeHash(i)
+		_, err := pool.Exec(ctx, `insert into torrents(info_hash,name,private,created_at) values($1,'Old.Movie',false,now()-interval '72 hours')`, h)
+		require.NoError(t, err)
+		_, err = pool.Exec(ctx, `insert into torrent_contents(id,info_hash,content_type) values($1,$2,'movie')`, fmt.Sprintf("old-%d", i), h)
+		require.NoError(t, err)
+	}
+	// Seed 3 fresh (<48h) public movie/TV torrents with high hash IDs (1001..1003),
+	// plus 1 fresh music torrent (non-movie/TV) and 1 fresh private movie.
+	freshOldest := makeHash(1001)
+	freshMid := makeHash(1002)
+	freshNewest := makeHash(1003)
+	freshMusic := makeHash(1004)
+	freshPrivate := makeHash(1005)
+	for _, row := range []struct {
+		h       []byte
+		id      string
+		kind    string
+		private bool
+		age     string
+	}{
+		{freshOldest, "f1", "movie", false, "10 hours"},
+		{freshMid, "f2", "tv_show", false, "2 hours"},
+		{freshNewest, "f3", "movie", false, "5 minutes"},
+		{freshMusic, "f4", "music", false, "1 minute"},
+		{freshPrivate, "f5", "movie", true, "30 seconds"},
+	} {
+		_, err := pool.Exec(ctx, `insert into torrents(info_hash,name,private,created_at) values($1,'Fresh.Release', $2, now()-$3::interval)`, row.h, row.private, row.age)
+		require.NoError(t, err)
+		_, err = pool.Exec(ctx, `insert into torrent_contents(id,info_hash,content_type) values($1,$2,$3)`, row.id, row.h, row.kind)
+		require.NoError(t, err)
+	}
+
+	// Batch of 4 never-checked hashes: fresh fast-lane gets up to 50% (2 slots),
+	// picking the 2 newest public movie/TV torrents (freshNewest, freshMid) ahead
+	// of linear hash-order backlog (1, 2), and never picking private or non-movie/TV.
+	selected, err := store.SelectStale(ctx, 24*time.Hour, 4)
+	require.NoError(t, err)
+	require.Len(t, selected, 4)
+	require.Equal(t, freshNewest, selected[0], "newest <48h movie/TV must lead fresh lane")
+	require.Equal(t, freshMid, selected[1], "second newest <48h movie/TV must follow")
+	require.Equal(t, makeHash(1), selected[2], "remaining 50% serves linear backlog")
+	require.Equal(t, makeHash(2), selected[3], "remaining 50% serves linear backlog")
+	for _, h := range selected {
+		require.NotEqual(t, freshPrivate, h, "private fresh torrent must be excluded")
+		require.NotEqual(t, freshMusic, h, "non-movie/TV torrent must not enter fresh movie/TV lane ahead of linear order")
+	}
 }

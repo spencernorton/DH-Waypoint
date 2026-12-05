@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## 6.5.0 — 2026-12-05
+
+Zero-downtime `dh-tmsd` rebuilds, live incremental catalog overlay syncing, full Torznab hit hydration, per-hash tracker scrape quorum protection, faster DHT ingest via direct `announce_peer` fetching, and video classifier/parser accuracy improvements.
+
+### Added
+
+- **Zero-downtime `dh-tmsd` routine rebuilds & fail-closed governance lease keepalive (`internal/database/dhtms/sync.go`).** Keeps the active generation's governance lease renewed across routine compaction rebuilds when policy and processor-registry state are unchanged, immediately expires the active lease fail-closed if a delete/policy revocation or registry change arrives mid-build, drains pending outbox updates immediately after swap, and automatically rebuilds on any generation ID mismatch.
+- **Live L0 catalog overlay & full Torznab/search hit hydration (`dhtms/`, `internal/database/dhtms/`, `internal/torznab/adapter/`, migration `00105_dhtms_catalog_and_tracker_cdc.sql`).** Adds `POST /v1/catalog/upsert`, generation-scoped `catalog_l0.wal` (with `sync_data()` and trailing partial-line truncation), compact mmap `doc_extras` (`episodes_json`, `release_group`, `seeders_authoritative`, `tracker_checked_at`), durable `swarm_auth.wal`, and indexed `UNION` catalog delta syncing so new movies/TV shows and alternate IDs become searchable immediately without full-catalogue rebuilds. Migration `00105` adds `content (updated_at)` and partial `content_attributes (updated_at) WHERE key = 'id'` indexes and extends `dhtms_outbox` triggers to `episodes`, `release_group`, tracker-scoped `torrents_torrent_sources`, and `catalog_delete` events.
+- **Direct DHT `announce_peer` ingestion & fresh-release priority lanes (`internal/dhtcrawler/`, `internal/protocol/dht/responder/`, `internal/seeds/`, `internal/processors/`).** Routes public inbound `announce_peer` peers directly to BEP-9 metadata retrieval with bounded serial peer attempts and non-blocking `get_peers` fallback for firewalled announcers; adds a fresh (<48h) movie/TV priority lane in `seeds` selection and fresh-first processor dispatch ordering.
+
+### Fixed
+
+- **Per-hash UDP tracker scrape quorum & offline circuit-breaker guards (`internal/seeds/`).** Tracks responding trackers per hash (`ScrapeOutcome.RespondedTrackers`), prefetches tracker DNS/UDP init before acquiring admission locks, avoids falsely failing all-denied batches on a single flaky preflight, and preserves existing tracker seed counts for hashes whose scrape chunks fail to reach tracker quorum while clearing unknowns that achieve quorum.
+- **Video parser & small-season demotion accuracy (`internal/classifier/`, `dhtms/crates/dh-tms-grammar/`).** Prevents false TV classification from parenthesized encoder metadata preceding a bare `S\d+` token (such as `(1080p x265 10bit S91 Joy)`) while preserving parenthesized TV season qualifiers (`(S01 1080p x265)`), and prevents demoting explicit `Season`/`Part`/`Ep` single-file TV episodes to movies.
+- **`dh-tmsd` restart durability & search parity (`dhtms/`).** Re-injects catalog `title` and `original_title` search terms for replayed `l0.wal` documents on engine startup, preserves existing `seeders_authoritative` / `tracker_checked_at` values on partial `/v1/swarm/update` requests, probes movie/TV content types when `content_type == 0` in `/v1/catalog/upsert`, and guards `DocExtrasPlane` offset conversions with `usize::try_from`.
+- **Torznab & identifier dispatch parity (`internal/torznab/adapter/`, `adapters/armiger/`, `internal/blocking/`).** Ensures `dh-tmsd` Torznab responses hydrate canonical content IDs, episodes, release groups, and authoritative tracker timestamps cleanly and avoids false authoritative-zero filtering on unscraped DHT bloom-zero rows.
+
 ## 6.4.2 — 2026-11-28
 
 - Preserve processor `trace` (merging JSON object fields within the 64 KiB contract bound) and `request_feedback` across strict v1 multi-stage fallback in `Transport.processStrictV1`, avoid caching strict-v1 fallback when fallback fails on transient HTTP 400 responses (such as rolling-upgrade identity mismatches), evict stale strict cache entries on strict HTTP 400 errors, and clear cached strict-v1 state when a processor registration is updated.

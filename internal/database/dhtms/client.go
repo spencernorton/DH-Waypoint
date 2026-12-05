@@ -146,6 +146,9 @@ func (c *Client) Config() Config {
 // has replaced a retained generation with the currently configured policy.
 func (c *Client) AwaitPolicyBuild() { c.awaitPolicyBuild.Store(true) }
 
+// IsAwaitingPolicyBuild reports whether consumer reads are currently fenced pending a policy build.
+func (c *Client) IsAwaitingPolicyBuild() bool { return c.awaitPolicyBuild.Load() }
+
 func (c *Client) consumerJSON(ctx context.Context, path string, request, result any) error {
 	if c.awaitPolicyBuild.Load() {
 		return ErrLeaseExpired
@@ -367,6 +370,16 @@ func (c *Client) SwarmCheckpoint(ctx context.Context) (*SwarmCheckpointResponse,
 func (c *Client) L0Upsert(ctx context.Context, req L0UpsertRequest) (*L0UpsertResponse, error) {
 	var out L0UpsertResponse
 	if err := c.doWriteJSON(ctx, http.MethodPost, "/v1/l0/upsert", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// CatalogUpsert executes POST /v1/catalog/upsert to upsert an entity into dh-tmsd's
+// live L0 catalog overlay without requiring a full generation rebuild.
+func (c *Client) CatalogUpsert(ctx context.Context, req CatalogUpsertRequest) (*CatalogUpsertResponse, error) {
+	var out CatalogUpsertResponse
+	if err := c.doWriteJSON(ctx, http.MethodPost, "/v1/catalog/upsert", req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

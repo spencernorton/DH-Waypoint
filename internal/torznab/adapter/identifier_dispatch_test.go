@@ -2,11 +2,13 @@ package adapter
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/spencernorton/DH-Waypoint/internal/database/query"
 	"github.com/spencernorton/DH-Waypoint/internal/database/search"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
+	"github.com/spencernorton/DH-Waypoint/internal/serving"
 	"github.com/spencernorton/DH-Waypoint/internal/torznab"
 	"github.com/stretchr/testify/require"
 )
@@ -156,4 +158,51 @@ func TestRerankPreservingLinkedFirst(t *testing.T) {
 	require.Equal(t, []string{"linked-b", "linked-a", "unlinked-b", "unlinked-a"}, []string{
 		ranked[0].ID, ranked[1].ID, ranked[2].ID, ranked[3].ID,
 	})
+}
+
+type feedTimeoutSearch struct {
+	search.Search
+	attempts []context.Context
+}
+
+func (s *feedTimeoutSearch) TorrentContent(ctx context.Context, _ ...query.Option) (search.TorrentContentResult, error) {
+	s.attempts = append(s.attempts, ctx)
+	if len(s.attempts) == 1 {
+		<-ctx.Done()
+		return search.TorrentContentResult{}, ctx.Err()
+	}
+	return search.TorrentContentResult{}, nil
+}
+
+func TestTorznabFeedRetriesWithOrdinaryPlanAfterBudget(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		requireAudio bool
+	}{
+		{"english_main_audio", true},
+		{"publication_review_only", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			policy, err := serving.NewPolicy(serving.Config{
+				RequiredProcessor:               "reviewer",
+				RequiredProcessorArtifactDigest: strings.Repeat("a", 64),
+				RequireEnglishMainAudio:         tc.requireAudio,
+			}, []string{"syntheticadult"}, []string{"mkv"})
+			require.NoError(t, err)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			s := &feedTimeoutSearch{}
+			a := New(s).WithDHTMS(nil, policy, nil, nil)
+			_, err = a.Search(ctx, torznab.SearchRequest{
+				Type: torznab.FunctionMovie, Limit: model.NewNullUint(100), Profile: torznab.ProfileDefault,
+			})
+			require.NoError(t, err)
+			require.Len(t, s.attempts, 2)
+			require.ErrorIs(t, s.attempts[0].Err(), context.DeadlineExceeded)
+			require.Same(t, ctx, s.attempts[1])
+		})
+	}
 }

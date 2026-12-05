@@ -275,3 +275,118 @@ func TestYearRangeCollapse(t *testing.T) {
 		})
 	}
 }
+
+func TestParseVideoContentRejectsBareSeasonInMovieEncoderMetadata(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		torrent      string
+		wantCT       model.ContentType
+		wantTitle    string
+		wantYear     model.Year
+		wantEpisodes model.Episodes
+	}{
+		{
+			name:         "Get Out encoder parens S91 stays movie",
+			torrent:      "Get Out 2017  (1080p x265 10bit S91 Joy).mkv",
+			wantCT:       model.ContentTypeMovie,
+			wantTitle:    "Get Out",
+			wantYear:     2017,
+			wantEpisodes: nil,
+		},
+		{
+			name:         "movie encoder parens low bare season stays movie",
+			torrent:      "Get Out 2017  (1080p x265 10bit S05 Joy).mkv",
+			wantCT:       model.ContentTypeMovie,
+			wantTitle:    "Get Out",
+			wantYear:     2017,
+			wantEpisodes: nil,
+		},
+		{
+			name:         "movie after year and tech tokens bare season stays movie",
+			torrent:      "Get.Out.2017.1080p.x265.10bit.S12.Joy.mkv",
+			wantCT:       model.ContentTypeMovie,
+			wantTitle:    "Get Out",
+			wantYear:     2017,
+			wantEpisodes: nil,
+		},
+		{
+			name:         "bare season above 60 without E or Season keyword stays movie",
+			torrent:      "Random.Film.2021.S75.Rip.mkv",
+			wantCT:       model.ContentTypeMovie,
+			wantTitle:    "Random Film",
+			wantYear:     2021,
+			wantEpisodes: nil,
+		},
+		{
+			name:         "The Simpsons S35 stays tv_show",
+			torrent:      "The Simpsons S35",
+			wantCT:       model.ContentTypeTvShow,
+			wantTitle:    "The Simpsons",
+			wantYear:     0,
+			wantEpisodes: model.Episodes{35: {}},
+		},
+		{
+			name:         "Building Giants S05E09 stays tv_show",
+			torrent:      "Building Giants S05E09",
+			wantCT:       model.ContentTypeTvShow,
+			wantTitle:    "Building Giants",
+			wantYear:     0,
+			wantEpisodes: model.Episodes{5: {9: {}}},
+		},
+		{
+			name:         "Doctor Who S01 stays tv_show",
+			torrent:      "Doctor Who S01",
+			wantCT:       model.ContentTypeTvShow,
+			wantTitle:    "Doctor Who",
+			wantYear:     0,
+			wantEpisodes: model.Episodes{1: {}},
+		},
+		{
+			name:         "year before real season pack stays tv_show",
+			torrent:      "The.Simpsons.1989.S35.1080p.WEB-DL.mkv",
+			wantCT:       model.ContentTypeTvShow,
+			wantTitle:    "The Simpsons",
+			wantYear:     1989,
+			wantEpisodes: model.Episodes{35: {}},
+		},
+		{
+			name:         "explicit Season keyword above 60 stays tv_show",
+			torrent:      "Long.Running.Show.Season.65.1080p.WEB-DL",
+			wantCT:       model.ContentTypeTvShow,
+			wantTitle:    "Long Running Show",
+			wantYear:     0,
+			wantEpisodes: model.Episodes{65: {}},
+		},
+		{
+			name:         "parenthesized season followed by tech specs stays tv_show",
+			torrent:      "Show Name (S01 1080p x265)",
+			wantCT:       model.ContentTypeTvShow,
+			wantTitle:    "Show Name",
+			wantYear:     0,
+			wantEpisodes: model.Episodes{1: {}},
+		},
+		{
+			name:         "parenthesized anime season followed by BD 1080p stays tv_show",
+			torrent:      "Anime (S02 BD 1080p)",
+			wantCT:       model.ContentTypeTvShow,
+			wantTitle:    "Anime",
+			wantYear:     0,
+			wantEpisodes: model.Episodes{2: {}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			attrs, err := ParseVideoContent(model.Torrent{Name: tc.torrent}, classification.Result{})
+			assert.NoError(t, err)
+			assert.True(t, attrs.ContentType.Valid, "ContentType should be valid")
+			assert.Equal(t, tc.wantCT, attrs.ContentType.ContentType, "ContentType")
+			assert.Equal(t, tc.wantTitle, attrs.BaseTitle.String, "BaseTitle")
+			assert.Equal(t, tc.wantYear, attrs.Date.Year, "Year")
+			assert.Equal(t, tc.wantEpisodes, attrs.Episodes, "Episodes")
+		})
+	}
+}

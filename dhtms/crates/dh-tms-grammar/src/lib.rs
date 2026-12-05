@@ -479,6 +479,48 @@ fn prenormalize_compounds(s: &str) -> String {
     cur
 }
 
+fn is_non_tv_bare_season_context(work: &str, start: usize, end: usize) -> bool {
+    static RE_TECH: OnceLock<Regex> = OnceLock::new();
+    static RE_YEAR: OnceLock<Regex> = OnceLock::new();
+    let re_tech = RE_TECH.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^a-z0-9])(?:2160p|1080p|720p|480p|576p|4k|uhd|x265|x264|h\.?265|h\.?264|10bit|8bit|hevc|av1|bluray|blu-ray|bdrip|brrip|web-?dl|web-?rip|remux|hdr10\+?|hdr|aac|ac3|dts|ddp|atmos)(?:[^a-z0-9]|$)").unwrap()
+    });
+    let re_year = RE_YEAR
+        .get_or_init(|| Regex::new(r"(?:^|[^a-z0-9])((?:18|19|20)\d{2})(?:[^a-z0-9]|$)").unwrap());
+
+    let prefix = &work[..start];
+    let rest = &work[end..];
+
+    // Inside parenthesized encoder metadata where video technical tokens
+    // precede the bare season token (e.g. "(1080p x265 10bit S91 Joy)").
+    // Tech tokens *after* S\d+ (e.g. "Show Name (S01 1080p x265)") are normal
+    // TV qualifiers and must NOT suppress season detection.
+    if let Some(open_idx) = prefix.rfind('(') {
+        let closed_before = prefix.rfind(')').is_some_and(|ci| ci > open_idx);
+        if !closed_before {
+            if let Some(close_idx) = rest.find(')') {
+                if !rest[..close_idx].contains('(') {
+                    let paren_prefix = &work[open_idx + 1..start];
+                    if re_tech.is_match(paren_prefix) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Trailing a release year + video technical tokens.
+    if let Some(cap) = re_year.captures(prefix) {
+        if let Some(ym) = cap.get(1) {
+            if ym.start() > 0 && re_tech.is_match(&prefix[ym.end()..]) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 /// Extract structured episode specifications (including ranges `S01E02-E04`, `S01E02-04`,
 /// multi-ep `S01E02E03`, `1x02-04`, `Season 1`, bare `S01`) and return the byte offset
 /// of the earliest episode marker for title anchoring.
@@ -585,14 +627,21 @@ fn extract_episodes_from_name(work: &str) -> (Vec<EpisodeSpec>, Option<usize>) {
     for cap in re_bare_s.captures_iter(work) {
         let m = cap.get(0).unwrap();
         let s1: u16 = match cap[1].parse() {
-            Ok(v) if (1..=99).contains(&v) => v,
+            Ok(v) if (1..=60).contains(&v) => v,
             _ => continue,
         };
+        let s_pos = cap.get(1).unwrap().start().saturating_sub(1);
+        let match_end = cap
+            .get(2)
+            .map_or_else(|| cap.get(1).unwrap().end(), |g| g.end());
+        if cap.get(2).is_none() && is_non_tv_bare_season_context(work, s_pos, match_end) {
+            continue;
+        }
         record_pos(m.start());
         let s2: u16 = cap
             .get(2)
             .and_then(|x| x.as_str().parse().ok())
-            .filter(|&v| v >= s1 && v <= 99 && (v - s1) <= 50)
+            .filter(|&v| v >= s1 && v <= 60 && (v - s1) <= 50)
             .unwrap_or(s1);
         for s in s1..=s2 {
             if !seasons_with_explicit_eps.contains(&s) {
@@ -1053,6 +1102,48 @@ mod tests {
             resolved,
             vec![EpisodeSpec::Episode(1, 2), EpisodeSpec::Episode(1, 3)]
         );
+
+        // 8. Reject bare S\d{1,2} in movie encoder metadata / after year+tech / season > 60
+        for movie_name in [
+            "Get Out 2017  (1080p x265 10bit S91 Joy).mkv",
+            "Get Out 2017  (1080p x265 10bit S05 Joy).mkv",
+            "Get.Out.2017.1080p.x265.10bit.S12.Joy.mkv",
+        ] {
+            let rm = parse_release_name(movie_name);
+            assert!(
+                rm.episodes.is_empty(),
+                "{movie_name} must not parse bare S token as TV episodes: {:?}",
+                rm.episodes
+            );
+            assert_eq!(rm.title_tokens, vec!["get", "out"]);
+            assert_eq!(rm.year, 2017);
+        }
+        let r_simpsons = parse_release_name("The Simpsons S35");
+        assert_eq!(r_simpsons.episodes, vec![EpisodeSpec::WholeSeason(35)]);
+        assert_eq!(r_simpsons.title_tokens, vec!["the", "simpsons"]);
+
+        let r_giants = parse_release_name("Building Giants S05E09");
+        assert_eq!(r_giants.episodes, vec![EpisodeSpec::Episode(5, 9)]);
+        assert_eq!(r_giants.title_tokens, vec!["building", "giants"]);
+
+        let r_who = parse_release_name("Doctor Who S01");
+        assert_eq!(r_who.episodes, vec![EpisodeSpec::WholeSeason(1)]);
+        assert_eq!(r_who.title_tokens, vec!["doctor", "who"]);
+
+        // Tech tokens *after* S\d+ inside parens are TV season qualifiers and MUST stay TV.
+        let r_paren_tv = parse_release_name("Show Name (S01 1080p x265)");
+        assert_eq!(r_paren_tv.episodes, vec![EpisodeSpec::WholeSeason(1)]);
+        assert_eq!(r_paren_tv.title_tokens, vec!["show", "name"]);
+
+        let r_paren_anime = parse_release_name("Anime (S02 BD 1080p)");
+        assert_eq!(r_paren_anime.episodes, vec![EpisodeSpec::WholeSeason(2)]);
+        assert_eq!(r_paren_anime.title_tokens, vec!["anime"]);
+
+        // Tech tokens *before* S\d+ inside parens are movie encoder metadata (even for S<=60).
+        let r_paren_movie = parse_release_name("Get Out 2017  (1080p x265 10bit S12 Joy).mkv");
+        assert!(r_paren_movie.episodes.is_empty());
+        assert_eq!(r_paren_movie.title_tokens, vec!["get", "out"]);
+        assert_eq!(r_paren_movie.year, 2017);
     }
 
     #[test]

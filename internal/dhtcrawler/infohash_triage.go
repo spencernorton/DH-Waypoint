@@ -3,6 +3,7 @@ package dhtcrawler
 import (
 	"context"
 	"database/sql/driver"
+	"slices"
 	"time"
 
 	"github.com/spencernorton/DH-Waypoint/internal/model"
@@ -33,12 +34,22 @@ func (c *crawler) runInfoHashTriage(ctx context.Context) {
 					c.namePolicy.Observe("crawler_existing", c.namePolicy.Evaluate(protocol.InfoHashV1(r.infoHash), ""))
 					continue
 				}
-				if _, ok := reqMap[protocol.InfoHashV1(r.infoHash)]; ok {
+				key := protocol.InfoHashV1(r.infoHash)
+				if existing, ok := reqMap[key]; ok {
+					for _, dp := range r.directPeers {
+						if len(existing.directPeers) >= maxMetaInfoPeerAttempts {
+							break
+						}
+						if !slices.Contains(existing.directPeers, dp) {
+							existing.directPeers = append(existing.directPeers, dp)
+						}
+					}
+					reqMap[key] = existing
 					continue
 				}
 
-				allHashes = append(allHashes, protocol.InfoHashV1(r.infoHash))
-				reqMap[protocol.InfoHashV1(r.infoHash)] = r
+				allHashes = append(allHashes, key)
+				reqMap[key] = r
 			}
 
 			// CSAM blocklist (community-feed double-hashes) runs FIRST,
@@ -181,6 +192,17 @@ func (c *crawler) runInfoHashTriage(ctx context.Context) {
 					t.FilesStatus == model.FilesStatusNoInfo ||
 					(t.FilesStatus != model.FilesStatusSingle && !t.FilesCount.Valid) ||
 					(t.FilesStatus == model.FilesStatusOverThreshold && t.FilesCount.Uint <= c.saveFilesThreshold) {
+					if len(r.directPeers) > 0 {
+						select {
+						case <-ctx.Done():
+							return
+						case c.requestMetaInfo.In() <- infoHashWithPeers{
+							nodeHasPeersForHash: r,
+							peers:               r.directPeers,
+						}:
+							continue
+						}
+					}
 					select {
 					case <-ctx.Done():
 						return

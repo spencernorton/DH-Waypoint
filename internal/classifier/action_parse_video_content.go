@@ -26,6 +26,9 @@ func (parseVideoContentAction) compileAction(ctx compilerContext) (action, error
 
 	return action{
 		run: func(ctx executionContext) (classification.Result, error) {
+			hadContentType := ctx.result.ContentType.Valid
+			hadFullDate := ctx.result.Date.IsValid()
+
 			parsed, err := parsers.ParseVideoContentWithOptions(ctx.torrent, ctx.result, parsers.ParseOptions{
 				NoiseV2: ctx.parseNoiseV2,
 			})
@@ -38,17 +41,28 @@ func (parseVideoContentAction) compileAction(ctx compilerContext) (action, error
 			// Season-pack size backstop: a season-only parse (season key present
 			// but no episode numbers) on a small torrent is almost certainly a
 			// single episode mis-classified as a complete-season pack due to an
-			// unrecognised episode notation.  Genuine season packs are typically
-			// ≥ 10 GiB; a ceiling of 4 GiB (configurable) is safely below that.
+			// unrecognised episode notation — or a single-file movie whose name
+			// carried a stray bare "S\d+" token alongside a release year.
 			//
 			// When the backstop fires we clear Episodes so the release is no
-			// longer presented as a season pack.  The episode number itself stays
-			// unknown (acceptable per spec); the important correction is that it
-			// is not classified as a season-level pack.
+			// longer presented as a season pack. If the torrent is a single-file
+			// release with a release year and no explicit season-pack wording
+			// (nor a pre-existing type or full date), revert ContentType back
+			// to movie.
 			//
 			// The backstop is disabled when SingleEpisodeMaxBytes == 0.
 			if shouldDemoteSmallSeasonOnly(ctx.torrent, cl.Episodes, ctx.singleEpisodeMaxBytes) {
 				cl.Episodes = nil
+				if !hadContentType &&
+					!hadFullDate &&
+					cl.ContentType.Valid &&
+					cl.ContentType.ContentType == model.ContentTypeTvShow &&
+					ctx.torrent.FilesStatus == model.FilesStatusSingle &&
+					!cl.Date.Year.IsNil() &&
+					!explicitSeasonPackRe.MatchString(ctx.torrent.Name) &&
+					!explicitEpisodeOrPartRe.MatchString(ctx.torrent.Name) {
+					cl.ContentType = model.NewNullContentType(model.ContentTypeMovie)
+				}
 			}
 
 			return cl, nil

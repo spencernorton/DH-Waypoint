@@ -135,6 +135,7 @@ func (w *seedsWorker) runCycle(ctx context.Context) {
 	w.logger.Infow("seeds cycle complete",
 		"mode", writeMode(w.cfg.EnableWrite),
 		"selected", st.Selected,
+		"responded_trackers", st.RespondedTrackers,
 		"positive", st.Positive,
 		"known_zero", st.KnownZero,
 		"unknown", st.Unknown,

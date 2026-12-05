@@ -12,15 +12,16 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/concurrency"
 	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
+	"github.com/spencernorton/DH-Waypoint/internal/leanmode"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/client"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/ktable"
+	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/responder"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo/banning"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo/metainforequester"
 	"github.com/spencernorton/DH-Waypoint/internal/telemetry/dualemit"
-	"github.com/spencernorton/DH-Waypoint/internal/leanmode"
 	"github.com/spencernorton/DH-Waypoint/internal/verdicts"
 	"github.com/spencernorton/DH-Waypoint/internal/wantbridge"
 	boom "github.com/tylertreat/BoomFilters"
@@ -39,6 +40,7 @@ type crawler struct {
 	getOldestNodesInterval       time.Duration
 	oldPeerThreshold             time.Duration
 	discoveredNodes              concurrency.BatchingChannel[ktable.Node]
+	announcedPeers               <-chan responder.AnnouncedPeer
 	maxDiscoveredNodesPerSecond  uint
 	nodesForPing                 concurrency.BufferedConcurrentChannel[ktable.Node]
 	nodesForFindNode             concurrency.BufferedConcurrentChannel[ktable.Node]
@@ -122,6 +124,7 @@ func (c *crawler) start() {
 	// start the various pipeline workers
 	go c.rotateSoughtNodeID(ctx)
 	go c.runDiscoveredNodes(ctx)
+	go c.runAnnouncedPeers(ctx)
 	go c.runPing(ctx)
 	go c.runFindNode(ctx)
 	go c.getNodesForFindNode(ctx)
@@ -141,6 +144,10 @@ func (c *crawler) start() {
 type nodeHasPeersForHash struct {
 	infoHash protocol.ID
 	node     netip.AddrPort
+	// directPeers carries peer IP:port addresses already known for this hash
+	// (e.g., from inbound announce_peer), letting triage skip get_peers and
+	// dispatch directly to BEP-9 metadata retrieval.
+	directPeers []netip.AddrPort
 	// Set only after metadata verification, then carried through scrape.
 	identity *protocol.InfoHash
 }

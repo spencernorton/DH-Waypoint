@@ -10,6 +10,7 @@ use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 const L0_WAL_MAGIC: [u8; 4] = *b"L0WL";
 const L0_EXT_V2_MAGIC: [u8; 4] = *b"L0V2";
+const L0_EXT_V3_MAGIC: [u8; 4] = *b"L0V3";
 
 #[derive(Debug, Clone)]
 pub struct L0Doc {
@@ -34,6 +35,10 @@ pub struct L0Doc {
     pub size_bytes: u64,
     pub files_count: u32,
     pub files: Vec<(String, u64, String)>,
+    pub episodes_json: Option<String>,
+    pub release_group: Option<String>,
+    pub seeders_authoritative: bool,
+    pub tracker_checked_at: u32,
 }
 
 struct L0Inner {
@@ -416,6 +421,64 @@ impl L0Overlay {
     pub fn wal_path(&self) -> &Path {
         &self.wal_path
     }
+
+    /// Return `(doc_id, entity_id)` for every L0 doc currently linked to a catalog entity.
+    pub fn doc_entities(&self) -> Vec<(u32, u32)> {
+        let g = self.inner.read();
+        g.docs
+            .values()
+            .filter(|d| d.entity_id != 0)
+            .map(|d| (d.doc_id, d.entity_id))
+            .collect()
+    }
+
+    /// Merge additional in-memory search terms (e.g. catalog title / original_title tokens
+    /// re-injected after `l0.wal` replay) into `doc_id` without rewriting the WAL.
+    pub fn add_extra_terms_mem(&self, doc_id: u32, extra_terms: &[(u64, u16)]) {
+        if extra_terms.is_empty() {
+            return;
+        }
+        let mut g = self.inner.write();
+        let Some(doc) = g.docs.get_mut(&doc_id) else {
+            return;
+        };
+        let mut existing: AHashMap<u64, usize> = AHashMap::with_capacity(doc.terms.len());
+        for (idx, &(th, _)) in doc.terms.iter().enumerate() {
+            existing.insert(th, idx);
+        }
+        let mut dedup: AHashMap<u64, u16> = AHashMap::with_capacity(extra_terms.len());
+        for &(th, imp) in extra_terms {
+            dedup
+                .entry(th)
+                .and_modify(|v| *v = (*v).max(imp))
+                .or_insert(imp);
+        }
+        let mut new_postings: Vec<(u64, u16)> = Vec::new();
+        let mut updated_postings: Vec<(u64, u16)> = Vec::new();
+        for (th, imp) in dedup {
+            if let Some(&idx) = existing.get(&th) {
+                if imp > doc.terms[idx].1 {
+                    doc.terms[idx].1 = imp;
+                    updated_postings.push((th, imp));
+                }
+            } else {
+                doc.terms.push((th, imp));
+                new_postings.push((th, imp));
+            }
+        }
+        for (th, imp) in new_postings {
+            g.inv.entry(th).or_default().push((doc_id, imp));
+        }
+        for (th, imp) in updated_postings {
+            if let Some(list) = g.inv.get_mut(&th) {
+                for (d, cur_imp) in list.iter_mut() {
+                    if *d == doc_id {
+                        *cur_imp = (*cur_imp).max(imp);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn doc_matches_episode(episodes: &[EpisodeSpec], season: u16, episode: Option<u16>) -> bool {
@@ -578,6 +641,51 @@ fn encode_l0_payload(doc: &L0Doc) -> Vec<u8> {
         false,
     );
     out.extend_from_slice(&meta_bits.to_le_bytes());
+    // Trailing v3 extension: episodes_json, release_group, seeders_authoritative, tracker_checked_at
+    let ep_opt = doc
+        .episodes_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "{}");
+    let rg_opt = doc
+        .release_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if doc.seeders_authoritative
+        || doc.tracker_checked_at != 0
+        || ep_opt.is_some()
+        || rg_opt.is_some()
+    {
+        out.extend_from_slice(&L0_EXT_V3_MAGIC);
+        let mut v3_flags = 0u8;
+        if doc.seeders_authoritative {
+            v3_flags |= 1 << 0;
+        }
+        if doc.tracker_checked_at != 0 {
+            v3_flags |= 1 << 1;
+        }
+        if ep_opt.is_some() {
+            v3_flags |= 1 << 2;
+        }
+        if rg_opt.is_some() {
+            v3_flags |= 1 << 3;
+        }
+        out.push(v3_flags);
+        if doc.tracker_checked_at != 0 {
+            out.extend_from_slice(&doc.tracker_checked_at.to_le_bytes());
+        }
+        if let Some(ep) = ep_opt {
+            let b = ep.as_bytes();
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        if let Some(rg) = rg_opt {
+            let b = rg.as_bytes();
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+    }
     out
 }
 
@@ -723,6 +831,7 @@ fn decode_l0_payload(buf: &[u8], term_seed: u64) -> Option<L0Doc> {
                 return None;
             }
             let meta_bits = u16::from_le_bytes(buf[off..off + 2].try_into().ok()?);
+            off += 2;
             let tmp = MetaRow {
                 flags_src: meta_bits,
                 ..Default::default()
@@ -731,6 +840,47 @@ fn decode_l0_payload(buf: &[u8], term_seed: u64) -> Option<L0Doc> {
             video_codec = tmp.codec();
             is_anime = tmp.is_anime();
             video_3d = tmp.video_3d();
+        }
+    }
+
+    let mut episodes_json = None;
+    let mut release_group = None;
+    let mut seeders_authoritative = false;
+    let mut tracker_checked_at = 0u32;
+    if off + 5 <= buf.len() && buf[off..off + 4] == L0_EXT_V3_MAGIC {
+        off += 4;
+        let v3_flags = buf[off];
+        off += 1;
+        seeders_authoritative = (v3_flags & (1 << 0)) != 0;
+        if (v3_flags & (1 << 1)) != 0 {
+            if off + 4 > buf.len() {
+                return None;
+            }
+            tracker_checked_at = u32::from_le_bytes(buf[off..off + 4].try_into().ok()?);
+            off += 4;
+        }
+        if (v3_flags & (1 << 2)) != 0 {
+            if off + 4 > buf.len() {
+                return None;
+            }
+            let elen = u32::from_le_bytes(buf[off..off + 4].try_into().ok()?) as usize;
+            off += 4;
+            if off.checked_add(elen)? > buf.len() {
+                return None;
+            }
+            episodes_json = Some(String::from_utf8(buf[off..off + elen].to_vec()).ok()?);
+            off += elen;
+        }
+        if (v3_flags & (1 << 3)) != 0 {
+            if off + 4 > buf.len() {
+                return None;
+            }
+            let rlen = u32::from_le_bytes(buf[off..off + 4].try_into().ok()?) as usize;
+            off += 4;
+            if off.checked_add(rlen)? > buf.len() {
+                return None;
+            }
+            release_group = Some(String::from_utf8(buf[off..off + rlen].to_vec()).ok()?);
         }
     }
 
@@ -769,6 +919,10 @@ fn decode_l0_payload(buf: &[u8], term_seed: u64) -> Option<L0Doc> {
         size_bytes,
         files_count,
         files,
+        episodes_json,
+        release_group,
+        seeders_authoritative,
+        tracker_checked_at,
     })
 }
 
@@ -820,6 +974,10 @@ mod tests {
                     size_bytes: 0,
                     files_count: 0,
                     files: vec![],
+                    episodes_json: None,
+                    release_group: None,
+                    seeders_authoritative: false,
+                    tracker_checked_at: 0,
                 }],
                 true,
             )
@@ -854,6 +1012,10 @@ mod tests {
                     size_bytes: 0,
                     files_count: 0,
                     files: vec![],
+                    episodes_json: None,
+                    release_group: None,
+                    seeders_authoritative: false,
+                    tracker_checked_at: 0,
                 }],
                 true,
             )
@@ -898,6 +1060,10 @@ mod tests {
                     size_bytes: 4_200_000_000,
                     files_count: 1,
                     files: vec![("Suits.S01E02.mkv".into(), 4_200_000_000, "mkv".into())],
+                    episodes_json: Some(r#"{"1":{"2":{},"3":{},"4":{}}}"#.into()),
+                    release_group: Some("NTb".into()),
+                    seeders_authoritative: true,
+                    tracker_checked_at: 1_750_000_555,
                 }],
                 true,
             )
@@ -917,6 +1083,13 @@ mod tests {
             );
             assert_eq!(d100.size_bytes, 4_200_000_000);
             assert_eq!(d100.files.len(), 1);
+            assert_eq!(
+                d100.episodes_json.as_deref(),
+                Some(r#"{"1":{"2":{},"3":{},"4":{}}}"#)
+            );
+            assert_eq!(d100.release_group.as_deref(), Some("NTb"));
+            assert!(d100.seeders_authoritative);
+            assert_eq!(d100.tracker_checked_at, 1_750_000_555);
             assert_eq!(d100.strict_title_hashes, pr1.strict_title_hashes);
             assert_eq!(d100.family_hashes, pr1.family_hashes);
             assert_eq!(l0.lookup_strict_title(new_sth), vec![5]);

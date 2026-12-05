@@ -463,7 +463,7 @@ func TestLeaseDropRaceWithFinishReapprovalAtSameRevision(t *testing.T) {
 	finished := make(chan error, 1)
 	go func() { finished <- s.Finish(testContext, *l, j, policyResult(j), true) }()
 	// Finish's apply waits for the control row the lease holds.
-	require.Contains(t, lwBlockedBy(t, p, pid, finished), "FROM processor_control WHERE singleton FOR SHARE")
+	require.Contains(t, lwBlockedBy(t, p, pid, finished), "FROM processor_control WHERE singleton FOR KEY SHARE")
 	release()
 	require.ErrorIs(t, lwRecv(t, leased), pgx.ErrNoRows)
 	require.NoError(t, lwRecv(t, finished))

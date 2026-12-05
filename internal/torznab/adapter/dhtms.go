@@ -140,6 +140,7 @@ func (a Adapter) trySearchDHTMS(
 		var linkedHits, unlinkedHits []taggedHit
 		seenLinked := make(map[string]struct{})
 		seenUnlinked := make(map[string]struct{})
+		anyEntityFound := false
 		for _, ref := range identifiers {
 			lu, err := a.dhtms.Lookup(ctx, dhtms.LookupRequest{
 				ContentType:   dhtms.ContentTypeToCode(string(ref.Type)),
@@ -155,10 +156,8 @@ func (a Adapter) trySearchDHTMS(
 				recordErr(err)
 				return search.TorrentContentResult{}, false
 			}
-			if !lu.EntityFound && len(lu.Linked) == 0 && len(lu.Unlinked) == 0 {
-				// Entity may have been added to PostgreSQL after the active generation built.
-				a.dhtmsMetrics.RecordRead("torznab", "bypass")
-				return search.TorrentContentResult{}, false
+			if lu.EntityFound || len(lu.Linked) > 0 || len(lu.Unlinked) > 0 {
+				anyEntityFound = true
 			}
 			for _, h := range lu.Linked {
 				if len(h.InfoHashV1) == 40 {
@@ -184,8 +183,18 @@ func (a Adapter) trySearchDHTMS(
 				}
 			}
 		}
+		if !anyEntityFound {
+			// None of the supplied identifiers exist in the active DH-TMS catalog yet.
+			a.dhtmsMetrics.RecordRead("torznab", "bypass")
+			return search.TorrentContentResult{}, false
+		}
 		collected = append(collected, linkedHits...)
-		collected = append(collected, unlinkedHits...)
+		for _, uh := range unlinkedHits {
+			if _, dupL := seenLinked[uh.hit.InfoHashV1]; dupL {
+				continue
+			}
+			collected = append(collected, uh)
+		}
 
 	case hasTextQuery:
 		searchClauses := anyClauses

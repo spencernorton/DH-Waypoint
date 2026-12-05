@@ -463,3 +463,170 @@ func TestResponder_unknown_method(t *testing.T) {
 	_, err := mocks.responder.Respond(context.Background(), msg)
 	assert.Equal(t, err, ErrMethodUnknown)
 }
+
+func TestResponder_announce_peer__forwards_announced_peer(t *testing.T) {
+	t.Parallel()
+
+	mocks := newTestResponderMocks(t)
+	announced := make(chan AnnouncedPeer, 4)
+	mocks.responder.announcedPeers = announced
+
+	senderAddr := netip.MustParseAddrPort("203.0.113.10:6881")
+	infoHash := protocol.RandomNodeID()
+	token := mocks.responder.announceToken(infoHash, mocks.sender.ID, senderAddr.Addr())
+	specPort := 51413
+
+	// Specified port forwards (InfoHash, peerAddr with specified port, From with UDP port).
+	mocks.table.On("BatchCommand", ktable.PutHash{
+		ID: infoHash,
+		Peers: []ktable.HashPeer{{
+			Addr: netip.AddrPortFrom(senderAddr.Addr(), uint16(specPort)),
+		}},
+	}).Return(nil).Once()
+
+	_, err := mocks.responder.Respond(context.Background(), dht.RecvMsg{
+		From: senderAddr,
+		Msg: dht.Msg{
+			Q: dht.QAnnouncePeer,
+			A: &dht.MsgArgs{
+				ID:       mocks.sender.ID,
+				InfoHash: infoHash,
+				Token:    token,
+				Port:     &specPort,
+			},
+		},
+	})
+	assert.NoError(t, err)
+	select {
+	case got := <-announced:
+		assert.Equal(t, infoHash, got.InfoHash)
+		assert.Equal(t, netip.AddrPortFrom(senderAddr.Addr(), uint16(specPort)), got.Addr)
+		assert.Equal(t, senderAddr, got.From)
+	default:
+		t.Fatal("expected announced peer on channel")
+	}
+
+	// Implied port forwards sender UDP port as peer port.
+	infoHash2 := protocol.RandomNodeID()
+	token2 := mocks.responder.announceToken(infoHash2, mocks.sender.ID, senderAddr.Addr())
+	mocks.table.On("BatchCommand", ktable.PutHash{
+		ID: infoHash2,
+		Peers: []ktable.HashPeer{{
+			Addr: senderAddr,
+		}},
+	}).Return(nil).Once()
+
+	_, err = mocks.responder.Respond(context.Background(), dht.RecvMsg{
+		From: senderAddr,
+		Msg: dht.Msg{
+			Q: dht.QAnnouncePeer,
+			A: &dht.MsgArgs{
+				ID:          mocks.sender.ID,
+				InfoHash:    infoHash2,
+				Token:       token2,
+				ImpliedPort: true,
+			},
+		},
+	})
+	assert.NoError(t, err)
+	select {
+	case got := <-announced:
+		assert.Equal(t, infoHash2, got.InfoHash)
+		assert.Equal(t, senderAddr, got.Addr)
+		assert.Equal(t, senderAddr, got.From)
+	default:
+		t.Fatal("expected implied-port announced peer on channel")
+	}
+
+	// Invalid token must not forward.
+	_, err = mocks.responder.Respond(context.Background(), dht.RecvMsg{
+		From: senderAddr,
+		Msg: dht.Msg{
+			Q: dht.QAnnouncePeer,
+			A: &dht.MsgArgs{
+				ID:          mocks.sender.ID,
+				InfoHash:    protocol.RandomNodeID(),
+				Token:       "bad-token",
+				ImpliedPort: true,
+			},
+		},
+	})
+	assert.Equal(t, ErrInvalidToken, err)
+	assert.Empty(t, announced)
+
+	// Non-public loopback address must not forward to crawler.
+	loopbackAddr := netip.MustParseAddrPort("127.0.0.1:6881")
+	infoHash3 := protocol.RandomNodeID()
+	token3 := mocks.responder.announceToken(infoHash3, mocks.sender.ID, loopbackAddr.Addr())
+	mocks.table.On("BatchCommand", ktable.PutHash{
+		ID: infoHash3,
+		Peers: []ktable.HashPeer{{
+			Addr: loopbackAddr,
+		}},
+	}).Return(nil).Once()
+	_, err = mocks.responder.Respond(context.Background(), dht.RecvMsg{
+		From: loopbackAddr,
+		Msg: dht.Msg{
+			Q: dht.QAnnouncePeer,
+			A: &dht.MsgArgs{
+				ID:          mocks.sender.ID,
+				InfoHash:    infoHash3,
+				Token:       token3,
+				ImpliedPort: true,
+			},
+		},
+	})
+	assert.NoError(t, err)
+	assert.Empty(t, announced)
+}
+
+func TestResponder_announce_peer__drops_nonblocking_when_channel_full(t *testing.T) {
+	t.Parallel()
+
+	mocks := newTestResponderMocks(t)
+	announced := make(chan AnnouncedPeer, 1)
+	existing := AnnouncedPeer{
+		InfoHash: protocol.RandomNodeID(),
+		Addr:     netip.MustParseAddrPort("198.51.100.1:6881"),
+		From:     netip.MustParseAddrPort("198.51.100.1:6881"),
+	}
+	announced <- existing
+	mocks.responder.announcedPeers = announced
+
+	senderAddr := netip.MustParseAddrPort("203.0.113.20:6882")
+	infoHash := protocol.RandomNodeID()
+	token := mocks.responder.announceToken(infoHash, mocks.sender.ID, senderAddr.Addr())
+	mocks.table.On("BatchCommand", ktable.PutHash{
+		ID: infoHash,
+		Peers: []ktable.HashPeer{{
+			Addr: senderAddr,
+		}},
+	}).Return(nil).Once()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := mocks.responder.Respond(context.Background(), dht.RecvMsg{
+			From: senderAddr,
+			Msg: dht.Msg{
+				Q: dht.QAnnouncePeer,
+				A: &dht.MsgArgs{
+					ID:          mocks.sender.ID,
+					InfoHash:    infoHash,
+					Token:       token,
+					ImpliedPort: true,
+				},
+			},
+		})
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		assert.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("Respond blocked on full announcedPeers channel")
+	}
+
+	assert.Equal(t, existing, <-announced, "full channel must drop the incoming item without blocking")
+	assert.Empty(t, announced)
+}

@@ -102,6 +102,7 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 		s.metrics.admission.WithLabelValues("full").Inc()
 		return 0, tx.Commit(ctx)
 	}
+	backfillCap := backfillAdmissionCap(s.cfg.QueueCapacity, s.cfg.RetainedJobs, s.cfg.ScanBatch, pending, total)
 	// Explicit requests that completed ordinary processing get bounded priority
 	// without moving the catalogue catch-up cursor past unrelated torrents.
 	priority := map[string]bool{}
@@ -124,29 +125,64 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 		return 0, e
 	}
 	requested := len(hashes)
-	// Source changes and newly persisted releases precede hash-order catch-up.
-	// Keep half a scan for backfill; explicit requests retain their own priority.
-	rows, e = tx.Query(ctx, `SELECT p.info_hash FROM processor_publication_pending p
- WHERE EXISTS(SELECT 1 FROM torrent_contents c WHERE c.info_hash=p.info_hash)
+	// Freshly crawled (<24h) pending releases get true priority newest-first
+	// and can claim up to the full available capacity (including reserved fresh
+	// headroom) without an artificial 50% cap.
+	if freshLimit := max(0, capacity-len(hashes)); freshLimit > 0 {
+		rows, e = tx.Query(ctx, `SELECT p.info_hash FROM processor_publication_pending p
+ JOIN torrents t ON t.info_hash=p.info_hash
+ WHERE t.created_at>now()-interval '24 hours'
+ AND EXISTS(SELECT 1 FROM torrent_contents c WHERE c.info_hash=p.info_hash)
  AND NOT EXISTS(SELECT 1 FROM processor_reprocess_requests r WHERE r.info_hash=p.info_hash AND r.state='waiting_core')
- ORDER BY p.enqueued_at,p.info_hash LIMIT $1`, min(16, max(0, (capacity-len(hashes)+1)/2)))
-	if e != nil {
-		return 0, e
-	}
-	for rows.Next() {
-		var h []byte
-		if e = rows.Scan(&h); e != nil {
-			rows.Close()
+ ORDER BY p.enqueued_at DESC,p.info_hash DESC LIMIT $1`, freshLimit)
+		if e != nil {
 			return 0, e
 		}
-		if !priority[string(h)] {
-			hashes = append(hashes, h)
-			priority[string(h)] = true
+		for rows.Next() {
+			var h []byte
+			if e = rows.Scan(&h); e != nil {
+				rows.Close()
+				return 0, e
+			}
+			if !priority[string(h)] {
+				hashes = append(hashes, h)
+				priority[string(h)] = true
+			}
+		}
+		rows.Close()
+		if e = rows.Err(); e != nil {
+			return 0, e
 		}
 	}
-	rows.Close()
-	if e = rows.Err(); e != nil {
-		return 0, e
+	freshChanged := len(hashes)
+	// Older (>=24h) pending source changes precede linear hash-order catch-up
+	// while respecting the reserved fresh headroom and keeping half of
+	// remaining backfill budget for catch-up.
+	if olderLimit := min(16, max(0, (backfillCap-len(hashes)+1)/2)); olderLimit > 0 {
+		rows, e = tx.Query(ctx, `SELECT p.info_hash FROM processor_publication_pending p
+ JOIN torrents t ON t.info_hash=p.info_hash
+ WHERE t.created_at<=now()-interval '24 hours'
+ AND EXISTS(SELECT 1 FROM torrent_contents c WHERE c.info_hash=p.info_hash)
+ AND NOT EXISTS(SELECT 1 FROM processor_reprocess_requests r WHERE r.info_hash=p.info_hash AND r.state='waiting_core')
+ ORDER BY p.enqueued_at,p.info_hash LIMIT $1`, olderLimit)
+		if e != nil {
+			return 0, e
+		}
+		for rows.Next() {
+			var h []byte
+			if e = rows.Scan(&h); e != nil {
+				rows.Close()
+				return 0, e
+			}
+			if !priority[string(h)] {
+				hashes = append(hashes, h)
+				priority[string(h)] = true
+			}
+		}
+		rows.Close()
+		if e = rows.Err(); e != nil {
+			return 0, e
+		}
 	}
 	changed := len(hashes)
 	// Torrents that already hold a valid, unexpired approved PayloadProof but
@@ -168,22 +204,24 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 	var activePayloadDisc *payloadDiscovery
 	payloadByHash := map[string][]payloadCandRef{}
 	if hasReqPayloadPriority && payloadDisc != nil && payloadDisc.reqGen == reqGen {
-		payloadLimit := min(16, max(0, (capacity-len(hashes)+1)/2))
-		activePayloadDisc = payloadDisc
-		payloadAdded := 0
-		for _, cand := range payloadDisc.candidates {
-			if payloadAdded >= payloadLimit && !priority[string(cand.hash)] {
-				continue
-			}
-			key := string(cand.hash)
-			payloadByHash[key] = append(payloadByHash[key], payloadCandRef{
-				partIdx: cand.partIdx,
-				candIdx: cand.candIdx,
-			})
-			if !priority[key] {
-				hashes = append(hashes, cand.hash)
-				priority[key] = true
-				payloadAdded++
+		payloadLimit := min(16, max(0, (backfillCap-len(hashes)+1)/2))
+		if payloadLimit > 0 {
+			activePayloadDisc = payloadDisc
+			payloadAdded := 0
+			for _, cand := range payloadDisc.candidates {
+				if payloadAdded >= payloadLimit && !priority[string(cand.hash)] {
+					continue
+				}
+				key := string(cand.hash)
+				payloadByHash[key] = append(payloadByHash[key], payloadCandRef{
+					partIdx: cand.partIdx,
+					candIdx: cand.candIdx,
+				})
+				if !priority[key] {
+					hashes = append(hashes, cand.hash)
+					priority[key] = true
+					payloadAdded++
+				}
 			}
 		}
 	}
@@ -198,35 +236,45 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 		// queues them when their files arrive.
 		catchUp = strings.Replace(catchUp, `WHERE `, `WHERE `+fileEvidenceSQL+` AND `, 1)
 	}
-	rows, e = tx.Query(ctx, catchUp, after, max(0, s.cfg.ScanBatch-len(hashes)))
-	if e != nil {
-		return 0, e
-	}
 	normalCount := 0
-	for rows.Next() {
-		var h []byte
-		if e = rows.Scan(&h); e != nil {
+	ranCatchUp := false
+	if backfillCap > 0 {
+		if catchUpLimit := max(0, s.cfg.ScanBatch-len(hashes)); catchUpLimit > 0 {
+			ranCatchUp = true
+			rows, e = tx.Query(ctx, catchUp, after, catchUpLimit)
+			if e != nil {
+				return 0, e
+			}
+			for rows.Next() {
+				var h []byte
+				if e = rows.Scan(&h); e != nil {
+					rows.Close()
+					return 0, e
+				}
+				normalCount++
+				if !priority[string(h)] {
+					hashes = append(hashes, h)
+				}
+			}
 			rows.Close()
-			return 0, e
+			if e = rows.Err(); e != nil {
+				return 0, e
+			}
 		}
-		normalCount++
-		if !priority[string(h)] {
-			hashes = append(hashes, h)
-		}
-	}
-	rows.Close()
-	if e = rows.Err(); e != nil {
-		return 0, e
 	}
 	admitted, bounded := 0, false
 	for i := 0; i < len(hashes); i++ {
 		// Bound the hold, but process at least the first hash of each class
-		// (requests, source changes, payload-backed priority, catch-up) so every
-		// class advances. Cursors only move past processed hashes.
-		if i != 0 && i != requested && i != changed && i != payloadEnd && time.Since(locked) > s.scanHold {
+		// (requests, fresh pending, older pending, payload-backed priority,
+		// catch-up) so every class advances. Cursors only move past processed hashes.
+		if i != 0 && i != requested && i != freshChanged && i != changed && i != payloadEnd && time.Since(locked) > s.scanHold {
 			bounded = true
 			if i < requested {
 				i = requested - 1
+				continue
+			}
+			if i < freshChanged {
+				i = freshChanged - 1
 				continue
 			}
 			if i < changed {
@@ -237,6 +285,11 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 				i = payloadEnd - 1
 				continue
 			}
+			break
+		}
+		// Never let older pending, payload priority, or linear catch-up eat
+		// into the reserved fresh headroom (QueueCapacity - freshReserve).
+		if i >= freshChanged && admitted >= backfillCap {
 			break
 		}
 		h := hashes[i]
@@ -401,7 +454,7 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 			break
 		}
 	}
-	if normalCount == 0 && len(priority) == 0 {
+	if ranCatchUp && normalCount == 0 && len(priority) == 0 {
 		after = []byte{}
 	}
 	_, e = tx.Exec(ctx, `UPDATE processor_control SET scan_after=$1 WHERE singleton`, after)
@@ -419,6 +472,24 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 		}
 	}
 	return admitted, e
+}
+
+// freshQueueReserve returns the number of QueueCapacity slots reserved for
+// freshly crawled (<24h) releases and explicit reprocess requests so linear
+// backfill cannot fill the queue and starve newly crawled torrents.
+func freshQueueReserve(queueCapacity int) int {
+	if queueCapacity <= 0 {
+		return 0
+	}
+	return min(128, queueCapacity/4)
+}
+
+// backfillAdmissionCap returns the maximum number of jobs this Scan tick may
+// admit before non-fresh work (older pending, payload priority, catch-up
+// backfill) must stop to preserve freshQueueReserve slots in QueueCapacity.
+func backfillAdmissionCap(queueCapacity, retainedJobs, scanBatch, pending, total int) int {
+	reserve := freshQueueReserve(queueCapacity)
+	return max(0, min(scanBatch, queueCapacity-reserve-pending, retainedJobs-total))
 }
 
 // scanHoldBound is how long Scan keeps admitting hashes while it holds the
@@ -869,17 +940,25 @@ func (s *Store) Claim(ctx context.Context) (*Lease, error) {
 	if e = tx.QueryRow(ctx, `SELECT epoch FROM processor_control WHERE singleton FOR KEY SHARE`).Scan(&epoch); e != nil {
 		return nil, e
 	}
-	_, e = tx.Exec(ctx, `WITH expired AS (
- UPDATE processor_jobs SET state='queued',lease_until=NULL,reason='lease_expired'
- WHERE state='leased' AND lease_until<clock_timestamp() RETURNING job_id,lease_generation)
- UPDATE processor_attempts a SET finished_at=clock_timestamp(),outcome='failed',reason='lease_expired'
- FROM expired j WHERE j.job_id=a.job_id AND j.lease_generation=a.lease_generation AND a.finished_at IS NULL`)
+	// An older database can still be used to finish work before its migration.
+	// Cache a positive result so the current schema pays for this check once.
+	if !s.dispatch.leaseProjection {
+		e = tx.QueryRow(ctx, `SELECT to_regclass('processor_active_leases') IS NOT NULL`).Scan(&s.dispatch.leaseProjection)
+		if e != nil {
+			return nil, e
+		}
+	}
+	busy, expired, e := s.leaseCapacity(ctx, tx)
 	if e != nil {
 		return nil, e
 	}
-	var busy int
-	if e = tx.QueryRow(ctx, `SELECT count(*) FROM processor_jobs WHERE state='leased'`).Scan(&busy); e != nil {
-		return nil, e
+	if expired {
+		if e = s.reapExpiredLeases(ctx, tx); e != nil {
+			return nil, e
+		}
+		if busy, _, e = s.leaseCapacity(ctx, tx); e != nil {
+			return nil, e
+		}
 	}
 	if busy >= s.cfg.Concurrency {
 		return nil, tx.Commit(ctx)
@@ -919,9 +998,38 @@ func (s *Store) Claim(ctx context.Context) (*Lease, error) {
 	return &l, nil
 }
 
+// The projection holds only job IDs and deadlines. Wide job rows stay out of
+// the capacity read even while a long catalogue snapshot pins dead versions.
+func (s *Store) leaseCapacity(ctx context.Context, tx pgx.Tx) (int, bool, error) {
+	var busy int
+	var expired bool
+	from := `processor_active_leases`
+	if !s.dispatch.leaseProjection {
+		from = `processor_jobs WHERE state='leased'`
+	}
+	err := tx.QueryRow(ctx, `SELECT count(*),coalesce(min(lease_until)<statement_timestamp(),false)
+ FROM (SELECT lease_until FROM `+from+` ORDER BY lease_until LIMIT $1) AS active`,
+		s.cfg.Concurrency).Scan(&busy, &expired)
+	return busy, expired, err
+}
+
+func (s *Store) reapExpiredLeases(ctx context.Context, tx pgx.Tx) error {
+	expiredJobs := `SELECT job_id FROM processor_active_leases WHERE lease_until<statement_timestamp()`
+	if !s.dispatch.leaseProjection {
+		expiredJobs = `SELECT job_id FROM processor_jobs WHERE state='leased' AND lease_until<statement_timestamp()`
+	}
+	_, err := tx.Exec(ctx, `WITH expired AS (
+ UPDATE processor_jobs SET state='queued',lease_until=NULL,reason='lease_expired'
+ WHERE job_id IN (`+expiredJobs+`)
+ AND lease_until<statement_timestamp() RETURNING job_id,lease_generation)
+ UPDATE processor_attempts a SET finished_at=clock_timestamp(),outcome='failed',reason='lease_expired'
+ FROM expired j WHERE j.job_id=a.job_id AND j.lease_generation=a.lease_generation AND a.finished_at IS NULL`)
+	return err
+}
+
 func (s *Store) fresh(ctx context.Context, tx pgx.Tx, l Lease, lock bool) (source, error) {
 	var epoch int64
-	if e := tx.QueryRow(ctx, `SELECT epoch FROM processor_control WHERE singleton FOR SHARE`).Scan(&epoch); e != nil {
+	if e := tx.QueryRow(ctx, `SELECT epoch FROM processor_control WHERE singleton FOR KEY SHARE`).Scan(&epoch); e != nil {
 		return source{}, e
 	}
 	if epoch != l.Epoch || l.Plan.CorePolicy != s.policy {
@@ -1091,7 +1199,7 @@ func (s *Store) Finish(ctx context.Context, l Lease, j v1.Job, r v1.Result, disp
 	defer rollback(tx)
 	// Registry locks precede job locks everywhere to avoid upgrade deadlocks.
 	var epoch int64
-	if e = tx.QueryRow(ctx, `SELECT epoch FROM processor_control WHERE singleton FOR SHARE`).Scan(&epoch); e != nil {
+	if e = tx.QueryRow(ctx, `SELECT epoch FROM processor_control WHERE singleton FOR KEY SHARE`).Scan(&epoch); e != nil {
 		return e
 	}
 	var valid bool
@@ -1223,7 +1331,7 @@ func (s *Store) failPreparation(ctx context.Context, l Lease) error {
 	}
 	defer rollback(tx)
 	var epoch int64
-	if err = tx.QueryRow(ctx, `SELECT epoch FROM processor_control WHERE singleton FOR SHARE`).Scan(&epoch); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT epoch FROM processor_control WHERE singleton FOR KEY SHARE`).Scan(&epoch); err != nil {
 		return err
 	}
 	if epoch != l.Epoch {

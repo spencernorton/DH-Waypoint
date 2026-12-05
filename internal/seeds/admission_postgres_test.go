@@ -217,7 +217,7 @@ func TestPostgresSeedsPersistCommitsEachChunkSeparately(t *testing.T) {
 		persisted = append(persisted, h)
 	}
 	require.NoError(t, rows.Err())
-	require.Equal(t, [][]byte{admissionHash(1), admissionHash(2)}, persisted, "the first chunk commits; the failed chunk writes nothing")
+	require.Equal(t, [][]byte{admissionHash(2), admissionHash(3)}, persisted, "the first chunk (newest fresh releases) commits; the failed chunk writes nothing")
 }
 
 func TestPostgresSeedsAtomicPersistenceAndPositiveHistory(t *testing.T) {

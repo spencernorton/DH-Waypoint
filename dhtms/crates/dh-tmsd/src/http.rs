@@ -293,6 +293,12 @@ fn dispatch(
             let resp = engine.handle_l0_upsert(req)?;
             serde_json::to_vec(&resp).map_err(|e| DaemonError::Internal(e.to_string()))
         }
+        ("POST", "/v1/catalog/upsert") => {
+            let req = serde_json::from_slice(body)
+                .map_err(|e| DaemonError::BadRequest(format!("invalid json: {e}")))?;
+            let resp = engine.handle_catalog_upsert(req)?;
+            serde_json::to_vec(&resp).map_err(|e| DaemonError::Internal(e.to_string()))
+        }
         ("POST", "/v1/reload") => {
             let req = if body.is_empty() {
                 ReloadRequest {

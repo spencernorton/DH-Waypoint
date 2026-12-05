@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -318,4 +319,243 @@ func TestTorznabDHTMSUnknownEntityBypassesToPG(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, lastLookupReq.RequireV1)
 	require.Equal(t, int32(1), spy.calls.Load(), "unknown entity_found=false must bypass to PG")
+}
+
+func TestTorznabDHTMSHydratesAllAttrsAndPreservesNonAuthoritativeZeroSeeders(t *testing.T) {
+	freshDHTHash := strings.Repeat("d1", 20)
+	deadTrackerHash := strings.Repeat("d2", 20)
+	liveTrackerHash := strings.Repeat("d3", 20)
+	now := time.Now().UTC().Truncate(time.Second)
+	nowEpoch := uint32(now.Unix())
+	checkedEpoch := uint32(now.Add(-10 * time.Minute).Unix())
+	zero := uint32(0)
+	twelve := uint32(12)
+	three := uint32(3)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		require.Equal(t, "/v1/lookup", r.URL.Path)
+		_ = json.NewEncoder(w).Encode(dhtms.LookupResponse{
+			EntityFound: true,
+			Linked: []dhtms.DocHit{
+				{
+					DocID:                1,
+					InfoHashV1:           freshDHTHash,
+					Name:                 "Severance.S02E04.1080p.WEB-DL.H265-FLUX",
+					SizeBytes:            2_500_000_000,
+					ContentType:          2,
+					Resolution:           6,
+					EntityID:             42,
+					ContentSource:        "tmdb",
+					ContentID:            "95479",
+					ContentTitle:         "Severance",
+					AltIdentifiers:       []dhtms.AltIdentifier{{Source: "tvdb", ID: "371980"}, {Source: "imdb", ID: "tt11280740"}},
+					Year:                 2022,
+					PublishedEpoch:       nowEpoch,
+					CreatedEpoch:         nowEpoch,
+					EpisodesJson:         `{"2":{"4":{}}}`,
+					ReleaseGroup:         "FLUX",
+					Seeders:              &zero,
+					Leechers:             &three,
+					SeedersAuthoritative: false,
+					TrackerCheckedAt:     0,
+				},
+				{
+					DocID:                2,
+					InfoHashV1:           deadTrackerHash,
+					Name:                 "Severance.S02E04.720p.WEB-DL-DEAD",
+					SizeBytes:            1_200_000_000,
+					ContentType:          2,
+					Resolution:           5,
+					EntityID:             42,
+					ContentSource:        "tmdb",
+					ContentID:            "95479",
+					ContentTitle:         "Severance",
+					AltIdentifiers:       []dhtms.AltIdentifier{{Source: "tvdb", ID: "371980"}, {Source: "imdb", ID: "tt11280740"}},
+					Year:                 2022,
+					PublishedEpoch:       nowEpoch,
+					CreatedEpoch:         nowEpoch,
+					EpisodesJson:         `{"2":{"4":{}}}`,
+					ReleaseGroup:         "DEAD",
+					Seeders:              &zero,
+					Leechers:             &zero,
+					SeedersAuthoritative: true,
+					TrackerCheckedAt:     checkedEpoch,
+				},
+				{
+					DocID:                3,
+					InfoHashV1:           liveTrackerHash,
+					Name:                 "Severance.S02E04.2160p.WEB-DL-NTb",
+					SizeBytes:            6_000_000_000,
+					ContentType:          2,
+					Resolution:           7,
+					EntityID:             42,
+					ContentSource:        "tmdb",
+					ContentID:            "95479",
+					ContentTitle:         "Severance",
+					AltIdentifiers:       []dhtms.AltIdentifier{{Source: "tvdb", ID: "371980"}, {Source: "imdb", ID: "tt11280740"}},
+					Year:                 2022,
+					PublishedEpoch:       nowEpoch,
+					CreatedEpoch:         nowEpoch,
+					EpisodesJson:         `{"2":{"4":{}}}`,
+					ReleaseGroup:         "NTb",
+					Seeders:              &twelve,
+					Leechers:             &three,
+					SeedersAuthoritative: true,
+					TrackerCheckedAt:     checkedEpoch,
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	cli, err := dhtms.NewClient(dhtms.Config{Mode: dhtms.ReadModeServe, Endpoint: srv.URL, Timeout: 2 * time.Second})
+	require.NoError(t, err)
+	defer cli.Close()
+
+	spy := &spyPGSearch{}
+	adp := NewWithFilters(spy, nil, false, nil, FreshnessConfig{
+		HideZeroSeeders:           true,
+		AuthoritativeZeroOnly:     true,
+		HideUnknownSeedersAgeDays: 14,
+	}).WithDHTMS(cli, nil, dhtms.NewMetrics(), nil)
+
+	res, err := adp.Search(context.Background(), torznab.SearchRequest{
+		Type:   torznab.FunctionTV,
+		TMDBID: model.NewNullString("95479"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, int32(0), spy.calls.Load())
+
+	// Dead authoritative tracker-zero torrent is dropped; fresh non-authoritative DHT bloom-zero
+	// and live authoritative tracker torrent are BOTH preserved!
+	require.Len(t, res.Channel.Items, 2)
+	require.Equal(t, freshDHTHash, res.Channel.Items[0].GUID)
+	require.Equal(t, liveTrackerHash, res.Channel.Items[1].GUID)
+
+	extractAttrs := func(item torznab.SearchResultItem) map[string]string {
+		raw, err := xml.Marshal(item)
+		require.NoError(t, err)
+		attrs := map[string]string{}
+		dec := xml.NewDecoder(strings.NewReader(string(raw)))
+		for {
+			tok, e := dec.Token()
+			if e != nil {
+				break
+			}
+			if start, ok := tok.(xml.StartElement); ok && strings.HasSuffix(start.Name.Local, "attr") {
+				var k, v string
+				for _, a := range start.Attr {
+					switch a.Name.Local {
+					case "name":
+						k = a.Value
+					case "value":
+						v = a.Value
+					}
+				}
+				attrs[k] = v
+			}
+		}
+		return attrs
+	}
+
+	dhtAttrs := extractAttrs(res.Channel.Items[0])
+	require.Equal(t, "95479", dhtAttrs["tmdbid"])
+	require.Equal(t, "371980", dhtAttrs["tvdbid"])
+	require.Equal(t, "11280740", dhtAttrs["imdb"])
+	require.Equal(t, "2022", dhtAttrs["year"])
+	require.Equal(t, "2", dhtAttrs["season"])
+	require.Equal(t, "4", dhtAttrs["episode"])
+	require.Equal(t, "FLUX", dhtAttrs["team"])
+	require.Equal(t, "0", dhtAttrs["downloadvolumefactor"])
+	require.NotContains(t, dhtAttrs, "seeders", "non-authoritative bloom-zero must omit seeders attr")
+	require.NotContains(t, dhtAttrs, "seedscheckedat", "non-authoritative hit must not emit seedscheckedat")
+
+	trkAttrs := extractAttrs(res.Channel.Items[1])
+	require.Equal(t, "12", trkAttrs["seeders"])
+	require.Equal(t, time.Unix(int64(checkedEpoch), 0).UTC().Format(time.RFC3339), trkAttrs["seedscheckedat"])
+	require.Equal(t, "NTb", trkAttrs["team"])
+}
+
+func TestTorznabDHTMSMultiIDAccumulatesWhenSiblingIDUnmapped(t *testing.T) {
+	hit1Hash := strings.Repeat("e1", 20)
+	hit2Hash := strings.Repeat("e2", 20)
+	nowEpoch := uint32(time.Now().Unix())
+	var allMissing atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		require.Equal(t, "/v1/lookup", r.URL.Path)
+		var req dhtms.LookupRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		if allMissing.Load() {
+			_ = json.NewEncoder(w).Encode(dhtms.LookupResponse{EntityFound: false})
+			return
+		}
+		switch req.ContentSource {
+		case "tvdb":
+			// Unmapped sibling ID must NOT cause earlier/later valid matches to be discarded!
+			_ = json.NewEncoder(w).Encode(dhtms.LookupResponse{EntityFound: false})
+		case "imdb":
+			_ = json.NewEncoder(w).Encode(dhtms.LookupResponse{
+				EntityFound: true,
+				Linked: []dhtms.DocHit{{
+					DocID: 1, InfoHashV1: hit1Hash, Name: "Severance.S02E01.1080p.WEB-DL",
+					ContentType: 2, PublishedEpoch: nowEpoch, CreatedEpoch: nowEpoch,
+				}},
+				// hit2 appears unlinked here and linked under tmdb — must be deduplicated cleanly.
+				Unlinked: []dhtms.DocHit{{
+					DocID: 2, InfoHashV1: hit2Hash, Name: "Severance.S02E02.1080p.WEB-DL",
+					ContentType: 2, PublishedEpoch: nowEpoch - 10, CreatedEpoch: nowEpoch - 10,
+				}},
+			})
+		case "tmdb":
+			_ = json.NewEncoder(w).Encode(dhtms.LookupResponse{
+				EntityFound: true,
+				Linked: []dhtms.DocHit{
+					{
+						DocID: 1, InfoHashV1: hit1Hash, Name: "Severance.S02E01.1080p.WEB-DL",
+						ContentType: 2, PublishedEpoch: nowEpoch, CreatedEpoch: nowEpoch,
+					},
+					{
+						DocID: 2, InfoHashV1: hit2Hash, Name: "Severance.S02E02.1080p.WEB-DL",
+						ContentType: 2, PublishedEpoch: nowEpoch - 10, CreatedEpoch: nowEpoch - 10,
+					},
+				},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(dhtms.LookupResponse{EntityFound: false})
+		}
+	}))
+	defer srv.Close()
+
+	cli, err := dhtms.NewClient(dhtms.Config{Mode: dhtms.ReadModeServe, Endpoint: srv.URL, Timeout: 2 * time.Second})
+	require.NoError(t, err)
+	defer cli.Close()
+
+	spy := &spyPGSearch{}
+	adp := New(spy).WithDHTMS(cli, nil, dhtms.NewMetrics(), nil)
+
+	res, err := adp.Search(context.Background(), torznab.SearchRequest{
+		Type:   torznab.FunctionTV,
+		TVDBID: model.NewNullString("999999"),
+		IMDBID: model.NewNullString("tt11280740"),
+		TMDBID: model.NewNullString("95479"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, int32(0), spy.calls.Load(), "valid imdb/tmdb matches must not fall back to PG just because tvdbid was unmapped")
+	require.Len(t, res.Channel.Items, 2)
+	require.Equal(t, hit1Hash, res.Channel.Items[0].GUID)
+	require.Equal(t, hit2Hash, res.Channel.Items[1].GUID)
+
+	// When ZERO supplied identifiers match in DH-TMS, still bypass to PG.
+	allMissing.Store(true)
+	_, err = adp.Search(context.Background(), torznab.SearchRequest{
+		Type:   torznab.FunctionTV,
+		TVDBID: model.NewNullString("999999"),
+		IMDBID: model.NewNullString("tt9999999"),
+		TMDBID: model.NewNullString("999999"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, int32(1), spy.calls.Load(), "zero matched identifiers must bypass to PG")
 }

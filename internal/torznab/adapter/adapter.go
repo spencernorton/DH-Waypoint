@@ -218,6 +218,14 @@ func (a Adapter) Search(ctx context.Context, req torznab.SearchRequest) (torznab
 			return torrentContentResultToTorznabResult(req, res, a.freshness.AuthoritativeZeroOnly), nil
 		}
 	}
+	// A chronological RSS page can use the published_at index and check
+	// reviews by hash while the sidecar cannot serve it. Deep, textual and
+	// episode-filtered pages retain their usual PostgreSQL plan.
+	const feedOffsetLimit = 500
+	fastFeed := a.servingPolicy.RequiresPublicationReview() && !a.servingPolicy.RequiresPayloadEvidence() &&
+		len(identifiers) == 0 && effectiveSearchQuery(req) == "" && !req.Season.Valid &&
+		!req.Episode.Valid && !req.AirDate.IsValid() && !req.Year.Valid && limit > 0 &&
+		(req.Type == torznab.FunctionSearch || req.Type == torznab.FunctionMovie || req.Type == torznab.FunctionTV)
 	hasPostFilters := a.liveness != nil || a.verdicts != nil || !a.freshness.IsZero()
 	fetchFilteredPage := func(pageOffset uint) (search.TorrentContentResult, int, error) {
 		pageReq := req
@@ -240,6 +248,18 @@ func (a Adapter) Search(ctx context.Context, req torznab.SearchRequest) (torznab
 		case resolveIdentifiers:
 			rawRes, sErr = identifierSearch.TorrentContentByIdentifiers(ctx, identifiers, pageOptions...)
 		default:
+			if fastFeed && pageOffset <= feedOffsetLimit {
+				// Fresh or sparse catalogues may exhaust the index range
+				// before filling a page. Bound this attempt and let the
+				// normal plan use the remaining request budget.
+				feedCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				rawRes, sErr = a.search.TorrentContent(search.WithTorznabFeed(feedCtx), pageOptions...)
+				retry := sErr != nil && feedCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
+				cancel()
+				if !retry {
+					break
+				}
+			}
 			rawRes, sErr = a.search.TorrentContent(ctx, pageOptions...)
 		}
 		if sErr != nil {

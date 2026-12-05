@@ -383,10 +383,45 @@ var episodesMarkerRegex = rex.New(regex.AnyNonWordChar(), model.EpisodesToken).M
 // ("S 2x06" in "del S A S 2x06"), so the S before it was a word.
 var xFormatAheadRegex = regexp.MustCompile(`^[xX]\d`)
 
+// fansubBareEpRegex matches the fansub "S<season> - <episode>" shape so
+// bare-season rejection does not drop an explicit fansub episode marker.
+var fansubBareEpRegex = regexp.MustCompile(`^[sS]\d{1,2}\s-\s\d{2,3}(?:\D|$)`)
+
+// bareSeasonTechTokenRegex matches video technical tokens that appear in movie
+// release metadata after a release year or inside parenthesized encoder blocks
+// (e.g. "Get Out 2017  (1080p x265 10bit S91 Joy).mkv").
+var bareSeasonTechTokenRegex = regexp.MustCompile(
+	`(?i)(?:^|[^a-z0-9])(?:2160p|1080p|720p|480p|576p|4k|uhd|x265|x264|h\.?265|h\.?264|10bit|8bit|hevc|av1|bluray|blu-ray|bdrip|brrip|web-?dl|web-?rip|remux|hdr10\+?|hdr|aac|ac3|dts|ddp|atmos)(?:[^a-z0-9]|$)`,
+)
+
+func isBareSeasonNonTVContext(title, _ string, rest string) bool {
+	// Inside parenthesized encoder metadata where video technical tokens precede
+	// the bare season token (e.g. "(1080p x265 10bit S91 Joy)"). Technical tokens
+	// *after* S\d+ (e.g. "Show Name (S01 1080p x265)") are normal TV qualifiers.
+	if openIdx := strings.LastIndexByte(title, '('); openIdx >= 0 && openIdx > strings.LastIndexByte(title, ')') {
+		if closeIdx := strings.IndexByte(rest, ')'); closeIdx >= 0 {
+			if strings.IndexByte(rest[:closeIdx], '(') < 0 {
+				if bareSeasonTechTokenRegex.MatchString(title[openIdx+1:]) {
+					return true
+				}
+			}
+		}
+	}
+
+	// Trailing a release year + video technical tokens (no parens required).
+	if yearLoc := titleYearRegex.FindStringSubmatchIndex(title); yearLoc != nil {
+		if bareSeasonTechTokenRegex.MatchString(title[yearLoc[5]:]) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // isEpisodesMarker rejects text that only looks like a season with no
-// episode. match is laid out as model.EpisodesToken documents; rest is the
-// input after it.
-func isEpisodesMarker(match []string, rest string) bool {
+// episode. match is laid out as model.EpisodesToken documents; title is the
+// input before it and rest is the input after it.
+func isEpisodesMarker(title string, match []string, rest string) bool {
 	if match[1] != "" || match[8] != "" {
 		return true // an episode is named
 	}
@@ -395,6 +430,20 @@ func isEpisodesMarker(match []string, rest string) bool {
 	// season is written "S2025".
 	if len(match[5]) == 4 && len(match[0]) > 1 && (match[0][1] == 'e' || match[0][1] == 'E') {
 		return false
+	}
+
+	// Bare short "S\d{1,2}" (no E\d+, no "Season" keyword, not fansub "S2 - 05"):
+	// reject implausibly high season numbers (> 60), tokens inside parenthesized
+	// encoder metadata, and tokens trailing a release year + video tech specs.
+	isSeasonWord := len(match[0]) >= 6 && strings.EqualFold(match[0][:6], "season")
+	isFansubEp := match[6] != "" && fansubBareEpRegex.MatchString(match[0])
+	if !isSeasonWord && !isFansubEp && len(match[5]) <= 2 {
+		if seasonNum, err := strconv.Atoi(match[5]); err == nil && seasonNum > 60 {
+			return false
+		}
+		if match[6] == "" && match[7] == "" && isBareSeasonNonTVContext(title, match[0], rest) {
+			return false
+		}
 	}
 
 	if last, _ := utf8.DecodeLastRuneInString(match[0]); unicode.IsSpace(last) {
@@ -578,7 +627,7 @@ func parseTitleYearEpisodes(input string) (string, model.Year, model.Episodes, s
 		// Resume inside a rejected marker: "S 2x06" still holds "2x06".
 		at = start
 
-		if !strings.ContainsFunc(title, isWordRune) || !isEpisodesMarker(match, rest) {
+		if !strings.ContainsFunc(title, isWordRune) || !isEpisodesMarker(title, match, rest) {
 			continue
 		}
 
@@ -859,7 +908,6 @@ func ParseVideoContentWithOptions(
 
 	return attrs, nil
 }
-
 
 var nonTitleSingleLatinTokens = map[string]bool{
 	"hdtv": true, "webdl": true, "webrip": true, "bluray": true, "bdrip": true,

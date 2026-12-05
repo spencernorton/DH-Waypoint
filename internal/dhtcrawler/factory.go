@@ -12,15 +12,16 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
 	"github.com/spencernorton/DH-Waypoint/internal/database/search"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
+	"github.com/spencernorton/DH-Waypoint/internal/leanmode"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/client"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/ktable"
+	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/responder"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/server"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo/banning"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo/metainforequester"
 	"github.com/spencernorton/DH-Waypoint/internal/telemetry/dualemit"
-	"github.com/spencernorton/DH-Waypoint/internal/leanmode"
 	"github.com/spencernorton/DH-Waypoint/internal/verdicts"
 	"github.com/spencernorton/DH-Waypoint/internal/wantbridge"
 	"github.com/spencernorton/DH-Waypoint/internal/worker"
@@ -33,7 +34,7 @@ type Params struct {
 	fx.In
 	Config       Config
 	ServerConfig server.Config
-	NamePolicy *namepolicy.Policy `optional:"true"`
+	NamePolicy   *namepolicy.Policy `optional:"true"`
 	// ContentFilter + ContentFilterMetrics are now provided by
 	// contentfilterfx so the SAME *contentfilter.Filter (and its
 	// LLM cache + daily budget + rule miner) is shared with the
@@ -57,6 +58,7 @@ type Params struct {
 	Dao                  lazy.Lazy[*dao.Query]
 	BlockingManager      lazy.Lazy[blocking.Manager]
 	DiscoveredNodes      concurrency.BatchingChannel[ktable.Node] `name:"dht_discovered_nodes"`
+	AnnouncedPeers       <-chan responder.AnnouncedPeer           `name:"dht_announced_peers" optional:"true"`
 	// Identity carries RandomFallback: true iff the node ID pipeline
 	// resolved in random-fallback mode (external IP could not be
 	// resolved → node ID is not BEP-42 derived). Emitted lazily by
@@ -181,6 +183,7 @@ func New(params Params) Result {
 						getOldestNodesInterval:       time.Second * 10,
 						oldPeerThreshold:             time.Minute * 15,
 						discoveredNodes:              params.DiscoveredNodes,
+						announcedPeers:               params.AnnouncedPeers,
 						maxDiscoveredNodesPerSecond:  params.Config.MaxDiscoveredNodesPerSecond,
 						nodesForPing: concurrency.NewBufferedConcurrentChannel[ktable.Node](
 							scalingFactor, scalingFactor),
@@ -191,7 +194,7 @@ func New(params Params) Result {
 							10*scalingFactor,
 						),
 						infoHashTriage: concurrency.NewBatchingChannel[nodeHasPeersForHash](
-							10*scalingFactor, 1000, 20*time.Second),
+							10*scalingFactor, 1000, 3*time.Second),
 						getPeers: concurrency.NewBufferedConcurrentChannel[nodeHasPeersForHash](
 							10*scalingFactor, 20*scalingFactor),
 						scrape: concurrency.NewBufferedConcurrentChannel[nodeHasPeersForHash](
@@ -203,12 +206,12 @@ func New(params Params) Result {
 						persistTorrents: concurrency.NewBatchingChannel[infoHashWithMetaInfo](
 							1000,
 							1000,
-							time.Minute,
+							5*time.Second,
 						),
 						persistSources: concurrency.NewBatchingChannel[infoHashWithScrape](
 							1000,
 							1000,
-							time.Minute,
+							5*time.Second,
 						),
 						saveFilesThreshold: params.Config.SaveFilesThreshold,
 						savePieces:         params.Config.SavePieces,

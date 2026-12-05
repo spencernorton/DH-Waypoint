@@ -201,7 +201,7 @@ func readPlan(ctx context.Context, tx pgx.Tx, policy string) (Plan, bool, error)
 	var p Plan
 	p.CorePolicy = policy
 	p.Steps = []Step{}
-	if e := tx.QueryRow(ctx, `SELECT epoch FROM processor_control WHERE singleton FOR SHARE`).Scan(&p.Epoch); e != nil {
+	if e := tx.QueryRow(ctx, `SELECT epoch FROM processor_control WHERE singleton FOR KEY SHARE`).Scan(&p.Epoch); e != nil {
 		return p, false, e
 	}
 	admission, e := readAdmission(ctx, tx)

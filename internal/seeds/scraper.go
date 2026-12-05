@@ -2,7 +2,11 @@ package seeds
 
 import (
 	"context"
+	"errors"
+	"net"
+	"net/url"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/anacrolix/torrent/tracker"
@@ -10,16 +14,30 @@ import (
 	"go.uber.org/zap"
 )
 
+// ErrAllTrackersUnreachable is returned when a scrape batch had at least one
+// configured tracker and attempted to reach trackers, but zero distinct
+// trackers returned a valid scrape response. Callers must abort persistence
+// rather than treating unreachable trackers as unknown swarms.
+var ErrAllTrackersUnreachable = errors.New("seeds: all trackers unreachable")
+
+// BatchResult holds the per-hash scrape outcomes for a batch alongside
+// tracker-pool liveness metadata used by persistence guards.
+type BatchResult struct {
+	Outcomes          map[string]*ScrapeOutcome
+	RespondedTrackers int
+}
+
 // ScrapeOutcome is the aggregated result for one info-hash across the whole
 // tracker pool. Seeders/Leechers/Completed are the max seen at any single
 // tracker (a hash present on any tracker is found); BestTracker is the tracker
 // that reported the max seeders.
 type ScrapeOutcome struct {
-	TrackerKnown bool
-	Seeders      int32
-	Leechers     int32
-	Completed    int32
-	BestTracker  string
+	TrackerKnown      bool
+	Seeders           int32
+	Leechers          int32
+	Completed         int32
+	BestTracker       string
+	RespondedTrackers int
 }
 
 // Positive reports a live swarm — the authoritative signal we surface. A hash
@@ -68,11 +86,12 @@ func mergeResult(o *ScrapeOutcome, trackerURL string, seeders, leechers, complet
 // scrape packet); this type adds chunking, pool fan-out, per-hash max
 // aggregation and pacing.
 type Scraper struct {
-	cfg     Config
-	metrics *Metrics
-	logger  *zap.SugaredLogger
-	admit   func(context.Context, [][]byte, func([][]byte) error) error
-	scrape  func(context.Context, string, []infohash.T) ([]scrapeItem, error)
+	cfg       Config
+	metrics   *Metrics
+	logger    *zap.SugaredLogger
+	admit     func(context.Context, [][]byte, func([][]byte) error) error
+	scrape    func(context.Context, string, []infohash.T) ([]scrapeItem, error)
+	preflight func(context.Context, string) error
 }
 
 // NewScraper builds a Scraper. metrics may be nil (the CLI path constructs its
@@ -84,8 +103,19 @@ func NewScraper(cfg Config, metrics *Metrics, logger *zap.SugaredLogger) *Scrape
 // ScrapeBatch scrapes hashes across the tracker pool concurrently and returns
 // the best outcome per hash, keyed by the raw 20-byte info_hash string. Every
 // admitted input hash gets an entry (unknown outcomes included). Denied hashes
-// are omitted, and failed admission is an error instead of a new unknown fact.
+// are omitted, failed admission returns its error, and zero responding trackers
+// across an attempted pool returns ErrAllTrackersUnreachable.
 func (s *Scraper) ScrapeBatch(ctx context.Context, hashes [][]byte) (map[string]*ScrapeOutcome, error) {
+	res, err := s.ScrapeBatchDetailed(ctx, hashes)
+	return res.Outcomes, err
+}
+
+// ScrapeBatchDetailed runs ScrapeBatch and also reports how many distinct
+// trackers returned at least one valid scrape response. Before acquiring any
+// per-packet admission locks, live network trackers are preflight-checked for
+// DNS/client setup so an offline VPN or broken resolver aborts immediately
+// without looping chunks under database locks.
+func (s *Scraper) ScrapeBatchDetailed(ctx context.Context, hashes [][]byte) (BatchResult, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	ihs := make([]infohash.T, len(hashes))
@@ -99,12 +129,101 @@ func (s *Scraper) ScrapeBatch(ctx context.Context, hashes [][]byte) (map[string]
 	for _, h := range hashes {
 		out[string(h)] = &ScrapeOutcome{}
 	}
+	res := BatchResult{Outcomes: out}
+
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	if len(hashes) == 0 || len(s.cfg.TrackerUrls) == 0 {
+		return res, nil
+	}
+
+	type preparedTracker struct {
+		idx         int
+		url         string
+		connected   chunkScrapeFunc
+		closeClient func()
+	}
+
+	// Preflight trackers in parallel before entering chunk scraping / admission
+	// locking. If every configured tracker fails initial DNS/client setup, abort
+	// immediately without taking a single database admission lock.
+	var prepared []preparedTracker
+	if s.preflight != nil || s.scrape == nil {
+		var preMu sync.Mutex
+		var preWG sync.WaitGroup
+		preSem := make(chan struct{}, max(1, s.cfg.Concurrency))
+		for trackerIdx, rawURL := range s.cfg.TrackerUrls {
+			select {
+			case <-ctx.Done():
+				preWG.Wait()
+				for _, pt := range prepared {
+					if pt.closeClient != nil {
+						pt.closeClient()
+					}
+				}
+				return res, ctx.Err()
+			case preSem <- struct{}{}:
+			}
+			preWG.Add(1)
+			go func(idx int, trackerURL string) {
+				defer preWG.Done()
+				defer func() { <-preSem }()
+				if s.preflight != nil {
+					if err := s.preflight(ctx, trackerURL); err != nil {
+						s.trackerResult(trackerURL, "error")
+						s.logger.Debugw("seeds: tracker preflight failed", "tracker", trackerURL, "err", err)
+						return
+					}
+					preMu.Lock()
+					prepared = append(prepared, preparedTracker{idx: idx, url: trackerURL})
+					preMu.Unlock()
+					return
+				}
+				connected, closeClient, err := s.initNetworkTracker(ctx, trackerURL)
+				if err != nil {
+					s.trackerResult(trackerURL, "error")
+					s.logger.Debugw("seeds: tracker client init failed", "tracker", trackerURL, "err", err)
+					return
+				}
+				preMu.Lock()
+				prepared = append(prepared, preparedTracker{
+					idx:         idx,
+					url:         trackerURL,
+					connected:   connected,
+					closeClient: closeClient,
+				})
+				preMu.Unlock()
+			}(trackerIdx, rawURL)
+		}
+		preWG.Wait()
+		defer func() {
+			for _, pt := range prepared {
+				if pt.closeClient != nil {
+					pt.closeClient()
+				}
+			}
+		}()
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		if len(prepared) == 0 {
+			return res, ErrAllTrackersUnreachable
+		}
+	} else {
+		prepared = make([]preparedTracker, len(s.cfg.TrackerUrls))
+		for idx, rawURL := range s.cfg.TrackerUrls {
+			prepared[idx] = preparedTracker{idx: idx, url: rawURL}
+		}
+	}
 
 	var mu sync.Mutex
 	sem := make(chan struct{}, max(1, s.cfg.Concurrency))
 	var wg sync.WaitGroup
 	var admissionErr error
 	withheld := make(map[string]bool)
+	respondedTrackers := 0
+	attemptedTrackers := 0
 	reportAdmissionError := func(err error) {
 		mu.Lock()
 		if admissionErr == nil {
@@ -114,90 +233,110 @@ func (s *Scraper) ScrapeBatch(ctx context.Context, hashes [][]byte) (map[string]
 		cancel()
 	}
 
-	for trackerIdx, url := range s.cfg.TrackerUrls {
+	for _, pt := range prepared {
 		select {
 		case <-ctx.Done():
 			wg.Wait()
 			if admissionErr == nil {
 				admissionErr = ctx.Err()
 			}
-			return out, admissionErr
+			res.RespondedTrackers = respondedTrackers
+			return res, admissionErr
 		case sem <- struct{}{}:
 		}
 		wg.Add(1)
-		go func(idx int, trackerURL string) {
+		go func(pt preparedTracker) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			s.scrapeOneTracker(ctx, trackerURL, ihs, hashes, out, &mu, packetAdmission{
+			scrape := func(ctx context.Context, chunk []infohash.T) ([]scrapeItem, error) {
+				if s.scrape != nil {
+					return s.scrape(ctx, pt.url, chunk)
+				}
+				cctx, ccancel := context.WithTimeout(ctx, s.cfg.ScrapeTimeout)
+				defer ccancel()
+				return pt.connected(cctx, chunk)
+			}
+			responded, attempted := s.scrapeTrackerChunks(ctx, pt.url, ihs, hashes, out, &mu, scrape, packetAdmission{
 				fail:        reportAdmissionError,
 				withheld:    withheld,
-				chunkOffset: idx,
+				chunkOffset: pt.idx,
 			})
-		}(trackerIdx, url)
+			mu.Lock()
+			if attempted {
+				attemptedTrackers++
+			}
+			if responded {
+				respondedTrackers++
+			}
+			mu.Unlock()
+		}(pt)
 	}
 	wg.Wait()
-	if admissionErr == nil {
-		admissionErr = ctx.Err()
+	res.RespondedTrackers = respondedTrackers
+	if admissionErr != nil {
+		return res, admissionErr
 	}
-	return out, admissionErr
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	if respondedTrackers == 0 && attemptedTrackers > 0 {
+		return res, ErrAllTrackersUnreachable
+	}
+	return res, nil
 }
 
-// scrapeOneTracker connects to a single tracker and scrapes every chunk of the
-// batch, merging results into out under mu. A tracker that fails its first
-// packet is abandoned for this cycle (it is almost certainly down or does not
-// support scrape); the error is counted once.
-func (s *Scraper) scrapeOneTracker(
-	ctx context.Context,
-	trackerURL string,
-	ihs []infohash.T,
-	hashes [][]byte,
-	out map[string]*ScrapeOutcome,
-	mu *sync.Mutex,
-	admission packetAdmission,
-) {
-	var connected chunkScrapeFunc
-	var closeClient func()
-	defer func() {
-		if closeClient != nil {
-			closeClient()
+// initNetworkTracker resolves the tracker's host and initializes the UDP
+// tracker client before any database admission locks are acquired.
+func (s *Scraper) initNetworkTracker(ctx context.Context, trackerURL string) (chunkScrapeFunc, func(), error) {
+	u, err := url.Parse(trackerURL)
+	if err != nil {
+		return nil, nil, err
+	}
+	host := u.Hostname()
+	if host == "" {
+		return nil, nil, errors.New("seeds: empty tracker host")
+	}
+	if net.ParseIP(host) == nil {
+		probeTimeout := 5 * time.Second
+		if s.cfg.ScrapeTimeout > 0 && s.cfg.ScrapeTimeout < probeTimeout {
+			probeTimeout = s.cfg.ScrapeTimeout
 		}
-	}()
-	// Initialize the UDP tracker client (DNS lookup + socket bind) before
-	// acquiring per-packet admission locks so dead or slow tracker setup never
-	// holds PostgreSQL row/table locks.
-	if s.scrape == nil {
-		cl, err := tracker.NewClient(trackerURL, tracker.NewClientOpts{})
+		resolveCtx, resolveCancel := context.WithTimeout(ctx, probeTimeout)
+		_, dnsErr := net.DefaultResolver.LookupIPAddr(resolveCtx, host)
+		resolveCancel()
+		if dnsErr != nil {
+			return nil, nil, dnsErr
+		}
+	}
+	cl, err := tracker.NewClient(trackerURL, tracker.NewClientOpts{})
+	if err != nil {
+		return nil, nil, err
+	}
+	connected := func(ctx context.Context, chunk []infohash.T) ([]scrapeItem, error) {
+		resp, err := cl.Scrape(ctx, chunk)
 		if err != nil {
-			s.trackerResult(trackerURL, "error")
-			s.logger.Debugw("seeds: tracker client init failed", "tracker", trackerURL, "err", err)
-			return
+			return nil, err
 		}
-		closeClient = func() { _ = cl.Close() }
-		connected = func(ctx context.Context, chunk []infohash.T) ([]scrapeItem, error) {
-			resp, err := cl.Scrape(ctx, chunk)
-			if err != nil {
-				return nil, err
-			}
-			items := make([]scrapeItem, len(resp))
-			for i := range resp {
-				items[i] = scrapeItem{Seeders: resp[i].Seeders, Leechers: resp[i].Leechers, Completed: resp[i].Completed}
-			}
-			return items, nil
+		items := make([]scrapeItem, len(resp))
+		for i := range resp {
+			items[i] = scrapeItem{Seeders: resp[i].Seeders, Leechers: resp[i].Leechers, Completed: resp[i].Completed}
 		}
+		return items, nil
 	}
-	// scrape wraps the anacrolix client with our per-packet timeout and adapts
-	// its result into the network-free scrapeItem slice, so the chunk loop's
-	// retry / continue / abandon policy lives in the testable
-	// scrapeTrackerChunks.
-	scrape := func(ctx context.Context, chunk []infohash.T) ([]scrapeItem, error) {
-		if s.scrape != nil {
-			return s.scrape(ctx, trackerURL, chunk)
-		}
-		cctx, cancel := context.WithTimeout(ctx, s.cfg.ScrapeTimeout)
-		defer cancel()
-		return connected(cctx, chunk)
+	return connected, func() { _ = cl.Close() }, nil
+}
+
+func isImmediateUnreachableErr(err error) bool {
+	if err == nil {
+		return false
 	}
-	s.scrapeTrackerChunks(ctx, trackerURL, ihs, hashes, out, mu, scrape, admission)
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	return errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ECONNREFUSED)
 }
 
 // A denial is monotonic within one batch. A delayed earlier tracker response
@@ -253,7 +392,7 @@ func (s *Scraper) scrapeTrackerChunks(
 	mu *sync.Mutex,
 	scrape chunkScrapeFunc,
 	admissions ...packetAdmission,
-) {
+) (responded bool, attempted bool) {
 	var admission packetAdmission
 	if len(admissions) > 0 {
 		admission = admissions[0]
@@ -264,7 +403,7 @@ func (s *Scraper) scrapeTrackerChunks(
 	}
 
 	if len(ihs) == 0 {
-		return
+		return false, false
 	}
 	numChunks := (len(ihs) + limit - 1) / limit
 	offset := 0
@@ -272,10 +411,11 @@ func (s *Scraper) scrapeTrackerChunks(
 		offset = admission.chunkOffset % numChunks
 	}
 	scrapedAny := false
+	attemptedAny := false
 	consecutiveFails := 0
 	for step := 0; step < numChunks; step++ {
 		if ctx.Err() != nil {
-			return
+			return scrapedAny, attemptedAny
 		}
 		chunkIdx := (step + offset) % numChunks
 		start := chunkIdx * limit
@@ -286,7 +426,7 @@ func (s *Scraper) scrapeTrackerChunks(
 		var admitted [][]byte
 		for attempt := 0; attempt <= chunkScrapeRetries; attempt++ {
 			if ctx.Err() != nil {
-				return
+				return scrapedAny, attemptedAny
 			}
 			call := func(allowed [][]byte) error {
 				allowedSet := map[string]bool{}
@@ -317,6 +457,7 @@ func (s *Scraper) scrapeTrackerChunks(
 				if len(filtered) == 0 {
 					return nil
 				}
+				attemptedAny = true
 				items, err = scrape(ctx, filtered)
 				return err
 			}
@@ -335,11 +476,14 @@ func (s *Scraper) scrapeTrackerChunks(
 					if admission.fail != nil {
 						admission.fail(gateErr)
 					}
-					return
+					return scrapedAny, attemptedAny
 				}
 				err = networkErr
 			}
 			if err == nil {
+				break
+			}
+			if !scrapedAny && isImmediateUnreachableErr(err) {
 				break
 			}
 		}
@@ -349,13 +493,13 @@ func (s *Scraper) scrapeTrackerChunks(
 			s.logger.Debugw("seeds: tracker scrape chunk failed", "tracker", trackerURL, "err", err)
 			if !scrapedAny {
 				// Never answered a single chunk — down or no scrape support.
-				return
+				return false, attemptedAny
 			}
 			consecutiveFails++
 			if consecutiveFails >= maxConsecutiveChunkFails {
 				s.logger.Debugw("seeds: tracker abandoned mid-stream",
 					"tracker", trackerURL, "consecutive_fails", consecutiveFails)
-				return
+				return scrapedAny, attemptedAny
 			}
 			// Transient loss on this chunk — skip just these hashes and keep
 			// going so a dropped packet doesn't forfeit the rest of the batch.
@@ -379,6 +523,7 @@ func (s *Scraper) scrapeTrackerChunks(
 			if out[key] == nil {
 				out[key] = &ScrapeOutcome{}
 			}
+			out[key].RespondedTrackers++
 			mergeResult(out[key], trackerURL, it.Seeders, it.Leechers, it.Completed)
 		}
 		mu.Unlock()
@@ -387,11 +532,12 @@ func (s *Scraper) scrapeTrackerChunks(
 		if step+1 < numChunks && s.cfg.PerTrackerInterval > 0 {
 			select {
 			case <-ctx.Done():
-				return
+				return scrapedAny, attemptedAny
 			case <-time.After(s.cfg.PerTrackerInterval):
 			}
 		}
 	}
+	return scrapedAny, attemptedAny
 }
 
 func (s *Scraper) trackerResult(trackerURL, result string) {

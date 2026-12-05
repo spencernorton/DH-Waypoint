@@ -39,6 +39,8 @@ pub enum FileKind {
     PolicySnapshot = 19,
     SwarmCheckpoint = 20,
     DenseTermPostings = 21,
+    DocExtrasData = 22,
+    DocExtrasOffsets = 23,
 }
 
 impl FileKind {
@@ -65,6 +67,8 @@ impl FileKind {
             19 => Some(Self::PolicySnapshot),
             20 => Some(Self::SwarmCheckpoint),
             21 => Some(Self::DenseTermPostings),
+            22 => Some(Self::DocExtrasData),
+            23 => Some(Self::DocExtrasOffsets),
             _ => None,
         }
     }

@@ -1,3 +1,6 @@
+pub mod extras;
+pub use extras::{DocExtrasPlane, DocExtrasRow, StreamingDocExtrasWriter};
+
 use ahash::AHashMap;
 use crc32fast::Hasher as Crc32;
 use dh_tms_format::{

@@ -2,6 +2,7 @@ package seeds
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -22,16 +23,28 @@ type LivenessRecorder interface {
 // Stats summarizes one RunBatch: how the scraped hashes classified and how many
 // surfacing rows changed.
 type Stats struct {
-	Selected        int
-	Denied          int // selected public hashes withheld by a later source check
-	Positive        int // live swarm found (seeders/leechers > 0)
-	KnownZero       int // a tracker knows the hash but the swarm is dead
-	Unknown         int // no tracker in the pool knows the hash
-	SourcesUpserted int // authoritative 'tracker' source rows written
-	SourcesCleared  int // stale 'tracker' source rows removed
-	DenormSynced    int // torrent_contents rows whose seeders/leechers were refreshed
-	LivenessRevived int // suspect/dead liveness rows flipped alive by a positive scrape
-	LivenessSuspect int // suspect observations recorded from authoritative zeros
+	Selected          int
+	Denied            int // selected public hashes withheld by a later source check
+	RespondedTrackers int // distinct trackers that returned >=1 valid scrape response
+	Positive          int // live swarm found (seeders/leechers > 0)
+	KnownZero         int // a tracker knows the hash but the swarm is dead
+	Unknown           int // no tracker in the pool knows the hash
+	SourcesUpserted   int // authoritative 'tracker' source rows written
+	SourcesCleared    int // stale 'tracker' source rows removed
+	DenormSynced      int // torrent_contents rows whose seeders/leechers were refreshed
+	LivenessRevived   int // suspect/dead liveness rows flipped alive by a positive scrape
+	LivenessSuspect   int // suspect observations recorded from authoritative zeros
+}
+
+// quorumMet reports whether enough distinct trackers responded this cycle to
+// authorize clearing previously recorded tracker source rows for hashes that
+// came back unknown. Requiring at least min(2, configured) prevents a single
+// degraded tracker from wiping valid seeders found by other trackers in the pool.
+func quorumMet(responded, configured int) bool {
+	if configured <= 0 {
+		return false
+	}
+	return responded >= min(2, configured)
 }
 
 // Runner is the shared select→scrape→persist engine used by both the periodic
@@ -89,11 +102,17 @@ func (r *Runner) RunBatch(ctx context.Context, write bool) (Stats, error) {
 		r.metrics.hashesSelected.Add(float64(len(hashes)))
 	}
 
-	outcomes, err := r.scraper.ScrapeBatch(ctx, hashes)
+	res, err := r.scraper.ScrapeBatchDetailed(ctx, hashes)
 	if err != nil {
-		r.incErr("admission")
+		if errors.Is(err, ErrAllTrackersUnreachable) {
+			r.incErr("scrape")
+		} else {
+			r.incErr("admission")
+		}
 		return st, err
 	}
+	outcomes := res.Outcomes
+	st.RespondedTrackers = res.RespondedTrackers
 	admitted := make([][]byte, 0, len(hashes))
 	for _, h := range hashes {
 		o := outcomes[string(h)]
@@ -111,6 +130,12 @@ func (r *Runner) RunBatch(ctx context.Context, write bool) (Stats, error) {
 			st.Unknown++
 		}
 	}
+	// Offline circuit breaker: never persist or clear when zero trackers
+	// answered an attempted batch.
+	if len(admitted) > 0 && len(r.cfg.TrackerUrls) > 0 && res.RespondedTrackers == 0 {
+		r.incErr("scrape")
+		return st, ErrAllTrackersUnreachable
+	}
 	if r.metrics != nil {
 		r.metrics.positiveTotal.Add(float64(st.Positive))
 		r.metrics.knownZeroTotal.Add(float64(st.KnownZero))
@@ -120,6 +145,10 @@ func (r *Runner) RunBatch(ctx context.Context, write bool) (Stats, error) {
 	if !write {
 		return st, nil
 	}
+
+	// Only clear stale tracker source rows on unknown outcomes when enough
+	// distinct trackers responded FOR THAT HASH to establish pool quorum.
+	configuredTrackers := len(r.cfg.TrackerUrls)
 
 	// Recheck and commit each chunk's seed ledger, source projection, derived
 	// counts and existing liveness observations together. A late denial or any
@@ -132,7 +161,7 @@ func (r *Runner) RunBatch(ctx context.Context, write bool) (Stats, error) {
 		err = r.store.withAdmission(ctx, chunk, true, func(tx pgx.Tx, allowed [][]byte) error {
 			c.Denied = len(chunk) - len(allowed)
 			var e error
-			c.SourcesUpserted, c.SourcesCleared, e = persist(ctx, tx, allowed, outcomes)
+			c.SourcesUpserted, c.SourcesCleared, e = persist(ctx, tx, allowed, outcomes, configuredTrackers)
 			if e != nil {
 				return e
 			}

@@ -43,8 +43,8 @@ func (c *crawler) runPersistTorrents(ctx context.Context) {
 					job, err := processor.NewQueueJob(processor.MessageParams{
 						InfoHashes: hashesToClassify,
 					},
-						// delay the classifier by a minute to allow time for the S/L scrape:
-						model.QueueJobDelayBy(time.Minute),
+						// short delay before classifying to allow time for the S/L scrape:
+						model.QueueJobDelayBy(5*time.Second),
 					)
 					if err != nil {
 						c.logger.Errorf("error creating queue job: %s", err.Error())

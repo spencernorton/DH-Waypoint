@@ -6,6 +6,8 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/anacrolix/torrent/types/infohash"
@@ -250,7 +252,6 @@ func TestScrapeTrackerChunks_AbandonsMidStreamAfterConsecutiveFails(t *testing.T
 	}
 }
 
-
 func TestScrapeBatch_StaggersChunkOrderAcrossTrackers(t *testing.T) {
 	cfg := NewDefaultConfig()
 	cfg.MaxHashesPerPacket = 1
@@ -285,6 +286,172 @@ func TestScrapeBatch_StaggersChunkOrderAcrossTrackers(t *testing.T) {
 		o := out[string(h)]
 		if o == nil || !o.TrackerKnown || o.Seeders != int32(i+1) {
 			t.Errorf("hash %d outcome = %+v, want TrackerKnown seeders=%d", i, o, i+1)
+		}
+	}
+}
+
+func TestScrapeBatchDetailed_TracksRespondedTrackersAndOfflineError(t *testing.T) {
+	cfg := NewDefaultConfig()
+	cfg.MaxHashesPerPacket = 1
+	cfg.Concurrency = 3
+	cfg.PerTrackerInterval = 0
+	cfg.TrackerUrls = []string{"udp://t0.invalid:80", "udp://t1.invalid:80", "udp://t2.invalid:80"}
+
+	t.Run("all trackers fail returns ErrAllTrackersUnreachable", func(t *testing.T) {
+		s := newTestScraper(cfg)
+		hashes, _, _ := testHashes(3)
+		s.scrape = func(_ context.Context, _ string, _ []infohash.T) ([]scrapeItem, error) {
+			return nil, errors.New("udp timeout")
+		}
+		res, err := s.ScrapeBatchDetailed(context.Background(), hashes)
+		if !errors.Is(err, ErrAllTrackersUnreachable) {
+			t.Fatalf("err = %v, want ErrAllTrackersUnreachable", err)
+		}
+		if res.RespondedTrackers != 0 {
+			t.Fatalf("RespondedTrackers = %d, want 0", res.RespondedTrackers)
+		}
+	})
+
+	t.Run("preflight failure aborts immediately without admission locks or chunk calls", func(t *testing.T) {
+		s := newTestScraper(cfg)
+		hashes, _, _ := testHashes(20)
+		var admitCalls, scrapeCalls atomic.Int32
+		s.preflight = func(_ context.Context, _ string) error {
+			return errors.New("dns lookup failed")
+		}
+		s.admit = func(_ context.Context, h [][]byte, use func([][]byte) error) error {
+			admitCalls.Add(1)
+			return use(h)
+		}
+		s.scrape = func(_ context.Context, _ string, _ []infohash.T) ([]scrapeItem, error) {
+			scrapeCalls.Add(1)
+			return nil, errors.New("should not run")
+		}
+		res, err := s.ScrapeBatchDetailed(context.Background(), hashes)
+		if !errors.Is(err, ErrAllTrackersUnreachable) {
+			t.Fatalf("err = %v, want ErrAllTrackersUnreachable", err)
+		}
+		if res.RespondedTrackers != 0 {
+			t.Fatalf("RespondedTrackers = %d, want 0", res.RespondedTrackers)
+		}
+		if admitCalls.Load() != 0 {
+			t.Fatalf("admitCalls = %d, want 0 (must abort before taking admission locks)", admitCalls.Load())
+		}
+		if scrapeCalls.Load() != 0 {
+			t.Fatalf("scrapeCalls = %d, want 0", scrapeCalls.Load())
+		}
+	})
+
+	t.Run("immediate unreachable error skips chunk-0 retry", func(t *testing.T) {
+		s := newTestScraper(Config{MaxHashesPerPacket: 1, Concurrency: 1, TrackerUrls: []string{"udp://t0.invalid:80"}})
+		hashes, _, _ := testHashes(5)
+		var calls atomic.Int32
+		s.scrape = func(_ context.Context, _ string, _ []infohash.T) ([]scrapeItem, error) {
+			calls.Add(1)
+			return nil, syscall.ENETUNREACH
+		}
+		_, err := s.ScrapeBatchDetailed(context.Background(), hashes)
+		if !errors.Is(err, ErrAllTrackersUnreachable) {
+			t.Fatalf("err = %v, want ErrAllTrackersUnreachable", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("calls = %d, want 1 (must not retry ENETUNREACH on initial chunk)", calls.Load())
+		}
+	})
+
+	t.Run("partial tracker response counts distinct responders", func(t *testing.T) {
+		s := newTestScraper(cfg)
+		hashes, _, _ := testHashes(3)
+		s.scrape = func(_ context.Context, trackerURL string, chunk []infohash.T) ([]scrapeItem, error) {
+			if trackerURL == "udp://t1.invalid:80" {
+				return make([]scrapeItem, len(chunk)), nil // valid all-zero response still counts as reachable
+			}
+			return nil, errors.New("down")
+		}
+		res, err := s.ScrapeBatchDetailed(context.Background(), hashes)
+		if err != nil {
+			t.Fatalf("ScrapeBatchDetailed: %v", err)
+		}
+		if res.RespondedTrackers != 1 {
+			t.Fatalf("RespondedTrackers = %d, want 1", res.RespondedTrackers)
+		}
+	})
+
+	t.Run("all-denied admission with one preflight failure does not falsely error", func(t *testing.T) {
+		s := newTestScraper(cfg)
+		hashes, _, _ := testHashes(2)
+		s.preflight = func(_ context.Context, trackerURL string) error {
+			if trackerURL == "udp://t0.invalid:80" {
+				return errors.New("flaky dns")
+			}
+			return nil
+		}
+		s.admit = func(_ context.Context, _ [][]byte, use func([][]byte) error) error {
+			return use(nil) // all hashes denied
+		}
+		s.scrape = func(_ context.Context, _ string, _ []infohash.T) ([]scrapeItem, error) {
+			return nil, errors.New("should not scrape denied hashes")
+		}
+		res, err := s.ScrapeBatchDetailed(context.Background(), hashes)
+		if err != nil {
+			t.Fatalf("all-denied admission must not falsely return ErrAllTrackersUnreachable, got: %v", err)
+		}
+		if len(res.Outcomes) != 0 {
+			t.Fatalf("expected 0 admitted outcomes, got %d", len(res.Outcomes))
+		}
+	})
+
+	t.Run("per-hash RespondedTrackers counts responses per chunk independently", func(t *testing.T) {
+		s := newTestScraper(cfg)
+		hashes, _, _ := testHashes(3)
+		// t0 starts at chunk 0, t1 starts at chunk 1; both answer chunks 0 & 1
+		// and drop chunk 2, while t2 is completely down.
+		s.scrape = func(_ context.Context, trackerURL string, chunk []infohash.T) ([]scrapeItem, error) {
+			if trackerURL == "udp://t2.invalid:80" {
+				return nil, errors.New("t2 offline")
+			}
+			if chunkIndex(chunk) == 2 {
+				return nil, errors.New("chunk 2 timeout")
+			}
+			return make([]scrapeItem, len(chunk)), nil
+		}
+		res, err := s.ScrapeBatchDetailed(context.Background(), hashes)
+		if err != nil {
+			t.Fatalf("ScrapeBatchDetailed: %v", err)
+		}
+		if res.RespondedTrackers != 2 {
+			t.Fatalf("batch RespondedTrackers = %d, want 2", res.RespondedTrackers)
+		}
+		if got := res.Outcomes[string(hashes[0])].RespondedTrackers; got != 2 {
+			t.Fatalf("hash0 RespondedTrackers = %d, want 2", got)
+		}
+		if got := res.Outcomes[string(hashes[1])].RespondedTrackers; got != 2 {
+			t.Fatalf("hash1 RespondedTrackers = %d, want 2", got)
+		}
+		if got := res.Outcomes[string(hashes[2])].RespondedTrackers; got != 0 {
+			t.Fatalf("hash2 RespondedTrackers = %d, want 0", got)
+		}
+	})
+}
+
+func TestQuorumMet(t *testing.T) {
+	cases := []struct {
+		responded, configured int
+		want                  bool
+	}{
+		{0, 0, false},
+		{0, 1, false},
+		{1, 1, true},
+		{0, 3, false},
+		{1, 3, false},
+		{2, 3, true},
+		{3, 3, true},
+		{1, 9, false},
+		{2, 9, true},
+	}
+	for _, tc := range cases {
+		if got := quorumMet(tc.responded, tc.configured); got != tc.want {
+			t.Errorf("quorumMet(%d, %d) = %v, want %v", tc.responded, tc.configured, got, tc.want)
 		}
 	}
 }
