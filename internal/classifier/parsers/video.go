@@ -383,6 +383,109 @@ var episodesMarkerRegex = rex.New(regex.AnyNonWordChar(), model.EpisodesToken).M
 // ("S 2x06" in "del S A S 2x06"), so the S before it was a word.
 var xFormatAheadRegex = regexp.MustCompile(`^[xX]\d`)
 
+// adjacentTechHyphenRegex matches a video/audio codec or source token directly
+// attached to a trailing scene release-group hyphen (exact "-" separator with
+// no intervening tokens, e.g. ".x264-", ".H.264-", ".WEB-DL-").
+var adjacentTechHyphenRegex = regexp.MustCompile(
+	`(?i)[\s._\-\[()](?:x264|x265|h\.?264|h\.?265|hevc|xvid|divx|av1|avc|aac|ac3|eac3|ddp5\.1|ddp2\.0|ddp|dd5\.1|dd5|dts|truehd|atmos|bluray|blu-ray|bdrip|brrip|web-?dl|web-?rip|hdtv|dvdrip|dvd-?r|hdrip|remux)-$`,
+)
+
+// terminalVideoExtRegex matches an optional video container extension at the
+// end of a release name right after a terminal scene group tag.
+var terminalVideoExtRegex = regexp.MustCompile(
+	`(?i)^\.(?:mkv|mp4|avi|ts|m2ts|m4v|mov|wmv|webm)$`,
+)
+
+const (
+	minYearForHighNumericGroup = 2000
+	implausibleModernSeasonTag = 80
+	maxAdjacentTechWindow      = 12
+)
+
+// techTailAnchor lazily caches the corroborating release year and its end
+// offset once per parseTitleYearEpisodes call so post-tech release-group
+// checks run in O(1) per candidate (O(n) total).
+type techTailAnchor struct {
+	initialized bool
+	hasYear     bool
+	year        int
+	yearEnd     int
+}
+
+func (a *techTailAnchor) init(input string) {
+	if a.initialized {
+		return
+	}
+	a.initialized = true
+	a.yearEnd = -1
+
+	yearLoc := titleYearRegex.FindStringSubmatchIndex(input)
+	if yearLoc == nil || cleanTitle(input[yearLoc[2]:yearLoc[3]]) == "" {
+		return
+	}
+	yearVal, err := strconv.Atoi(input[yearLoc[4]:yearLoc[5]])
+	if err != nil {
+		return
+	}
+	a.hasYear = true
+	a.year = yearVal
+	a.yearEnd = yearLoc[5]
+}
+
+func hasAdjacentTechHyphen(input string, yearEnd, start int) bool {
+	if start <= yearEnd || input[start-1] != '-' {
+		return false
+	}
+	windowStart := start - maxAdjacentTechWindow
+	if windowStart < yearEnd {
+		windowStart = yearEnd
+	}
+	return adjacentTechHyphenRegex.MatchString(input[windowStart:start])
+}
+
+// isPostTechBareSeasonTail reports whether a bare season-only match is
+// unambiguously a scene release-group tag directly hyphen-attached to a
+// post-year video/audio codec or source token rather than a TV season marker.
+// Legitimate and ambiguous season packs — including yearless packs, dotted or
+// spaced post-tech packs, packs with intervening descriptive tokens, and
+// long-running pre-2000 high-season series such as S60-S99 — are preserved.
+// Rejection requires a corroborating pre-tech release year, direct hyphen
+// attachment to a codec or source token, and either:
+//   - a trailing letter immediately following the digits (alphanumeric group
+//     tag such as "H264-S8X" or "WEB-DL-S09X"), or
+//   - a terminal 2-digit S80-S99 tag at the end of a year >= 2000 release
+//     (before an optional video container extension, e.g. "x264-S91.mkv").
+func (a *techTailAnchor) isPostTechBareSeasonTail(input string, start int, match []string, rest string) bool {
+	if match[1] != "" || match[8] != "" || match[6] != "" || match[7] != "" {
+		return false // explicit episode or season range/list
+	}
+	if len(match[0]) > 1 && (match[0][1] == 'e' || match[0][1] == 'E') {
+		return false // spelled-out "Season N"
+	}
+
+	a.init(input)
+	if !a.hasYear || !hasAdjacentTechHyphen(input, a.yearEnd, start) {
+		return false
+	}
+
+	// Alphanumeric release-group tags directly hyphen-attached to a post-year
+	// codec or source (e.g. "Movie.2017.1080p.WEB-DL.H264-S8X").
+	if r, _ := utf8.DecodeRuneInString(rest); unicode.IsLetter(r) {
+		return true
+	}
+
+	// Terminal numeric scene group tags S80-S99 on year >= 2000 releases
+	// (e.g. "Movie.2017.1080p.WEB-DL.x264-S91", "...x265-S91.mkv", "...WEB-DL-S91").
+	if a.year >= minYearForHighNumericGroup && len(match[5]) <= 2 &&
+		(rest == "" || terminalVideoExtRegex.MatchString(rest)) {
+		if season, err := strconv.Atoi(match[5]); err == nil && season >= implausibleModernSeasonTag {
+			return true
+		}
+	}
+
+	return false
+}
+
 // isEpisodesMarker rejects text that only looks like a season with no
 // episode. match is laid out as model.EpisodesToken documents; rest is the
 // input after it.
@@ -547,6 +650,7 @@ func parseTitleYearEpisodes(input string) (string, model.Year, model.Episodes, s
 	// The first marker wins. Taking the last one split a range ("S01-S03"
 	// became the title "… S01" and season 3) and let a look-alike late in the
 	// name replace the real marker.
+	var tailAnchor techTailAnchor
 	for at := 0; ; {
 		loc := episodesMarkerRegex.FindStringSubmatchIndex(input[at:])
 		if loc == nil {
@@ -578,7 +682,7 @@ func parseTitleYearEpisodes(input string) (string, model.Year, model.Episodes, s
 		// Resume inside a rejected marker: "S 2x06" still holds "2x06".
 		at = start
 
-		if !strings.ContainsFunc(title, isWordRune) || !isEpisodesMarker(match, rest) {
+		if !strings.ContainsFunc(title, isWordRune) || !isEpisodesMarker(match, rest) || tailAnchor.isPostTechBareSeasonTail(input, start, match, rest) {
 			continue
 		}
 
@@ -859,7 +963,6 @@ func ParseVideoContentWithOptions(
 
 	return attrs, nil
 }
-
 
 var nonTitleSingleLatinTokens = map[string]bool{
 	"hdtv": true, "webdl": true, "webrip": true, "bluray": true, "bdrip": true,

@@ -1,6 +1,8 @@
 package parsers
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/classification"
@@ -71,6 +73,39 @@ func TestReleaseNameShapes(t *testing.T) {
 		// neither replaces it nor makes a film a show.
 		{"Show.Name.S03E03.1080p.WEB.x264-S4LVE", tv, "Show Name", 0, episodes(3, 3, 3), model.VideoResolutionV1080p},
 		{"Movie.Name.2021.1080p.WEB.x264-S4LVE", movie, "Movie Name", 2021, nil, model.VideoResolutionV1080p},
+		{"Movie.Name.2017.1080p.WEB-DL.x264-S91", movie, "Movie Name", 2017, nil, model.VideoResolutionV1080p},
+		{"Movie.Name.2017.1080p.BluRay.x265-S91.mkv", movie, "Movie Name", 2017, nil, model.VideoResolutionV1080p},
+		{"Movie.Name.2017.1080p.WEB-DL.H264-S8X", movie, "Movie Name", 2017, nil, model.VideoResolutionV1080p},
+		{"Movie.Name.2017.1080p.WEB-DL.DDP5.1.H.264-S09X", movie, "Movie Name", 2017, nil, model.VideoResolutionV1080p},
+		{"Movie.Name.2017.1080p.WEB-DL-S8X", movie, "Movie Name", 2017, nil, model.VideoResolutionV1080p},
+		{"Movie.Name.2017.1080p.WEB-DL-S91", movie, "Movie Name", 2017, nil, model.VideoResolutionV1080p},
+		{"Show.Name.S03E03.1080p.WEB-DL.x264-S91", tv, "Show Name", 0, episodes(3, 3, 3), model.VideoResolutionV1080p},
+		{"Show.Name.1080p.S01.WEB-DL.x264-GRP", tv, "Show Name", 0, seasons(1, 1), model.VideoResolutionV1080p},
+		// Legitimate and ambiguous post-tech TV season packs — including
+		// yearless packs, year-bearing packs (directly attached, dotted,
+		// spaced, or with intervening descriptive tokens), and long-running
+		// pre-2000 high-season series — remain TV shows.
+		{"Show.Name.1080p.x264.S01.mkv", tv, "Show Name", 0, seasons(1, 1), model.VideoResolutionV1080p},
+		{"Show.Name.1080p.WEB-DL.S01.mkv", tv, "Show Name", 0, seasons(1, 1), model.VideoResolutionV1080p},
+		{"Show.Name.1080p.WEB-DL-S01", tv, "Show Name", 0, seasons(1, 1), model.VideoResolutionV1080p},
+		{"Show.Name.2020.1080p.x264.S01.mkv", tv, "Show Name", 2020, seasons(1, 1), model.VideoResolutionV1080p},
+		{"Show.Name.2020.1080p.x264-S01", tv, "Show Name", 2020, seasons(1, 1), model.VideoResolutionV1080p},
+		{"Show.Name.2020.1080p.x264-S01.mkv", tv, "Show Name", 2020, seasons(1, 1), model.VideoResolutionV1080p},
+		{"Show.Name.2020.1080p.WEB-DL-S01", tv, "Show Name", 2020, seasons(1, 1), model.VideoResolutionV1080p},
+		{"Show.Name.2020.1080p.x264.Complete-Series-S01", tv, "Show Name", 2020, seasons(1, 1), model.VideoResolutionV1080p},
+		{"Show.Name.2020.1080p.WEB-DL.Complete-Series-S01", tv, "Show Name", 2020, seasons(1, 1), model.VideoResolutionV1080p},
+		{"Show.Name.2020.1080p.x264.Complete-Series-S8X", tv, "Show Name", 2020, seasons(8, 8), model.VideoResolutionV1080p},
+		{"Show.Name.1960.1080p.x264.S65.mkv", tv, "Show Name", 1960, seasons(65, 65), model.VideoResolutionV1080p},
+		{"Show.Name.1960.1080p.x264-S65", tv, "Show Name", 1960, seasons(65, 65), model.VideoResolutionV1080p},
+		{"Show.Name.1960.1080p.WEB-DL-S65", tv, "Show Name", 1960, seasons(65, 65), model.VideoResolutionV1080p},
+		{"Show.Name.1960.1080p.x264 S65.mkv", tv, "Show Name", 1960, seasons(65, 65), model.VideoResolutionV1080p},
+		{"Show.Name.1960.1080p.x264-S85", tv, "Show Name", 1960, seasons(85, 85), model.VideoResolutionV1080p},
+		{"Show.Name.2020.1080p.x264.S91.mkv", tv, "Show Name", 2020, seasons(91, 91), model.VideoResolutionV1080p},
+		{"Show.Name.2020.1080p.WEB-DL.S91.mkv", tv, "Show Name", 2020, seasons(91, 91), model.VideoResolutionV1080p},
+		{"Show.Name.2020.1080p.WEB-DL S91.mkv", tv, "Show Name", 2020, seasons(91, 91), model.VideoResolutionV1080p},
+		{"Show.Name.2020.1080p.x264-S01E01.mkv", tv, "Show Name", 2020, episodes(1, 1, 1), model.VideoResolutionV1080p},
+		{"Show.Name.2020.1080p.x264-S01-S03", tv, "Show Name", 2020, seasons(1, 3), model.VideoResolutionV1080p},
+		{"Show.Name.2020.1080p.x264-Season.1", tv, "Show Name", 2020, seasons(1, 1), model.VideoResolutionV1080p},
 		// "Season" and a year is a title word and a year.
 		{"Happy.Season.2020.1080p.WEBRip.x264-GRP", movie, "Happy Season", 2020, nil, model.VideoResolutionV1080p},
 		// A season is not a range into the resolution after it.
@@ -109,5 +144,37 @@ func TestReleaseNameShapes(t *testing.T) {
 			assert.Equal(t, tc.wantEpisodes.String(), attrs.Episodes.String(), "episodes (v2=%v): %s", v2, tc.name)
 			assert.Equal(t, tc.wantRes, attrs.VideoResolution.VideoResolution, "resolution (v2=%v): %s", v2, tc.name)
 		}
+	}
+}
+
+func TestPostTechBareSeasonReleaseGroupPreserved(t *testing.T) {
+	t.Parallel()
+	for _, v2 := range []bool{false, true} {
+		attrs, err := ParseVideoContentWithOptions(
+			model.Torrent{Name: "Movie.Name.2017.1080p.WEB-DL.x264-S91"},
+			classification.Result{},
+			ParseOptions{NoiseV2: v2},
+		)
+		require.NoError(t, err)
+		require.Equal(t, model.ContentTypeMovie, attrs.ContentType.ContentType)
+		require.Empty(t, attrs.Episodes)
+		require.Equal(t, "Movie Name", attrs.BaseTitle.String)
+		require.Equal(t, model.Year(2017), attrs.Date.Year)
+		require.Equal(t, model.VideoSourceWEBDL, attrs.VideoSource.VideoSource)
+		require.Equal(t, model.VideoCodecX264, attrs.VideoCodec.VideoCodec)
+		require.Equal(t, "S91", attrs.ReleaseGroup.String)
+	}
+}
+
+func BenchmarkParseVideoContentPostCodecBareSeason(b *testing.B) {
+	for _, markers := range []int{1, 16, 64} {
+		name := "Movie.Name.2017.1080p.WEB-DL" + strings.Repeat(".x264-S8X", markers)
+		torrent := model.Torrent{Name: name}
+		b.Run(fmt.Sprintf("markers=%d", markers), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_, _ = ParseVideoContentWithOptions(torrent, classification.Result{}, ParseOptions{})
+			}
+		})
 	}
 }
