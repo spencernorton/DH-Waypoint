@@ -181,9 +181,19 @@ func (s *Store) recordPublicationReviews(ctx context.Context, tx pgx.Tx, l Lease
 		if mGen <= 0 {
 			mGen = st.Entry.ExecutionGeneration
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO processor_publication_reviews(info_hash,processor_id,source_revision,execution_generation,safety_generation,policy_generation,core_generation,mmgl_generation,processor_identity,approved,reason,job_id,policy_contract)
+		hasRevCap, err := tableHasColumn(ctx, tx, "processor_publication_reviews", "safety_generation")
+		if err != nil {
+			return err
+		}
+		if hasRevCap {
+			_, err = tx.Exec(ctx, `INSERT INTO processor_publication_reviews(info_hash,processor_id,source_revision,execution_generation,safety_generation,policy_generation,core_generation,mmgl_generation,processor_identity,approved,reason,job_id,policy_contract)
  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(info_hash,processor_id) DO UPDATE SET
  source_revision=$3,execution_generation=$4,safety_generation=$5,policy_generation=$6,core_generation=$7,mmgl_generation=$8,processor_identity=$9,approved=$10,reason=$11,job_id=$12,policy_contract=$13,evaluated_at=clock_timestamp()`, l.Hash, st.Entry.ID, src.PublicationRevision, st.Entry.ExecutionGeneration, sGen, pGen, cGen, mGen, string(identity), approved, reason, l.ID, serving.PublicationReviewPolicy)
+		} else {
+			_, err = tx.Exec(ctx, `INSERT INTO processor_publication_reviews(info_hash,processor_id,source_revision,execution_generation,processor_identity,approved,reason,job_id,policy_contract)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(info_hash,processor_id) DO UPDATE SET
+ source_revision=$3,execution_generation=$4,processor_identity=$5,approved=$6,reason=$7,job_id=$8,policy_contract=$9,evaluated_at=clock_timestamp()`, l.Hash, st.Entry.ID, src.PublicationRevision, st.Entry.ExecutionGeneration, string(identity), approved, reason, l.ID, serving.PublicationReviewPolicy)
+		}
 		if err != nil {
 			return err
 		}

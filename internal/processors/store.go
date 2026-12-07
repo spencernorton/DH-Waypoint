@@ -154,10 +154,30 @@ func rollback(tx pgx.Tx) {
 	_ = tx.Rollback(ctx)
 }
 
+func tableHasColumn(ctx context.Context, q interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}, table, column string) (bool, error) {
+	rows, err := q.Query(ctx, `SELECT 1 FROM pg_attribute WHERE attrelid = $1::regclass AND attname = $2 AND NOT attisdropped`, table, column)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	has := rows.Next()
+	return has, rows.Err()
+}
+
 func entries(ctx context.Context, q interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }) ([]Entry, error) {
-	rows, e := q.Query(ctx, `SELECT id,generation,execution_generation,safety_generation,policy_generation,core_generation,mmgl_generation,driver,endpoint,auth_env,mode,state,priority,selector,learning,manifest,configuration,source,last_error FROM processor_registry ORDER BY priority,id`)
+	hasCap, e := tableHasColumn(ctx, q, "processor_registry", "safety_generation")
+	if e != nil {
+		return nil, e
+	}
+	query := `SELECT id,generation,execution_generation,safety_generation,policy_generation,core_generation,mmgl_generation,driver,endpoint,auth_env,mode,state,priority,selector,learning,manifest,configuration,source,last_error FROM processor_registry ORDER BY priority,id`
+	if !hasCap {
+		query = `SELECT id,generation,execution_generation,execution_generation,execution_generation,execution_generation,execution_generation,driver,endpoint,auth_env,mode,state,priority,selector,learning,manifest,configuration,source,last_error FROM processor_registry ORDER BY priority,id`
+	}
+	rows, e := q.Query(ctx, query)
 	if e != nil {
 		return nil, e
 	}
@@ -339,14 +359,24 @@ func (s *Store) RegisterSource(ctx context.Context, id string, w v1.RegistryWrit
 	if _, e = tx.Exec(ctx, `SELECT epoch FROM processor_control WHERE singleton FOR UPDATE`); e != nil {
 		return Entry{}, e
 	}
+	hasCap, e := tableHasColumn(ctx, tx, "processor_registry", "safety_generation")
+	if e != nil {
+		return Entry{}, e
+	}
 	var current int64
 	var prevEndpoint, prevMode, prevState string
 	var prevSafetyGen, prevPolicyGen, prevCoreGen, prevMMGLGen, prevRevGen int64
 	var prevCapsRaw, prevSelRaw, prevLearnRaw, prevCfgRaw, prevManRaw []byte
-	e = tx.QueryRow(ctx, `SELECT generation,endpoint,mode,state,selector,learning,configuration,manifest,safety_generation,policy_generation,core_generation,mmgl_generation,revocation_generation,capability_digests FROM processor_registry WHERE id=$1 FOR UPDATE`, id).Scan(
-		&current, &prevEndpoint, &prevMode, &prevState, &prevSelRaw, &prevLearnRaw, &prevCfgRaw, &prevManRaw,
-		&prevSafetyGen, &prevPolicyGen, &prevCoreGen, &prevMMGLGen, &prevRevGen, &prevCapsRaw,
-	)
+	if hasCap {
+		e = tx.QueryRow(ctx, `SELECT generation,endpoint,mode,state,selector,learning,configuration,manifest,safety_generation,policy_generation,core_generation,mmgl_generation,revocation_generation,capability_digests FROM processor_registry WHERE id=$1 FOR UPDATE`, id).Scan(
+			&current, &prevEndpoint, &prevMode, &prevState, &prevSelRaw, &prevLearnRaw, &prevCfgRaw, &prevManRaw,
+			&prevSafetyGen, &prevPolicyGen, &prevCoreGen, &prevMMGLGen, &prevRevGen, &prevCapsRaw,
+		)
+	} else {
+		e = tx.QueryRow(ctx, `SELECT generation,endpoint,mode,state,selector,learning,configuration,manifest FROM processor_registry WHERE id=$1 FOR UPDATE`, id).Scan(
+			&current, &prevEndpoint, &prevMode, &prevState, &prevSelRaw, &prevLearnRaw, &prevCfgRaw, &prevManRaw,
+		)
+	}
 	if e != nil && !errors.Is(e, pgx.ErrNoRows) {
 		return Entry{}, e
 	}
@@ -409,8 +439,14 @@ func (s *Store) RegisterSource(ctx context.Context, id string, w v1.RegistryWrit
 	if !newDigests.IsEmpty() {
 		capBytes, _ = json.Marshal(newDigests)
 	}
-	_, e = tx.Exec(ctx, `INSERT INTO processor_registry(id,generation,execution_generation,safety_generation,policy_generation,core_generation,mmgl_generation,revocation_generation,capability_write_seq,capability_digests,driver,endpoint,auth_env,mode,state,priority,selector,learning,manifest,configuration,observed,observed_at,execution_started_at,source) VALUES($1,$2,$2,$3,$4,$5,$6,$7,1,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,clock_timestamp(),clock_timestamp(),$20)
+	if hasCap {
+		_, e = tx.Exec(ctx, `INSERT INTO processor_registry(id,generation,execution_generation,safety_generation,policy_generation,core_generation,mmgl_generation,revocation_generation,capability_write_seq,capability_digests,driver,endpoint,auth_env,mode,state,priority,selector,learning,manifest,configuration,observed,observed_at,execution_started_at,source) VALUES($1,$2,$2,$3,$4,$5,$6,$7,1,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,clock_timestamp(),clock_timestamp(),$20)
  ON CONFLICT(id) DO UPDATE SET generation=$2,execution_generation=$2,safety_generation=$3,policy_generation=$4,core_generation=$5,mmgl_generation=$6,revocation_generation=$7,capability_write_seq=processor_registry.capability_write_seq+1,capability_digests=$8,driver=$9,endpoint=$10,auth_env=$11,mode=$12,state=$13,priority=$14,selector=$15,learning=$16,manifest=$17,configuration=$18,observed=$19,observed_at=clock_timestamp(),execution_started_at=clock_timestamp(),last_error='',updated_at=clock_timestamp(),source=$20`, id, gen, safetyGen, policyGen, coreGen, mmglGen, revGen, string(capBytes), driver, w.Endpoint, w.AuthEnv, w.Mode, w.State, w.Priority, string(selBytes), string(learnBytes), string(mb), string(config), string(ob), source)
+	} else {
+		safetyGen, policyGen, coreGen, mmglGen = gen, gen, gen, gen
+		_, e = tx.Exec(ctx, `INSERT INTO processor_registry(id,generation,execution_generation,driver,endpoint,auth_env,mode,state,priority,selector,learning,manifest,configuration,observed,observed_at,execution_started_at,source) VALUES($1,$2,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,clock_timestamp(),clock_timestamp(),$14)
+ ON CONFLICT(id) DO UPDATE SET generation=$2,execution_generation=$2,driver=$3,endpoint=$4,auth_env=$5,mode=$6,state=$7,priority=$8,selector=$9,learning=$10,manifest=$11,configuration=$12,observed=$13,observed_at=clock_timestamp(),execution_started_at=clock_timestamp(),last_error='',updated_at=clock_timestamp(),source=$14`, id, gen, driver, w.Endpoint, w.AuthEnv, w.Mode, w.State, w.Priority, string(selBytes), string(learnBytes), string(mb), string(config), string(ob), source)
+	}
 	if e != nil {
 		return Entry{}, e
 	}
@@ -550,15 +586,24 @@ func (s *Store) Control(ctx context.Context, id string, c v1.RegistryControl) er
 			return e
 		}
 	}
-	_, e = tx.Exec(ctx, `UPDATE processor_registry SET generation=$2,execution_generation=$3,
+	hasCap, e := tableHasColumn(ctx, tx, "processor_registry", "safety_generation")
+	if e != nil {
+		return e
+	}
+	if hasCap {
+		_, e = tx.Exec(ctx, `UPDATE processor_registry SET generation=$2,execution_generation=$3,
  safety_generation=CASE WHEN execution_generation<>$3 THEN $3 ELSE safety_generation END,
  policy_generation=CASE WHEN execution_generation<>$3 THEN $3 ELSE policy_generation END,
  core_generation=CASE WHEN execution_generation<>$3 THEN $3 ELSE core_generation END,
  mmgl_generation=CASE WHEN execution_generation<>$3 THEN $3 ELSE mmgl_generation END,
- revocation_generation=CASE WHEN execution_generation<>$3 THEN $3 ELSE revocation_generation END,
+ revocation_generation=CASE WHEN execution_generation<>$3 THEN GREATEST(revocation_generation,$3) ELSE revocation_generation END,
  capability_write_seq=capability_write_seq+1,
  state=$4,mode=$5,priority=$6,selector=$7,learning=$8,
  execution_started_at=CASE WHEN execution_generation<>$3 THEN clock_timestamp() ELSE execution_started_at END,updated_at=clock_timestamp() WHERE id=$1`, id, gen, execGen, newState, newMode, newPriority, string(newSel), string(newLearn))
+	} else {
+		_, e = tx.Exec(ctx, `UPDATE processor_registry SET generation=$2,execution_generation=$3,state=$4,mode=$5,priority=$6,selector=$7,learning=$8,
+ execution_started_at=CASE WHEN execution_generation<>$3 THEN clock_timestamp() ELSE execution_started_at END,updated_at=clock_timestamp() WHERE id=$1`, id, gen, execGen, newState, newMode, newPriority, string(newSel), string(newLearn))
+	}
 	if e != nil {
 		return e
 	}
