@@ -148,12 +148,26 @@ func (l *LearningConfig) Validate() error {
 	}
 	return nil
 }
+var capDigestRe = regexp.MustCompile(`^[a-f0-9]{16,64}$`)
+
+func (c CapabilityDigests) Validate() error {
+	for _, d := range []string{c.SafetyDigest, c.PolicyDigest, c.CoreDigest, c.MMGLDigest} {
+		if d != "" && !capDigestRe.MatchString(d) {
+			return errors.New("invalid_capability_digest")
+		}
+	}
+	return nil
+}
+
 func (i Identity) Validate() error {
 	if !token.MatchString(i.ID) || !token.MatchString(i.Version) || !token.MatchString(i.ModelVersion) || !token.MatchString(i.PolicyVersion) {
 		return errors.New("invalid_identity")
 	}
 	if i.ArtifactDigest != "none" && !hash.MatchString(i.ArtifactDigest) {
 		return errors.New("invalid_artifact_digest")
+	}
+	if err := i.CapabilityDigests.Validate(); err != nil {
+		return err
 	}
 	return nil
 }

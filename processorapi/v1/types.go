@@ -110,12 +110,27 @@ func (l *LearningConfig) Accepts(tier string) bool {
 
 // Identity is immutable for the life of a service instance. Non-model
 // processors use model_version="none" and artifact_digest="none".
+// CapabilityDigests optionally partitions a processor's artifact identity into
+// independent safety, policy, core-classification, and MMGL component digests.
+// All fields are comparable value types so Identity remains directly comparable.
+type CapabilityDigests struct {
+	SafetyDigest string `json:"safety_digest,omitempty"`
+	PolicyDigest string `json:"policy_digest,omitempty"`
+	CoreDigest   string `json:"core_digest,omitempty"`
+	MMGLDigest   string `json:"mmgl_digest,omitempty"`
+}
+
+func (c CapabilityDigests) IsEmpty() bool {
+	return c == (CapabilityDigests{})
+}
+
 type Identity struct {
-	ID             string `json:"id"`
-	Version        string `json:"version"`
-	ModelVersion   string `json:"model_version"`
-	PolicyVersion  string `json:"policy_version"`
-	ArtifactDigest string `json:"artifact_digest"`
+	ID                string            `json:"id"`
+	Version           string            `json:"version"`
+	ModelVersion      string            `json:"model_version"`
+	PolicyVersion     string            `json:"policy_version"`
+	ArtifactDigest    string            `json:"artifact_digest"`
+	CapabilityDigests CapabilityDigests `json:"capability_digests,omitzero"`
 }
 
 func (i *Identity) ApplyDefaults(fallbackID string) {
