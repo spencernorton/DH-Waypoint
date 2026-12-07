@@ -159,9 +159,24 @@ func (s *Syncer) queryRegistrySignature(ctx context.Context, q interface {
 		return "", nil
 	}
 	var sig string
-	err := q.QueryRow(ctx, `SELECT COALESCE(execution_generation::text, '') || ':' || COALESCE(mode, '') || ':' || COALESCE(state, '') || ':' || COALESCE(manifest->'processor'->>'artifact_digest', '')
+	query := `SELECT COALESCE(execution_generation::text, '') || ':' || COALESCE(mode, '') || ':' || COALESCE(state, '') || ':' || COALESCE(manifest->'processor'->>'artifact_digest', '')
 FROM processor_registry
-WHERE id = $1`, s.policy.RequiredProcessor()).Scan(&sig)
+WHERE id = $1`
+	var err error
+	if s.policy.AllowCapabilityContinuity() {
+		query = `SELECT CASE
+  WHEN safety_generation > 0 AND policy_generation > 0
+       AND NOT EXISTS (SELECT 1 FROM processor_publication_reviews r WHERE r.processor_id = processor_registry.id AND r.approved AND r.safety_generation = 0) THEN
+    'cap:' || safety_generation::text || ':' || policy_generation::text || ':' || revocation_generation::text || ':' || COALESCE(mode, '') || ':' || COALESCE(state, '') || ':' || jsonb_exists(manifest->'capabilities', 'policy')::text || ':' || (COALESCE(manifest->'processor'->>'artifact_digest', '') = $2)::text
+  ELSE
+    COALESCE(execution_generation::text, '') || ':' || COALESCE(mode, '') || ':' || COALESCE(state, '') || ':' || COALESCE(manifest->'processor'->>'artifact_digest', '')
+END
+FROM processor_registry
+WHERE id = $1`
+		err = q.QueryRow(ctx, query, s.policy.RequiredProcessor(), s.policy.RequiredProcessorArtifactDigest()).Scan(&sig)
+	} else {
+		err = q.QueryRow(ctx, query, s.policy.RequiredProcessor()).Scan(&sig)
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "<missing>", nil
 	}

@@ -26,6 +26,8 @@ type Config struct {
 	RequireEnglishMainAudio               bool   `yaml:"require_english_main_audio"`
 	RequiredProcessor                     string `yaml:"required_processor"`
 	RequiredProcessorArtifactDigest       string `yaml:"required_processor_artifact_digest"`
+	PreviousProcessorArtifactDigest       string `yaml:"previous_processor_artifact_digest"`
+	AllowCapabilityContinuity             bool   `yaml:"allow_capability_continuity"`
 	RequiredPayloadVerifierArtifactDigest string `yaml:"required_payload_verifier_artifact_digest"`
 	PreviousPayloadVerifierArtifactDigest string `yaml:"previous_payload_verifier_artifact_digest"`
 }
@@ -36,9 +38,11 @@ type Policy struct {
 	excludeAdult            bool
 	processorExclusions     bool
 	requireEnglishMainAudio bool
-	requiredProcessor       string
-	requiredArtifact        string
-	requiredPayloadArtifact string
+	requiredProcessor         string
+	requiredArtifact          string
+	previousProcessorArtifact string
+	allowCapabilityContinuity bool
+	requiredPayloadArtifact   string
 	previousPayloadArtifact string
 	strongPattern           string
 	candidateNeedles        []string
@@ -59,6 +63,12 @@ func NewPolicy(cfg Config, strongKeywords, mediaExtensions []string, names ...*n
 		}
 	} else if cfg.RequiredProcessorArtifactDigest != "" {
 		return nil, fmt.Errorf("publication artifact digest needs a required processor")
+	}
+	if cfg.PreviousProcessorArtifactDigest != "" && (cfg.RequiredProcessor == "" || !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(cfg.PreviousProcessorArtifactDigest)) {
+		return nil, fmt.Errorf("previous publication processor artifact digest needs an active required processor and 64-hex pin")
+	}
+	if cfg.AllowCapabilityContinuity && cfg.RequiredProcessor == "" {
+		return nil, fmt.Errorf("capability continuity needs a pinned publication processor")
 	}
 	if cfg.RequiredPayloadVerifierArtifactDigest != "" && (cfg.RequiredProcessor == "" || !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(cfg.RequiredPayloadVerifierArtifactDigest)) {
 		return nil, fmt.Errorf("payload evidence needs a required processor and pinned verifier artifact digest")
@@ -83,6 +93,8 @@ func NewPolicy(cfg Config, strongKeywords, mediaExtensions []string, names ...*n
 	pattern = expandPostgresDigits(pattern)
 	p := &Policy{processorExclusions: cfg.ProcessorExclusions, excludeAdult: cfg.ExcludeAdult, strongPattern: pattern, mediaExtensions: append([]string(nil), mediaExtensions...)}
 	p.requiredProcessor, p.requiredArtifact = cfg.RequiredProcessor, cfg.RequiredProcessorArtifactDigest
+	p.previousProcessorArtifact = cfg.PreviousProcessorArtifactDigest
+	p.allowCapabilityContinuity = cfg.AllowCapabilityContinuity
 	p.requireEnglishMainAudio = cfg.RequireEnglishMainAudio
 	p.requiredPayloadArtifact = cfg.RequiredPayloadVerifierArtifactDigest
 	p.previousPayloadArtifact = cfg.PreviousPayloadVerifierArtifactDigest
@@ -350,6 +362,64 @@ func (p *Policy) PublicationCandidateGate(table string) (clause.Expr, bool) {
 	return p.publicationApprovedSQL(table, true)
 }
 
+// AllowCapabilityContinuity reports whether pure core/MMGL processor upgrades
+// with unchanged safety_generation and policy_generation preserve prior approvals.
+func (p *Policy) AllowCapabilityContinuity() bool {
+	return p != nil && p.allowCapabilityContinuity
+}
+
+// PreviousProcessorArtifactDigest returns the explicitly pinned prior processor
+// artifact digest allowed during controlled blue/green processor upgrades.
+// RequiredProcessorArtifactDigest returns the operator-pinned active processor artifact digest.
+func (p *Policy) RequiredProcessorArtifactDigest() string {
+	if p == nil {
+		return ""
+	}
+	return p.requiredArtifact
+}
+
+func (p *Policy) PreviousProcessorArtifactDigest() string {
+	if p == nil {
+		return ""
+	}
+	return p.previousProcessorArtifact
+}
+
+func (p *Policy) publicationIdentitySQL() (string, []any) {
+	hasPrev := p.previousProcessorArtifact != "" && p.previousProcessorArtifact != p.requiredArtifact
+	if !hasPrev && !p.allowCapabilityContinuity {
+		return ` AND reviewer.execution_generation=review.execution_generation
+ AND reviewer.manifest->'processor'=review.processor_identity
+ AND review.processor_identity->>'artifact_digest'=?`, []any{p.requiredArtifact}
+	}
+	// Fail-closed continuity predicate:
+	// 1. Active registry entry MUST match the operator-pinned RequiredProcessorArtifactDigest.
+	// 2. Every accepted review MUST come strictly from the configured artifact pin(s)
+	//    (never an unpinned third artifact!).
+	// 3. Every continuity approval MUST satisfy review.execution_generation >= reviewer.revocation_generation,
+	//    which advances on admission, mode, pause, selector, config, learning, policy-capability,
+	//    or declared safety/policy digest changes.
+	// 4. Capability continuity additionally requires matching positive safety_generation & policy_generation.
+	branches := []string{
+		`(reviewer.execution_generation=review.execution_generation AND reviewer.manifest->'processor'=review.processor_identity AND review.processor_identity->>'artifact_digest'=?)`,
+	}
+	vars := []any{p.requiredArtifact, p.requiredArtifact}
+	if hasPrev {
+		branches = append(branches, `(review.processor_identity->>'artifact_digest'=? AND review.execution_generation>=reviewer.revocation_generation)`)
+		vars = append(vars, p.previousProcessorArtifact)
+	}
+	if p.allowCapabilityContinuity {
+		if hasPrev {
+			branches = append(branches, `(review.processor_identity->>'artifact_digest' IN (?,?) AND reviewer.safety_generation>0 AND reviewer.policy_generation>0 AND review.safety_generation=reviewer.safety_generation AND review.policy_generation=reviewer.policy_generation AND review.execution_generation>=reviewer.revocation_generation)`)
+			vars = append(vars, p.requiredArtifact, p.previousProcessorArtifact)
+		} else {
+			branches = append(branches, `(review.processor_identity->>'artifact_digest'=? AND reviewer.safety_generation>0 AND reviewer.policy_generation>0 AND review.safety_generation=reviewer.safety_generation AND review.policy_generation=reviewer.policy_generation AND review.execution_generation>=reviewer.revocation_generation)`)
+			vars = append(vars, p.requiredArtifact)
+		}
+	}
+	return "\n AND reviewer.manifest->'processor'->>'artifact_digest'=?" + "\n AND (" + strings.Join(branches, " OR ") + ")", vars
+}
+
 func (p *Policy) publicationApprovedSQL(table string, correlated bool) (clause.Expr, bool) {
 	if !p.RequiresPublicationReview() {
 		return clause.Expr{}, false
@@ -360,6 +430,8 @@ func (p *Policy) publicationApprovedSQL(table string, correlated bool) (clause.E
 	if correlated {
 		boundary = " OFFSET 0"
 	}
+	idSQL, idVars := p.publicationIdentitySQL()
+	vars := append([]any{p.requiredProcessor, PublicationReviewPolicy}, idVars...)
 	return clause.Expr{
 		SQL: `EXISTS (
  SELECT 1 FROM processor_publication_reviews review
@@ -368,12 +440,9 @@ func (p *Policy) publicationApprovedSQL(table string, correlated bool) (clause.E
  WHERE review.info_hash=` + root + ` AND review.processor_id=? AND review.approved
  AND review.policy_contract=?
  AND review.source_revision=reviewed_t.revision
- AND reviewer.mode='apply' AND reviewer.state='active'
- AND reviewer.execution_generation=review.execution_generation
- AND reviewer.manifest->'processor'=review.processor_identity
- AND review.processor_identity->>'artifact_digest'=?
+ AND reviewer.mode='apply' AND reviewer.state='active'` + idSQL + `
  AND jsonb_exists(reviewer.manifest->'capabilities','policy')` + p.reviewedAudioSQL() + boundary + `)`,
-		Vars: []any{p.requiredProcessor, PublicationReviewPolicy, p.requiredArtifact},
+		Vars: vars,
 	}, true
 }
 
@@ -383,6 +452,8 @@ func (p *Policy) PublicationGateCondition(table string) (clause.Expr, bool) {
 	}
 	validateServingTable(table)
 	root := table + ".info_hash"
+	idSQL, idVars := p.publicationIdentitySQL()
+	vars := append([]any{p.requiredProcessor, PublicationReviewPolicy}, idVars...)
 	// A semi-join starts from the small set of explicit approvals; an
 	// application, catalogue match or old registry identity cannot grant access.
 	return clause.Expr{
@@ -393,12 +464,9 @@ func (p *Policy) PublicationGateCondition(table string) (clause.Expr, bool) {
  WHERE review.processor_id=? AND review.approved
  AND review.policy_contract=?
  AND review.source_revision=reviewed_t.revision
- AND reviewer.mode='apply' AND reviewer.state='active'
- AND reviewer.execution_generation=review.execution_generation
- AND reviewer.manifest->'processor'=review.processor_identity
- AND review.processor_identity->>'artifact_digest'=?
+ AND reviewer.mode='apply' AND reviewer.state='active'` + idSQL + `
  AND jsonb_exists(reviewer.manifest->'capabilities','policy')` + p.reviewedAudioSQL() + `)`,
-		Vars: []any{p.requiredProcessor, PublicationReviewPolicy, p.requiredArtifact},
+		Vars: vars,
 	}, true
 }
 

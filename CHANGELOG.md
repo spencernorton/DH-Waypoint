@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Decoupled processor capability generations and blue/green continuity (`migrations/00106_decoupled_capability_generations.sql`, `processorapi/v1/`, `internal/processors/`, `internal/serving/`, `internal/database/dhtms/`).** Adds optional `capability_digests` (`safety_digest`, `policy_digest`, `core_digest`, `mmgl_digest`) on `processorapi/v1.Identity`, tracks independent per-capability generations (`safety_generation`, `policy_generation`, `core_generation`, `mmgl_generation`) fail-closed on `processor_registry` and `processor_publication_reviews`, and adds opt-in `serving.previous_processor_artifact_digest` and `serving.allow_capability_continuity` so core-model or matcher refreshes with unchanged safety and policy digests preserve active serving approvals and avoid unnecessary `dh-tmsd` full-catalogue rebuilds.
+
 ## 6.5.0 — 2026-12-05
 
 Zero-downtime `dh-tmsd` rebuilds, live incremental catalog overlay syncing, full Torznab hit hydration, per-hash tracker scrape quorum protection, faster DHT ingest via direct `announce_peer` fetching, and video classifier/parser accuracy improvements.
