@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"time"
 
 	goose "github.com/pressly/goose/v3"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
@@ -73,13 +74,29 @@ func (m *migrator) withMigrationLock(ctx context.Context, fn func() error) error
 	if err != nil {
 		return fmt.Errorf("acquire migration lock connection: %w", err)
 	}
+	defer func() { _ = conn.Close() }()
+	// Poll pg_try_advisory_lock instead of blocking inside SELECT pg_advisory_lock:
+	// a waiting pg_advisory_lock statement holds an open PostgreSQL virtualxid that
+	// deadlocks against CREATE/DROP INDEX CONCURRENTLY in NO TRANSACTION migrations.
+	for {
+		var acquired bool
+		if err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1)", migrationAdvisoryLockKey).Scan(&acquired); err != nil {
+			return fmt.Errorf("acquire migration advisory lock: %w", err)
+		}
+		if acquired {
+			break
+		}
+		timer := time.NewTimer(50 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("acquire migration advisory lock: %w", ctx.Err())
+		case <-timer.C:
+		}
+	}
 	defer func() {
 		_, _ = conn.ExecContext(context.Background(), "SELECT pg_advisory_unlock($1)", migrationAdvisoryLockKey)
-		_ = conn.Close()
 	}()
-	if _, err := conn.ExecContext(ctx, "SELECT pg_advisory_lock($1)", migrationAdvisoryLockKey); err != nil {
-		return fmt.Errorf("acquire migration advisory lock: %w", err)
-	}
 	return fn()
 }
 
