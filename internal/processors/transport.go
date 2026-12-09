@@ -428,3 +428,176 @@ func containsCredentials(value any) bool {
 	}
 	return false
 }
+
+var errNotFound = errors.New("endpoint_not_found")
+
+// BatchOutcome holds the validated per-item result or error from ProcessBatch.
+type BatchOutcome struct {
+	Result v1.Result
+	Err    error
+}
+
+// ProcessBatch submits 1..32 v1 jobs in one HTTP POST /v1/process_batch call.
+// If the processor endpoint does not implement /v1/process_batch (HTTP 404),
+// the unsupported status is cached for the strict fallback TTL and jobs fall
+// back transparently to sequential Transport.Process calls.
+func (t *Transport) ProcessBatch(ctx context.Context, endpoint, auth string, jobs []v1.Job) ([]BatchOutcome, error) {
+	if len(jobs) == 0 {
+		return nil, nil
+	}
+	if len(jobs) > v1.MaxBatchJobs {
+		return nil, errors.New("batch_too_large")
+	}
+	if len(jobs) == 1 {
+		r, err := t.Process(ctx, endpoint, auth, jobs[0])
+		return []BatchOutcome{{Result: r, Err: err}}, nil
+	}
+
+	outcomes := make([]BatchOutcome, len(jobs))
+	// Fast-path fallback if we recently saw 404 on /v1/process_batch for this endpoint.
+	cacheKey := "nobatch:" + endpoint
+	if val, ok := t.strictEndpoints.Load(cacheKey); ok {
+		if until, ok := val.(time.Time); ok && time.Now().Before(until) {
+			return t.processBatchSequential(ctx, endpoint, auth, jobs), nil
+		}
+		t.strictEndpoints.Delete(cacheKey)
+	}
+
+	validIdx := make([]int, 0, len(jobs))
+	validJobs := make([]v1.Job, 0, len(jobs))
+	for i, j := range jobs {
+		if err := validateJob(j); err != nil {
+			outcomes[i].Err = err
+			continue
+		}
+		validIdx = append(validIdx, i)
+		validJobs = append(validJobs, j)
+	}
+	if len(validJobs) == 0 {
+		return outcomes, nil
+	}
+
+	reqBody := v1.BatchRequest{
+		Contract: v1.Contract,
+		Jobs:     validJobs,
+	}
+	var resp v1.BatchResponse
+	err := t.callBatch(ctx, endpoint, auth, "/v1/process_batch", reqBody, &resp)
+	if errors.Is(err, errNotFound) {
+		t.strictEndpoints.Store(cacheKey, time.Now().Add(t.effectiveStrictTTL()))
+		for _, idx := range validIdx {
+			r, perr := t.Process(ctx, endpoint, auth, jobs[idx])
+			outcomes[idx] = BatchOutcome{Result: r, Err: perr}
+		}
+		return outcomes, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := resp.Validate(len(validJobs)); err != nil {
+		return nil, err
+	}
+
+	for pos, idx := range validIdx {
+		item := resp.Results[pos]
+		if item.Status == http.StatusBadRequest {
+			outcomes[idx].Err = errBadRequest
+			continue
+		}
+		if item.Status != http.StatusOK {
+			outcomes[idx].Err = errors.New("service_unavailable")
+			continue
+		}
+		var r v1.Result
+		if err := v1.Decode(item.Body, &r); err != nil {
+			outcomes[idx].Err = err
+			continue
+		}
+		r.FillDefaultBinding(validJobs[pos])
+		if err := validateResult(r, validJobs[pos]); err != nil {
+			outcomes[idx].Err = err
+			continue
+		}
+		outcomes[idx].Result = r
+	}
+	return outcomes, nil
+}
+
+func (t *Transport) processBatchSequential(ctx context.Context, endpoint, auth string, jobs []v1.Job) []BatchOutcome {
+	outcomes := make([]BatchOutcome, len(jobs))
+	for i, j := range jobs {
+		r, err := t.Process(ctx, endpoint, auth, j)
+		outcomes[i] = BatchOutcome{Result: r, Err: err}
+	}
+	return outcomes
+}
+
+func (t *Transport) callBatch(ctx context.Context, endpoint, auth, path string, body any, out any) error {
+	if err := validateEndpoint(endpoint, auth); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	if len(raw) > v1.MaxBatchBody {
+		return errors.New("request_too_large")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(endpoint, "/")+path, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if auth != "" {
+		secret := os.Getenv(auth)
+		if secret == "" && t.CredentialDirectory != "" {
+			file, ferr := os.Open(filepath.Join(t.CredentialDirectory, auth))
+			if ferr == nil {
+				data, readErr := io.ReadAll(io.LimitReader(file, 4097))
+				_ = file.Close()
+				if readErr == nil && len(data) <= 4096 {
+					secret = strings.TrimSpace(string(data))
+				}
+			}
+		}
+		if secret == "" {
+			return errors.New("transport_credential_unavailable")
+		}
+		req.Header.Set("Authorization", "Bearer "+secret)
+	}
+	res, err := t.client.Do(req)
+	if err != nil {
+		return errors.New("transport_failed")
+	}
+	defer res.Body.Close()
+	if res.StatusCode == http.StatusNotFound {
+		return errNotFound
+	}
+	media, _, mediaErr := mime.ParseMediaType(res.Header.Get("Content-Type"))
+	if mediaErr != nil || media != "application/json" {
+		return errors.New("invalid_content_type")
+	}
+	if res.StatusCode == http.StatusBadRequest {
+		return errBadRequest
+	}
+	if res.StatusCode != http.StatusOK {
+		return errors.New("service_unavailable")
+	}
+	respBytes, err := io.ReadAll(io.LimitReader(res.Body, v1.MaxBatchBody+1))
+	if err != nil {
+		return errors.New("response_read_failed")
+	}
+	if len(respBytes) > v1.MaxBatchBody {
+		return errors.New("response_too_large")
+	}
+	dec := json.NewDecoder(bytes.NewReader(respBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(out); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("trailing_json")
+	}
+	return nil
+}

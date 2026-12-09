@@ -1,0 +1,127 @@
+// Package admissionfx wires the opt-in pre-database mapped-only admission pipeline.
+package admissionfx
+
+import (
+	"context"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/spencernorton/DH-Waypoint/internal/admission"
+	"github.com/spencernorton/DH-Waypoint/internal/animedb"
+	"github.com/spencernorton/DH-Waypoint/internal/classifier"
+	"github.com/spencernorton/DH-Waypoint/internal/config/configfx"
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
+	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
+	"github.com/spencernorton/DH-Waypoint/internal/database/dhtms"
+	"github.com/spencernorton/DH-Waypoint/internal/database/search"
+	"github.com/spencernorton/DH-Waypoint/internal/lazy"
+	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
+	"github.com/spencernorton/DH-Waypoint/internal/negcache"
+	"github.com/spencernorton/DH-Waypoint/internal/processors"
+	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo/banning"
+	"github.com/spencernorton/DH-Waypoint/internal/serving"
+	"github.com/spencernorton/DH-Waypoint/internal/tmdb"
+	"go.uber.org/fx"
+	"go.uber.org/zap"
+)
+
+type pipelineParams struct {
+	fx.In
+	Lifecycle        fx.Lifecycle
+	Config           admission.Config
+	ServingConfig    serving.Config
+	ClassifierConfig classifier.Config
+	CsamBlocklist    csamblocklist.Manager
+	BanningChecker   banning.Checker `name:"metainfo_banning_checker"`
+	NamePolicy       *namepolicy.Policy `optional:"true"`
+	NegCache         *negcache.Store    `optional:"true"`
+	ProcessorStore   *processors.Store  `optional:"true"`
+	Search           lazy.Lazy[search.Search]
+	Dao              lazy.Lazy[*dao.Query]
+	AnimeResolver    *animedb.Resolver  `optional:"true"`
+	TMDBClient       lazy.Lazy[tmdb.Client] `optional:"true"`
+	SyncWaker        *dhtms.SyncWaker   `optional:"true"`
+	Metrics          *admission.Metrics
+	Logger           *zap.SugaredLogger
+}
+
+func New() fx.Option {
+	return fx.Module(
+		"admission",
+		configfx.NewConfigModule[admission.Config]("admission", admission.NewDefaultConfig()),
+		fx.Provide(
+			admission.NewMetrics,
+			func(p pipelineParams) *admission.Pipeline {
+				if !p.Config.IsMappedOnly() {
+					return nil
+				}
+				var localSearch classifier.LocalSearch
+				if s, err := p.Search.Get(); err == nil && s != nil {
+					localSearch = classifier.NewLocalSearch(s, p.ClassifierConfig)
+				}
+				var tmdbClient tmdb.Client
+				allowLiveTMDB := false
+				if p.TMDBClient != nil {
+					if tc, err := p.TMDBClient.Get(); err == nil && tc != nil {
+						tmdbClient = tc
+						allowLiveTMDB = true
+					}
+				}
+				animeRes := p.AnimeResolver
+				if animeRes == nil {
+					animeRes = animedb.NewSeedResolver()
+				}
+				mapper := &admission.VideoCatalogMapper{
+					Local:         localSearch,
+					AnimeResolver: animeRes,
+					TMDB:          tmdbClient,
+					AllowLiveTMDB: allowLiveTMDB,
+				}
+				procCaller := admission.NewRegistryProcessorCaller(p.ProcessorStore, p.ServingConfig)
+				committer := admission.NewPGCommitter(
+					p.Dao,
+					p.SyncWaker,
+					p.ServingConfig.RequireEnglishMainAudio,
+					p.Config.SkipApplicationJSON,
+				)
+				pipe := admission.NewPipeline(admission.PipelineParams{
+					Config:              p.Config,
+					RequireEnglishAudio: p.ServingConfig.RequireEnglishMainAudio,
+					CsamBlocklist:       p.CsamBlocklist,
+					BanningChecker:      p.BanningChecker,
+					NamePolicy:          p.NamePolicy,
+					NegCache:            p.NegCache,
+					Processor:           procCaller,
+					Mapper:              mapper,
+					Committer:           committer,
+					Metrics:             p.Metrics,
+					Logger:              p.Logger,
+					SavePieces:          false,
+					SaveFilesThreshold:  256,
+				})
+				var cancel context.CancelFunc
+				p.Lifecycle.Append(fx.Hook{
+					OnStart: func(context.Context) error {
+						ctx, c := context.WithCancel(context.Background())
+						cancel = c
+						pipe.Start(ctx)
+						return nil
+					},
+					OnStop: func(context.Context) error {
+						if cancel != nil {
+							cancel()
+						}
+						pipe.Stop()
+						return nil
+					},
+				})
+				return pipe
+			},
+		),
+		fx.Provide(fx.Annotated{
+			Group: "prometheus_collectors,flatten",
+			Target: func(m *admission.Metrics) []prometheus.Collector {
+				return m.Collectors()
+			},
+		}),
+	)
+}

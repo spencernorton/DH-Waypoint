@@ -264,11 +264,58 @@ func latinTitleAfterCJK(title string) string {
 	return tail
 }
 
+var fromSitePrefixRegex = regexp.MustCompile(`(?i)^\s*from\s*\[[^\]]+\]\s*[-–—:]+\s*`)
+
+var underscoreGluedYearRegex = regexp.MustCompile(`([\p{L}\p{N}])_((?:19|20)\d{2})_`)
+
+var genericFolderNameRegex = regexp.MustCompile(
+	`(?i)^(?:season[\s._-]*\d+(?:[\s._-]*[-–—][\s._-]*\d+)?|s\d{1,2}(?:[\s._-]*[-–—][\s._-]*s?\d{1,2})?|complete(?:[\s._-]+(?:series|season))?|episodes?|videos?|movies?|disc[\s._-]*\d+|extras?)$`,
+)
+
+var primaryVideoExts = map[string]bool{
+	"mkv": true, "mp4": true, "avi": true, "mov": true, "m4v": true,
+	"wmv": true, "ts": true, "m2ts": true, "webm": true, "mpg": true, "mpeg": true,
+}
+
+func fallbackNameFromPrimaryVideoFile(torrent model.Torrent) string {
+	if !genericFolderNameRegex.MatchString(strings.TrimSpace(torrent.Name)) || len(torrent.Files) == 0 {
+		return torrent.Name
+	}
+	bestPath := ""
+	var bestSize uint
+	for _, f := range torrent.Files {
+		base := f.Path
+		if idx := strings.LastIndexAny(base, "/\\"); idx >= 0 {
+			base = base[idx+1:]
+		}
+		dot := strings.LastIndexByte(base, '.')
+		if dot <= 0 || dot >= len(base)-1 {
+			continue
+		}
+		ext := strings.ToLower(base[dot+1:])
+		if !primaryVideoExts[ext] {
+			continue
+		}
+		if bestPath == "" || f.Size > bestSize {
+			bestSize = f.Size
+			bestPath = base[:dot]
+		}
+	}
+	if bestPath == "" {
+		return torrent.Name
+	}
+	return bestPath
+}
+
 func stripSiteNoisePrefixV2(name string) string {
 	name = strings.TrimSpace(cjkSpanRegex.ReplaceAllString(name, " "))
 
 	for i := 0; i < 3; i++ {
 		stripped := stripSiteNoisePrefix(name)
+
+		if loc := fromSitePrefixRegex.FindStringIndex(stripped); loc != nil {
+			stripped = stripped[loc[1]:]
+		}
 
 		if loc := siteNoisePrefixV2WWWRegex.FindStringIndex(stripped); loc != nil {
 			stripped = stripped[loc[1]:]
@@ -285,6 +332,7 @@ func stripSiteNoisePrefixV2(name string) string {
 		name = stripped
 	}
 
+	name = underscoreGluedYearRegex.ReplaceAllString(name, "$1 $2 ")
 	return name
 }
 
@@ -682,9 +730,13 @@ func ParseVideoContentWithOptions(
 	result classification.Result,
 	opts ParseOptions,
 ) (classification.ContentAttributes, error) {
-	stripped := stripSiteNoisePrefix(torrent.Name)
+	sourceName := torrent.Name
 	if opts.NoiseV2 {
-		stripped = stripSiteNoisePrefixV2(torrent.Name)
+		sourceName = fallbackNameFromPrimaryVideoFile(torrent)
+	}
+	stripped := stripSiteNoisePrefix(sourceName)
+	if opts.NoiseV2 {
+		stripped = stripSiteNoisePrefixV2(sourceName)
 	}
 
 	name := collapseYearRange(stripped)
@@ -878,6 +930,7 @@ func ParseVideoContentWithOptions(
 		title = latinTitleAfterCJK(title)
 		if !animeBranchTaken {
 			title = altTitleInParens(title, name)
+			title = stripTrailingEditionFromTitle(title)
 		}
 	}
 
@@ -935,4 +988,20 @@ func isSingleWordBilingualTitle(w string) bool {
 		}
 	}
 	return !nonTitleSingleLatinTokens[strings.ToLower(w)]
+}
+
+var trailingEditionRegex = regexp.MustCompile(
+	`(?i)^(.+?\S)\s+(?:extended(?:\s+cut|\s+edition)?|unrated(?:\s+cut|\s+edition)?|director'?s\s+cut|producer'?s\s+cut|theatrical(?:\s+cut|\s+edition)?|remastered|special\s+edition|ultimate\s+edition|imax\s+edition)$`,
+)
+
+func stripTrailingEditionFromTitle(title string) string {
+	m := trailingEditionRegex.FindStringSubmatch(title)
+	if m == nil {
+		return title
+	}
+	cand := strings.TrimSpace(m[1])
+	if len(cand) < 2 {
+		return title
+	}
+	return cand
 }

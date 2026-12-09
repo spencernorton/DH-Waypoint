@@ -12,7 +12,9 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/concurrency"
 	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
+	"github.com/spencernorton/DH-Waypoint/internal/admission"
 	"github.com/spencernorton/DH-Waypoint/internal/leanmode"
+	"github.com/spencernorton/DH-Waypoint/internal/negcache"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/client"
@@ -115,6 +117,8 @@ type crawler struct {
 	verdictsMetrics *verdicts.Metrics
 	leanStore       *leanmode.Store
 	leanMetrics     *leanmode.Metrics
+	negCache        *negcache.Store
+	admission       *admission.Pipeline
 	logger          *zap.SugaredLogger
 }
 

@@ -320,6 +320,17 @@ Output is a wide table; pipe to `less -S` if your terminal is narrow. The `From`
 
 See [reference/cli.md](reference/cli.md) for the full CLI surface.
 
+## Realtime mapped-only admission & negative infohash cache (`v7.0+`)
+
+By default (`ADMISSION_MODE=legacy`), DH-Waypoint persists crawled torrents before asynchronous classification and external processor review. Operators running a mapped-only catalogue with an active pinned external processor can opt into pre-database admission:
+
+- `ADMISSION_MODE`: `legacy` (default) or `mapped_only`. In `mapped_only` mode, crawled metadata flows through Stage 0 (local CSAM/private/name-policy/media-payload checks), Stage 1 (batched `POST /v1/process_batch` external processor review), Stage 2 (dual-extraction canonical catalog mapping requiring `content_id IS NOT NULL`), and Stage 3 (atomic single-transaction PostgreSQL commit + immediate `dh-tmsd` sync wake). Unmapped, excluded, or audio-rejected releases are never written to PostgreSQL.
+- `ADMISSION_WORKERS`: concurrent admission pipeline workers (default `4`).
+- `ADMISSION_BATCH_SIZE` / `ADMISSION_BATCH_LINGER`: micro-batch size (`1..32`, default `32`) and linger window (default `50ms`).
+- `ADMISSION_SKIP_APPLICATION_JSON`: when `true` (default), Stage 3 passes the bound processor receipt via transaction-local `SET LOCAL dh_waypoint.direct_audio_receipt` (migration `00107`) so `publication_release_audio_v1()` validates audio fail-closed without persisting multi-kilobyte `processor_applications` rows.
+- `ADMISSION_TELEMETRY_SINK_DIR` / `ADMISSION_TELEMETRY_MAX_BYTES`: optional directory for non-blocking rotating JSONL telemetry of privacy- and CSAM-excluded Stage 0–3 outcomes (empty disables).
+- `NEGCACHE_ENABLED`, `NEGCACHE_PATH`, `NEGCACHE_MAX_ENTRIES` (default `25000000`), `NEGCACHE_REJECT_TTL` (default `2160h` / 90d), `NEGCACHE_UNMAPPED_TTL` (default `336h` / 14d): configures the bounded mmap-backed negative infohash cache consulted before BEP-9 metadata retrieval. Use `dh-waypoint negcache seed` to pre-seed hashes from a newline-delimited hex file or stdin, and `dh-waypoint negcache stats` to inspect cache geometry.
+
 ## See also
 
 - [Quickstart](quickstart.md)

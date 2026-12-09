@@ -11,6 +11,7 @@ import (
 	anacrolixmetainfo "github.com/anacrolix/torrent/metainfo"
 
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/contentfilter"
+	"github.com/spencernorton/DH-Waypoint/internal/admission"
 	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
@@ -117,6 +118,24 @@ func (c *crawler) runRequestMetaInfo(ctx context.Context) {
 		// not yet act on the tier (priority queue / persist annotation
 		// are deliberate follow-ups so this MR stays additive).
 		_ = c.wantbridge.Match(mi.Info.Name)
+
+		if c.admission != nil && c.admission.Enabled() {
+			scrapeReq := req.nodeHasPeersForHash
+			_ = c.admission.Submit(ctx, admission.IngestItem{
+				Validated: mi.Validated,
+				Source:    "dht",
+				OnAdmit: func(id protocol.InfoHash) {
+					scrapeCopy := scrapeReq
+					idCopy := id
+					scrapeCopy.identity = &idCopy
+					select {
+					case c.scrape.In() <- scrapeCopy:
+					default:
+					}
+				},
+			})
+			return
+		}
 
 		select {
 		case <-ctx.Done():

@@ -1774,10 +1774,34 @@ type SyncWorkerParams struct {
 	Logger  *zap.SugaredLogger
 }
 
-// SyncWorkerResult exports the background dhtms_sync worker to the worker registry.
+// SyncWaker lets producers (such as pre-DB mapped admission) wake the
+// dhtms_sync loop immediately after committing a new release so it reaches
+// dh-tmsd L0 within milliseconds instead of waiting for the next poll tick.
+type SyncWaker struct {
+	ch chan struct{}
+}
+
+// NewSyncWaker constructs a coalescing 1-buffered SyncWaker.
+func NewSyncWaker() *SyncWaker {
+	return &SyncWaker{ch: make(chan struct{}, 1)}
+}
+
+// Wake non-blockingly signals dhtms_sync to run an immediate SyncOnce cycle.
+func (w *SyncWaker) Wake() {
+	if w == nil || w.ch == nil {
+		return
+	}
+	select {
+	case w.ch <- struct{}{}:
+	default:
+	}
+}
+
+// SyncWorkerResult exports the background dhtms_sync worker and waker.
 type SyncWorkerResult struct {
 	fx.Out
 	Worker worker.Worker `group:"workers"`
+	Waker  *SyncWaker
 }
 
 // NewSyncWorker registers the dhtms_sync worker. When DH_TMS_ENDPOINT is unset or
@@ -1787,8 +1811,10 @@ func NewSyncWorker(p SyncWorkerParams) SyncWorkerResult {
 		cancel context.CancelFunc
 		wg     sync.WaitGroup
 	)
+	waker := NewSyncWaker()
 	log := p.Logger.Named(syncWorkerKey)
 	return SyncWorkerResult{
+		Waker: waker,
 		Worker: worker.NewWorker(syncWorkerKey, fx.Hook{
 			OnStart: func(context.Context) error {
 				if p.Client == nil || !p.Config.Enabled() || strings.TrimSpace(p.Config.Endpoint) == "" {
@@ -1818,6 +1844,10 @@ func NewSyncWorker(p SyncWorkerParams) SyncWorkerResult {
 						case <-ticker.C:
 							if err := syncer.SyncOnce(ctx); err != nil && ctx.Err() == nil {
 								log.Warnw("dh-tmsd sync cycle failed", "error", err)
+							}
+						case <-waker.ch:
+							if err := syncer.SyncOnce(ctx); err != nil && ctx.Err() == nil {
+								log.Warnw("dh-tmsd woken sync cycle failed", "error", err)
 							}
 						}
 					}

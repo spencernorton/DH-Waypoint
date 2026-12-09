@@ -88,6 +88,15 @@ func (c *crawler) runInfoHashTriage(ctx context.Context) {
 				break
 			}
 
+			// Pre-DB compact negative hash cache: drop known-rejected/unmapped
+			// hashes in O(1) mmap lookup before PostgreSQL triage or BEP-9 fetch.
+			if c.negCache != nil {
+				filteredHashes, _ = c.negCache.Filter(filteredHashes, time.Now())
+				if len(filteredHashes) == 0 {
+					break
+				}
+			}
+
 			// Phase-B verdict-ledger consult (design §4): one batched
 			// BlockedSet lookup piggybacking on this triage batch.
 			// Shadow while verdictsLive is false (metric only); live

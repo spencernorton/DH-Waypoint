@@ -1,5 +1,22 @@
 # Changelog
 
+## 7.0.0 — 2026-12-09
+
+Opt-in realtime pre-database mapped-only admission pipeline (`ADMISSION_MODE=mapped_only`), bounded mmap negative infohash cache (`internal/negcache`), batched processor contract (`POST /v1/process_batch`), dual-extraction catalog mapping with anti-false-attach guards, zero-bloat direct audio receipt proof (`migrations/00107_admission_direct_release_audio.sql`), and instant `dh-tmsd` L0 sync wakeups.
+
+### Added
+
+- **Pre-database mapped-only admission pipeline (`internal/admission/`, `internal/dhtcrawler/`).** Adds an opt-in in-flight admission mode (`ADMISSION_MODE=mapped_only`, default `legacy`) that executes Stage 0 (CSAM, banning, private-torrent, name-policy, and media-payload filtering), Stage 1 (batched external HTTP processor classification/language/policy gate with bounded transient-error retry), Stage 2 (dual-extraction canonical catalog mapping enforcing `content_id IS NOT NULL`), and Stage 3 (single-transaction PostgreSQL commit + immediate `dhtms.SyncWaker` wake) in memory before any row is persisted to PostgreSQL. Eliminates unbounded unmapped backlog accumulation while keeping sub-second crawl-to-search latency.
+- **Compact mmap negative infohash cache (`internal/negcache/`, `internal/app/cmd/negcachecmd/`).** Zero-dependency 8-way set-associative fixed-capacity mmap cache (24 bytes per slot; 25M slots ≈ 573 MiB off-heap) with 256-stripe sharded locking, reason-tiered TTLs (default 90d hard rejections, 14d unmapped), oldest-expiry eviction, pre-BEP-9 crawler triage (`dhtcrawler/infohash_triage.go`), and `dh-waypoint negcache seed` / `stats` CLI subcommands.
+- **Batched HTTP processor contract (`processorapi/v1/batch.go`, `internal/processors/transport.go`).** Adds `POST /v1/process_batch` (1..32 jobs per call) with automatic fallback to single-item `POST /v1/process` on HTTP 404 for backwards compatibility with older external processors.
+- **Zero-bloat direct audio receipt verification (`migrations/00107_admission_direct_release_audio.sql`).** Extends `publication_audio_for_review_v1()` to accept the bound processor `v1.Result` JSON via transaction-local GUC `dh_waypoint.direct_audio_receipt` (`SET LOCAL`) when `processor_applications` has no row, preserving PostgreSQL's fail-closed `publication_release_audio_v1()` audio proof without persisting multi-kilobyte `processor_applications` JSON rows (rolling back the entire commit transaction on audio rejection).
+- **Instant `dh-tmsd` L0 sync wakeup (`internal/database/dhtms/sync.go`).** Adds coalescing `dhtms.SyncWaker` wired from Stage 3 admission commits to wake `dhtms_sync` immediately rather than waiting for the polling interval.
+- **Optional non-blocking telemetry tap (`internal/admission/tap.go`).** Supports writing privacy- and CSAM-excluded Stage 0/1/2/3 admission outcomes to bounded rotating JSONL files (`ADMISSION_TELEMETRY_SINK_DIR`) for offline processor analysis without touching PostgreSQL.
+
+### Improved
+
+- **Enhanced `NoiseV2` video parser & dual-extraction catalog mapping (`internal/classifier/parsers/video.go`, `internal/classifier/util.go`, `internal/classifier/search.go`, `internal/admission/mapper.go`).** Strips `From [...] -` uploader prefixes, splits underscore-glued years, strips trailing edition qualifiers, falls back to the largest video filename when a multi-file torrent root is a generic folder (`Season N`), adds an anti-false-attach fuzzy word guard (preventing core-noun and sequel-number mismatches), adds an English-original language tie-breaker (`WithSearchPreferEnglish`), and adds opt-in ambiguity abstention (`WithSearchAbstainAmbiguousNoYear`) for yearless multi-candidate titles.
+
 ## 6.6.0 — 2026-12-09
 
 Decoupled processor capability generations with blue/green serving continuity, crawler name-policy factory wiring fix, and expanded serving-policy configuration metrics.
