@@ -85,7 +85,6 @@ func New(params Params) Result {
 	active := &concurrency.AtomicValue[bool]{}
 
 	var c crawler
-	c.namePolicy = params.NamePolicy
 
 	persistedTotal := dualemit.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "dh_waypoint",
@@ -172,70 +171,19 @@ func New(params Params) Result {
 						}
 					}
 
-					c = crawler{
-						kTable:                       kTable,
-						client:                       cl,
-						metainfoRequester:            params.MetainfoRequester,
-						banningChecker:               params.BanningChecker,
-						bootstrapNodes:               bootstrapNodes,
-						enableIPv6:                   params.ServerConfig.EnableIPv6,
-						reseedBootstrapNodesInterval: time.Minute * 10,
-						getOldestNodesInterval:       time.Second * 10,
-						oldPeerThreshold:             time.Minute * 15,
-						discoveredNodes:              params.DiscoveredNodes,
-						announcedPeers:               params.AnnouncedPeers,
-						maxDiscoveredNodesPerSecond:  params.Config.MaxDiscoveredNodesPerSecond,
-						nodesForPing: concurrency.NewBufferedConcurrentChannel[ktable.Node](
-							scalingFactor, scalingFactor),
-						nodesForFindNode: concurrency.NewBufferedConcurrentChannel[ktable.Node](
-							10*scalingFactor, 10*scalingFactor),
-						nodesForSampleInfoHashes: concurrency.NewBufferedConcurrentChannel[ktable.Node](
-							10*scalingFactor,
-							10*scalingFactor,
-						),
-						infoHashTriage: concurrency.NewBatchingChannel[nodeHasPeersForHash](
-							10*scalingFactor, 1000, 3*time.Second),
-						getPeers: concurrency.NewBufferedConcurrentChannel[nodeHasPeersForHash](
-							10*scalingFactor, 20*scalingFactor),
-						scrape: concurrency.NewBufferedConcurrentChannel[nodeHasPeersForHash](
-							10*scalingFactor, 20*scalingFactor),
-						requestMetaInfo: concurrency.NewBufferedConcurrentChannel[infoHashWithPeers](
-							10*scalingFactor,
-							metainfoWorkers(params.Config, scalingFactor),
-						),
-						persistTorrents: concurrency.NewBatchingChannel[infoHashWithMetaInfo](
-							1000,
-							1000,
-							5*time.Second,
-						),
-						persistSources: concurrency.NewBatchingChannel[infoHashWithScrape](
-							1000,
-							1000,
-							5*time.Second,
-						),
-						saveFilesThreshold: params.Config.SaveFilesThreshold,
-						savePieces:         params.Config.SavePieces,
-						rescrapeThreshold:  params.Config.RescrapeThreshold,
-						dao:                query,
-						ignoreHashes: &ignoreHashes{
-							bloom: boom.NewStableBloomFilter(10_000_000, 2, 0.001),
-						},
-						blockingManager:      blockingManager,
-						soughtNodeID:         &concurrency.AtomicValue[protocol.ID]{},
-						randomFallback:       identity.RandomFallback,
-						stopped:              make(chan struct{}),
-						persistedTotal:       persistedTotal,
-						contentFilter:        cf,
-						contentFilterMetrics: cfMetrics,
-						wantbridge:           params.Wantbridge,
-						csamBlocklist:        params.CsamBlocklist,
-						verdicts:             params.VerdictsStore,
-						verdictsLive:         params.VerdictsConfig.ReadersEnabled,
-						verdictsMetrics:      params.VerdictsMetrics,
-						leanStore:            params.LeanStore,
-						leanMetrics:          params.LeanMetrics,
-						logger:               params.Logger.Named("dht_crawler"),
-					}
+					c = buildCrawler(
+						params,
+						kTable,
+						cl,
+						identity,
+						query,
+						blockingManager,
+						bootstrapNodes,
+						scalingFactor,
+						persistedTotal,
+						cf,
+						cfMetrics,
+					)
 					c.soughtNodeID.Set(protocol.RandomNodeID())
 
 					// todo: Fix!
@@ -294,3 +242,90 @@ func metainfoWorkers(cfg Config, scalingFactor int) int {
 // buildContentFilter was moved to internal/classifier/contentfilter/
 // contentfilterfx so the same Filter instance can be shared across
 // the dhtcrawler and the post-classifier hook in internal/processor.
+
+func buildCrawler(
+	params Params,
+	kTable ktable.Table,
+	cl client.Client,
+	identity protocol.NodeIdentity,
+	query *dao.Query,
+	blockingManager blocking.Manager,
+	bootstrapNodes []string,
+	scalingFactor int,
+	persistedTotal *dualemit.CounterVec,
+	cf *contentfilter.Filter,
+	cfMetrics *contentfilter.Metrics,
+) crawler {
+	if scalingFactor < 1 {
+		scalingFactor = 1
+	}
+	var logger *zap.SugaredLogger
+	if params.Logger != nil {
+		logger = params.Logger.Named("dht_crawler")
+	}
+	return crawler{
+		kTable:                       kTable,
+		client:                       cl,
+		metainfoRequester:            params.MetainfoRequester,
+		banningChecker:               params.BanningChecker,
+		bootstrapNodes:               bootstrapNodes,
+		enableIPv6:                   params.ServerConfig.EnableIPv6,
+		reseedBootstrapNodesInterval: time.Minute * 10,
+		getOldestNodesInterval:       time.Second * 10,
+		oldPeerThreshold:             time.Minute * 15,
+		discoveredNodes:              params.DiscoveredNodes,
+		announcedPeers:               params.AnnouncedPeers,
+		maxDiscoveredNodesPerSecond:  params.Config.MaxDiscoveredNodesPerSecond,
+		nodesForPing: concurrency.NewBufferedConcurrentChannel[ktable.Node](
+			scalingFactor, scalingFactor),
+		nodesForFindNode: concurrency.NewBufferedConcurrentChannel[ktable.Node](
+			10*scalingFactor, 10*scalingFactor),
+		nodesForSampleInfoHashes: concurrency.NewBufferedConcurrentChannel[ktable.Node](
+			10*scalingFactor,
+			10*scalingFactor,
+		),
+		infoHashTriage: concurrency.NewBatchingChannel[nodeHasPeersForHash](
+			10*scalingFactor, 1000, 3*time.Second),
+		getPeers: concurrency.NewBufferedConcurrentChannel[nodeHasPeersForHash](
+			10*scalingFactor, 20*scalingFactor),
+		scrape: concurrency.NewBufferedConcurrentChannel[nodeHasPeersForHash](
+			10*scalingFactor, 20*scalingFactor),
+		requestMetaInfo: concurrency.NewBufferedConcurrentChannel[infoHashWithPeers](
+			10*scalingFactor,
+			metainfoWorkers(params.Config, scalingFactor),
+		),
+		persistTorrents: concurrency.NewBatchingChannel[infoHashWithMetaInfo](
+			1000,
+			1000,
+			5*time.Second,
+		),
+		persistSources: concurrency.NewBatchingChannel[infoHashWithScrape](
+			1000,
+			1000,
+			5*time.Second,
+		),
+		saveFilesThreshold: params.Config.SaveFilesThreshold,
+		savePieces:         params.Config.SavePieces,
+		rescrapeThreshold:  params.Config.RescrapeThreshold,
+		dao:                query,
+		ignoreHashes: &ignoreHashes{
+			bloom: boom.NewStableBloomFilter(10_000_000, 2, 0.001),
+		},
+		blockingManager:      blockingManager,
+		soughtNodeID:         &concurrency.AtomicValue[protocol.ID]{},
+		randomFallback:       identity.RandomFallback,
+		stopped:              make(chan struct{}),
+		persistedTotal:       persistedTotal,
+		contentFilter:        cf,
+		contentFilterMetrics: cfMetrics,
+		wantbridge:           params.Wantbridge,
+		csamBlocklist:        params.CsamBlocklist,
+		verdicts:             params.VerdictsStore,
+		verdictsLive:         params.VerdictsConfig.ReadersEnabled,
+		verdictsMetrics:      params.VerdictsMetrics,
+		leanStore:            params.LeanStore,
+		leanMetrics:          params.LeanMetrics,
+		namePolicy:           params.NamePolicy,
+		logger:               logger,
+	}
+}

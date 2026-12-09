@@ -113,3 +113,35 @@ func TestAllowedNameIgnoresForeignSupportPaths(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, b.calls)
 }
+
+func TestFactoryBuildCrawlerWiresNamePolicy(t *testing.T) {
+	p, err := namepolicy.New(namepolicy.Config{Enabled: true})
+	require.NoError(t, err)
+	for _, name := range []string{"Synthetic.电影.ENG.mkv", "Synthetic.Фильм.Dub.mkv", "FetishXXX.mkv"} {
+		r := &policyRequester{info: metainfo.Info{Name: name}}
+		b := &policyBanning{}
+		c := buildCrawler(
+			Params{
+				NamePolicy:        p,
+				MetainfoRequester: r,
+				BanningChecker:    b,
+				CsamBlocklist:     policyCsam{},
+			},
+			nil,
+			nil,
+			protocol.NodeIdentity{},
+			nil,
+			nil,
+			nil,
+			1,
+			nil,
+			nil,
+			nil,
+		)
+		require.Same(t, p, c.namePolicy)
+		_, err := c.doRequestMetaInfo(context.Background(), protocol.ID{1}, []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:1")})
+		require.ErrorIs(t, err, namepolicy.ErrExcluded)
+		require.Equal(t, 1, r.calls)
+		require.Zero(t, b.calls)
+	}
+}

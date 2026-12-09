@@ -21,6 +21,16 @@ func NewMetrics(cfg Config) *Metrics {
 		review = 1
 	}
 	m.config.WithLabelValues("required_publication_review").Set(review)
+	var englishAudio float64
+	if cfg.RequireEnglishMainAudio {
+		englishAudio = 1
+	}
+	m.config.WithLabelValues("require_english_main_audio").Set(englishAudio)
+	var continuity float64
+	if cfg.AllowCapabilityContinuity {
+		continuity = 1
+	}
+	m.config.WithLabelValues("allow_capability_continuity").Set(continuity)
 	var payload float64
 	if cfg.RequiredPayloadVerifierArtifactDigest != "" {
 		payload = 1
