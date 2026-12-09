@@ -1,10 +1,17 @@
 # Changelog
 
-## Unreleased
+## 6.6.0 — 2026-12-09
+
+Decoupled processor capability generations with blue/green serving continuity, crawler name-policy factory wiring fix, and expanded serving-policy configuration metrics.
 
 ### Added
 
 - **Decoupled processor capability generations and blue/green continuity (`migrations/00106_decoupled_capability_generations.sql`, `processorapi/v1/`, `internal/processors/`, `internal/serving/`, `internal/database/dhtms/`).** Adds optional `capability_digests` (`safety_digest`, `policy_digest`, `core_digest`, `mmgl_digest`) on `processorapi/v1.Identity`, tracks independent per-capability generations (`safety_generation`, `policy_generation`, `core_generation`, `mmgl_generation`) fail-closed on `processor_registry` and `processor_publication_reviews`, and adds opt-in `serving.previous_processor_artifact_digest` and `serving.allow_capability_continuity` so core-model or matcher refreshes with unchanged safety and policy digests preserve active serving approvals and avoid unnecessary `dh-tmsd` full-catalogue rebuilds.
+- **Expanded `dh_waypoint_serving_config` Prometheus metrics (`internal/serving/metrics.go`).** Exposes `require_english_main_audio` and `allow_capability_continuity` alongside the existing resolved serving-policy gauges.
+
+### Fixed
+
+- **Wire `NamePolicy` into `dhtcrawler` instance construction (`internal/dhtcrawler/factory.go`).** Fixed a factory bug where `OnStart` reassigned `c = crawler{...}` without copying `params.NamePolicy`, leaving `c.namePolicy` nil at runtime and allowing excluded-script and explicit-name torrents through pre-persistence crawl filtering.
 
 ## 6.5.0 — 2026-12-05
 
