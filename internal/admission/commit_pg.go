@@ -110,7 +110,7 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 		ea := rel.ProcessorResult.Proposal.Language.EnglishAudio
 		if ea == "dub" || ea == "sub" || ea == "none" {
 			tc.EnglishAudio = model.NullEnglishAudio{Valid: true, EnglishAudio: model.EnglishAudio(ea)}
-			tc.EnglishAudioSource = model.NewNullString("processor")
+			tc.EnglishAudioSource = model.NewNullString(model.EnglishAudioSourceLLM)
 		}
 	}
 	tc.UpdateTsv()
@@ -165,9 +165,7 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 			}).Omit(clause.Associations).Create(&contentCopy).Error; err != nil {
 				return fmt.Errorf("commit content: %w", err)
 			}
-			if len(content.Attributes) > 0 {
-				attrsCopy := make([]model.ContentAttribute, len(content.Attributes))
-				copy(attrsCopy, content.Attributes)
+			if attrsCopy := normalizeContentAttributes(contentCopy); len(attrsCopy) > 0 {
 				if err := newDB().Clauses(clause.OnConflict{
 					Columns:   []clause.Column{{Name: "content_type"}, {Name: "content_source"}, {Name: "content_id"}, {Name: "source"}, {Name: "key"}},
 					DoNothing: true,
@@ -278,4 +276,27 @@ func deriveIsAnime(name string, trace json.RawMessage) bool {
 		}
 	}
 	return anime.Detect(name).IsKnownFansub()
+}
+
+func normalizeContentAttributes(content model.Content) []model.ContentAttribute {
+	if len(content.Attributes) == 0 {
+		return nil
+	}
+	attrsCopy := make([]model.ContentAttribute, len(content.Attributes))
+	copy(attrsCopy, content.Attributes)
+	for i := range attrsCopy {
+		if attrsCopy[i].ContentType == "" {
+			attrsCopy[i].ContentType = content.Type
+		}
+		if attrsCopy[i].ContentSource == "" {
+			attrsCopy[i].ContentSource = content.Source
+		}
+		if attrsCopy[i].ContentID == "" {
+			attrsCopy[i].ContentID = content.ID
+		}
+		if attrsCopy[i].Source == "" {
+			attrsCopy[i].Source = content.Source
+		}
+	}
+	return attrsCopy
 }
