@@ -1,0 +1,201 @@
+package admission
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/spencernorton/DH-Waypoint/internal/classifier/classification"
+	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
+	"github.com/spencernorton/DH-Waypoint/internal/database/dhtms"
+	"github.com/spencernorton/DH-Waypoint/internal/database/migrations"
+	"github.com/spencernorton/DH-Waypoint/internal/lazy"
+	"github.com/spencernorton/DH-Waypoint/internal/model"
+	"github.com/spencernorton/DH-Waypoint/internal/serving"
+	v1 "github.com/spencernorton/DH-Waypoint/processorapi/v1"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
+)
+
+func TestPGCommitterDirectAudioGUCAndRollbackPostgres(t *testing.T) {
+	dsn := os.Getenv("DH_WAYPOINT_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("set DH_WAYPOINT_TEST_POSTGRES_DSN to disposable PostgreSQL")
+	}
+	ctx := context.Background()
+	admin, err := pgxpool.New(ctx, dsn)
+	require.NoError(t, err)
+	t.Cleanup(admin.Close)
+
+	_, err = admin.Exec(ctx, `SELECT pg_advisory_lock(830572);CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;CREATE EXTENSION IF NOT EXISTS btree_gin WITH SCHEMA public;SELECT pg_advisory_unlock(830572)`)
+	require.NoError(t, err)
+
+	schema := fmt.Sprintf("admission_pg_e2e_%d", time.Now().UnixNano())
+	quoted := pgx.Identifier{schema}.Sanitize()
+	_, err = admin.Exec(ctx, "CREATE SCHEMA "+quoted)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, dropErr := admin.Exec(ctx, "DROP SCHEMA "+quoted+" CASCADE")
+		require.NoError(t, dropErr)
+	})
+
+	cfg, err := pgx.ParseConfig(dsn)
+	require.NoError(t, err)
+	cfg.RuntimeParams["search_path"] = schema + ",public"
+	sqlDB := stdlib.OpenDB(*cfg)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+
+	gdb, err := gorm.Open(postgres.New(postgres.Config{Conn: sqlDB}), &gorm.Config{Logger: gormlogger.Discard})
+	require.NoError(t, err)
+
+	mig, err := migrations.New(migrations.Params{
+		DB:     lazy.New(func() (*gorm.DB, error) { return gdb, nil }),
+		Logger: zap.NewNop().Sugar(),
+	}).Migrator.Get()
+	require.NoError(t, err)
+	require.NoError(t, mig.Up(ctx))
+
+	q := dao.Use(gdb)
+
+	// Seed required metadata source and active pinned processor.
+	require.NoError(t, gdb.Exec(`INSERT INTO metadata_sources(key, name, created_at, updated_at) VALUES ('tmdb', 'TMDB', now(), now()) ON CONFLICT DO NOTHING`).Error)
+	require.NoError(t, gdb.Exec(`INSERT INTO torrent_sources(key, name, created_at, updated_at) VALUES ('dht', 'DHT', now(), now()) ON CONFLICT DO NOTHING`).Error)
+
+	dig := strings.Repeat("b", 64)
+	id := v1.Identity{
+		ID:             "synthetic-admit-pg",
+		Version:        "4.1.0",
+		ModelVersion:   "v4",
+		PolicyVersion:  "p4",
+		ArtifactDigest: dig,
+		CapabilityDigests: v1.CapabilityDigests{
+			SafetyDigest: "aaaaaaaaaaaaaaaaaaaaaaaa",
+			PolicyDigest: "bbbbbbbbbbbbbbbbbbbbbbbb",
+			CoreDigest:   "cccccccccccccccccccccccc",
+			MMGLDigest:   "dddddddddddddddddddddddd",
+		},
+	}
+	manifestJSON, err := json.Marshal(v1.Manifest{
+		Contract:     v1.Contract,
+		Processor:    id,
+		Capabilities: []v1.Stage{v1.Classify, v1.Extract, v1.Language, v1.Policy},
+	})
+	require.NoError(t, err)
+	require.NoError(t, gdb.Exec(`INSERT INTO processor_registry(
+		id, generation, execution_generation, safety_generation, policy_generation, core_generation, mmgl_generation, revocation_generation,
+		capability_digests, driver, endpoint, auth_env, mode, state, priority, configuration, learning, manifest, selector, observed, source
+	) VALUES (
+		?, 1, 29, 29, 29, 29, 29, 29,
+		'{"safety_digest":"aaaaaaaaaaaaaaaaaaaaaaaa","policy_digest":"bbbbbbbbbbbbbbbbbbbbbbbb","core_digest":"cccccccccccccccccccccccc","mmgl_digest":"dddddddddddddddddddddddd"}'::jsonb,
+		'http', 'http://127.0.0.1:8095', '', 'apply', 'active', 1, '{}'::jsonb, '{"enabled":false}'::jsonb, ?::jsonb, '{}'::jsonb, '{}'::jsonb, 'api'
+	)`, id.ID, string(manifestJSON)).Error)
+
+	waker := dhtms.NewSyncWaker()
+	committer := NewPGCommitter(lazy.New(func() (*dao.Query, error) { return q, nil }), waker, true, true)
+
+	// 1. Admitted mapped English movie: commits atomically with ZERO processor_applications rows and release_audio_v1='english_main'!
+	goodVal := makeValidatedTorrent(701, "The.Matrix.1999.1080p.BluRay.mkv", false, nil, 2_000_000_000)
+	goodHash := goodVal.Identities.Canonical()
+	goodTor := model.TorrentFromMetadata(goodVal, "dht", false, 256)
+	goodJobID := strings.Repeat("1", 64)
+	goodRes := v1.Result{
+		Binding: v1.Binding{
+			Contract:            v1.Contract,
+			JobID:               goodJobID,
+			InputRevision:       goodJobID,
+			PipelineRevision:    goodJobID,
+			ConfigurationDigest: goodJobID,
+			Processor:           id,
+			Stage:               v1.Classify,
+		},
+		Outcome: v1.Completed,
+		Proposal: &v1.Proposal{
+			ContentType: "movie",
+			Language:    &v1.LanguageClaim{Audio: []string{"en"}, Evidence: "metadata_claim"},
+		},
+		Trace: json.RawMessage(`{"audio_language":"english","anime":false,"neural_heads":{"category":"movie"}}`),
+	}
+	target := ProcessorTarget{
+		ID: id.ID, Identity: id,
+		ExecutionGeneration: 29, SafetyGeneration: 29, PolicyGeneration: 29, CoreGeneration: 29, MMGLGeneration: 29,
+	}
+
+	err = committer.CommitMapped(ctx, AdmittedRelease{
+		Identity:  goodHash,
+		Validated: goodVal,
+		Torrent:   goodTor,
+		Mapped: MappedResult{
+			Content: model.Content{
+				Type:        model.ContentTypeMovie,
+				Source:      "tmdb",
+				ID:          "603",
+				Title:       "The Matrix",
+				ReleaseYear: 1999,
+			},
+			Attributes: classification.ContentAttributes{
+				ContentType: model.NewNullContentType(model.ContentTypeMovie),
+				Date:        model.Date{Year: 1999},
+			},
+			Strategy: "go_local",
+		},
+		Target:          target,
+		ProcessorResult: goodRes,
+		Source:          "dht",
+	})
+	require.NoError(t, err)
+
+	var ra string
+	require.NoError(t, gdb.Raw(`SELECT release_audio_v1 FROM processor_publication_reviews WHERE info_hash=? AND processor_id=?`, goodHash.Bytes(), id.ID).Scan(&ra).Error)
+	require.Equal(t, "english_main", ra)
+
+	var appCount int64
+	require.NoError(t, gdb.Raw(`SELECT count(*) FROM processor_applications WHERE info_hash=?`, goodHash.Bytes()).Scan(&appCount).Error)
+	require.Zero(t, appCount, "Stage 3 must skip persisting 3 KB processor_applications JSON")
+
+	pol, err := serving.NewPolicy(serving.Config{
+		ExcludeAdult:                    true,
+		RequireEnglishMainAudio:         true,
+		RequiredProcessor:               id.ID,
+		RequiredProcessorArtifactDigest: dig,
+		AllowCapabilityContinuity:       true,
+	}, []string{"siterip"}, []string{"mkv"})
+	require.NoError(t, err)
+	gateExpr, ok := pol.PublicationGateCondition("torrents")
+	require.True(t, ok)
+	var visibleCount int64
+	require.NoError(t, gdb.Table("torrents").Where("torrents.info_hash = ?", goodHash.Bytes()).Where(gateExpr).Count(&visibleCount).Error)
+	require.Equal(t, int64(1), visibleCount, "admitted mapped release must immediately satisfy serving PublicationGateCondition")
+
+	// 2. Rejected audio (TRUEFRENCH conflict): entire tx rolls back -> ZERO rows in torrents!
+	badVal := makeValidatedTorrent(702, "Some.Movie.2025.TRUEFRENCH.1080p.mkv", false, nil, 2_000_000_000)
+	badHash := badVal.Identities.Canonical()
+	badTor := model.TorrentFromMetadata(badVal, "dht", false, 256)
+	badRes := goodRes
+	badRes.JobID = strings.Repeat("2", 64)
+	err = committer.CommitMapped(ctx, AdmittedRelease{
+		Identity:  badHash,
+		Validated: badVal,
+		Torrent:   badTor,
+		Mapped: MappedResult{
+			Content: model.Content{Type: model.ContentTypeMovie, Source: "tmdb", ID: "999999", Title: "Some Movie", ReleaseYear: 2025},
+		},
+		Target:          target,
+		ProcessorResult: badRes,
+		Source:          "dht",
+	})
+	require.ErrorIs(t, err, ErrReleaseAudioRejected)
+
+	var badTorCount int64
+	require.NoError(t, gdb.Raw(`SELECT count(*) FROM torrents WHERE info_hash=?`, badHash.Bytes()).Scan(&badTorCount).Error)
+	require.Zero(t, badTorCount, "audio-rejected release must roll back cleanly leaving zero rows in torrents")
+}

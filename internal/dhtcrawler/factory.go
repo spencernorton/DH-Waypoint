@@ -12,7 +12,9 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
 	"github.com/spencernorton/DH-Waypoint/internal/database/search"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
+	"github.com/spencernorton/DH-Waypoint/internal/admission"
 	"github.com/spencernorton/DH-Waypoint/internal/leanmode"
+	"github.com/spencernorton/DH-Waypoint/internal/negcache"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/client"
@@ -54,6 +56,8 @@ type Params struct {
 	VerdictsMetrics      *verdicts.Metrics
 	LeanStore            *leanmode.Store   `optional:"true"`
 	LeanMetrics          *leanmode.Metrics `optional:"true"`
+	NegCache             *negcache.Store     `optional:"true"`
+	Admission            *admission.Pipeline `optional:"true"`
 	Search               lazy.Lazy[search.Search]
 	Dao                  lazy.Lazy[*dao.Query]
 	BlockingManager      lazy.Lazy[blocking.Manager]
@@ -325,6 +329,8 @@ func buildCrawler(
 		verdictsMetrics:      params.VerdictsMetrics,
 		leanStore:            params.LeanStore,
 		leanMetrics:          params.LeanMetrics,
+		negCache:             params.NegCache,
+		admission:            params.Admission,
 		namePolicy:           params.NamePolicy,
 		logger:               logger,
 	}

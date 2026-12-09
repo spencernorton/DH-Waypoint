@@ -134,7 +134,9 @@ func (l localSearch) ContentBySearch(
 	}
 
 	baseYearPenalty := localContentYearPenalty(ct, year)
-	ranked := rankMatchCandidates[search.ContentResultItem](
+	preferEnglish := preferEnglishFromContext(ctx)
+	abstainAmbig := abstainAmbiguousNoYearFromContext(ctx)
+	ranked, scored := rankMatchCandidatesScored[search.ContentResultItem](
 		baseTitle,
 		filtered,
 		func(item search.ContentResultItem) []string {
@@ -159,12 +161,19 @@ func (l localSearch) ContentBySearch(
 			if item.VoteCount.Valid {
 				votes = int64(item.VoteCount.Uint)
 			}
-			return candidateTieBreak{Popularity: pop, VoteCount: votes}
+			prefLang := preferEnglish && item.OriginalLanguage.Valid && item.OriginalLanguage.Language == model.Language("en")
+			return candidateTieBreak{PreferLang: prefLang, Popularity: pop, VoteCount: votes}
 		},
 		l.fuzzyMatchEnabled,
 	)
 	if len(ranked) == 0 {
 		return model.Content{}, classification.ErrUnmatched
+	}
+	if abstainAmbig && year.IsNil() && len(scored) >= 2 {
+		a, b := scored[0], scored[1]
+		if a.levDist == b.levDist && a.penalty == b.penalty && a.preferLang == b.preferLang {
+			return model.Content{}, classification.ErrUnmatched
+		}
 	}
 
 	return ranked[0].Content, nil
@@ -410,4 +419,41 @@ func (l localSearch) ContentCandidatesBySearch(
 	}
 
 	return out, nil
+}
+
+type searchCtxKey int
+
+const (
+	searchCtxPreferEnglish searchCtxKey = iota + 1
+	searchCtxAbstainAmbiguousNoYear
+)
+
+// WithSearchPreferEnglish instructs local candidate ranking to prefer
+// English-original catalog entries on exact title ties (e.g. when a processor
+// has confirmed English main audio on an ambiguous multi-country show title).
+func WithSearchPreferEnglish(ctx context.Context, prefer bool) context.Context {
+	return context.WithValue(ctx, searchCtxPreferEnglish, prefer)
+}
+
+// WithSearchAbstainAmbiguousNoYear instructs local search to abstain
+// (returning classification.ErrUnmatched) when year is unknown and the top two
+// candidates tie identically on title distance, penalty, and language preference.
+func WithSearchAbstainAmbiguousNoYear(ctx context.Context, abstain bool) context.Context {
+	return context.WithValue(ctx, searchCtxAbstainAmbiguousNoYear, abstain)
+}
+
+// WithSearchEpisodes exports episode-feasibility context propagation for
+// external catalog mappers calling LocalSearch.ContentBySearch.
+func WithSearchEpisodes(ctx context.Context, episodes model.Episodes) context.Context {
+	return withSearchEpisodes(ctx, episodes)
+}
+
+func preferEnglishFromContext(ctx context.Context) bool {
+	v, _ := ctx.Value(searchCtxPreferEnglish).(bool)
+	return v
+}
+
+func abstainAmbiguousNoYearFromContext(ctx context.Context) bool {
+	v, _ := ctx.Value(searchCtxAbstainAmbiguousNoYear).(bool)
+	return v
 }

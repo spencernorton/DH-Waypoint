@@ -119,6 +119,9 @@ func NewStore(c Config, p lazy.Lazy[*pgxpool.Pool], policy string) (*Store, erro
 // sync). Optional; the store is silent without one.
 func (s *Store) SetLogger(l *zap.SugaredLogger) { s.logger = l }
 
+// Transport returns the configured HTTP processor transport.
+func (s *Store) Transport() *Transport { return s.transport }
+
 func (s *Store) log() *zap.SugaredLogger {
 	if s.logger != nil {
 		return s.logger

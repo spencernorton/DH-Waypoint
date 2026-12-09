@@ -1,0 +1,324 @@
+package admission
+
+import (
+	"context"
+	"crypto/sha1"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	mi "github.com/anacrolix/torrent/metainfo"
+	"github.com/spencernorton/DH-Waypoint/internal/classifier"
+	"github.com/spencernorton/DH-Waypoint/internal/classifier/classification"
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
+	"github.com/spencernorton/DH-Waypoint/internal/model"
+	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
+	"github.com/spencernorton/DH-Waypoint/internal/negcache"
+	"github.com/spencernorton/DH-Waypoint/internal/processors"
+	"github.com/spencernorton/DH-Waypoint/internal/protocol"
+	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo"
+	v1 "github.com/spencernorton/DH-Waypoint/processorapi/v1"
+	"github.com/stretchr/testify/require"
+)
+
+type stubCSAM struct {
+	csamblocklist.Manager
+	blocked map[protocol.InfoHash]bool
+}
+
+func (s stubCSAM) IsBlocked(h protocol.InfoHash) bool { return s.blocked[h] }
+
+type stubLocalSearch struct {
+	byTitle map[string]model.Content
+}
+
+func (s stubLocalSearch) ContentByID(context.Context, model.ContentRef) (model.Content, error) {
+	return model.Content{}, classification.ErrUnmatched
+}
+func (s stubLocalSearch) ContentBySearch(_ context.Context, ct model.ContentType, title string, year model.Year) (model.Content, error) {
+	k := strings.ToLower(strings.TrimSpace(title))
+	if c, ok := s.byTitle[k]; ok && c.Type == ct {
+		if !year.IsNil() && !c.ReleaseYear.IsNil() && c.ReleaseYear != year {
+			return model.Content{}, classification.ErrUnmatched
+		}
+		return c, nil
+	}
+	return model.Content{}, classification.ErrUnmatched
+}
+func (s stubLocalSearch) ContentCandidatesBySearch(context.Context, model.ContentType, string, model.Year, int) ([]model.Content, error) {
+	return nil, nil
+}
+
+var _ classifier.LocalSearch = stubLocalSearch{}
+
+type stubProcessor struct {
+	target    ProcessorTarget
+	failBatch error
+	calls     int
+	fn        func(v1.Job) (v1.Result, error)
+}
+
+func (s *stubProcessor) ActiveProcessor(context.Context) (ProcessorTarget, error) {
+	return s.target, nil
+}
+func (s *stubProcessor) ProcessBatch(_ context.Context, _ ProcessorTarget, jobs []v1.Job) ([]processors.BatchOutcome, error) {
+	s.calls++
+	if s.failBatch != nil {
+		return nil, s.failBatch
+	}
+	out := make([]processors.BatchOutcome, len(jobs))
+	for i, j := range jobs {
+		r, err := s.fn(j)
+		out[i] = processors.BatchOutcome{Result: r, Err: err}
+	}
+	return out, nil
+}
+
+type stubCommitter struct {
+	mu        sync.Mutex
+	committed []AdmittedRelease
+	failErr   error
+}
+
+func (c *stubCommitter) CommitMapped(_ context.Context, rel AdmittedRelease) error {
+	if c.failErr != nil {
+		return c.failErr
+	}
+	c.mu.Lock()
+	c.committed = append(c.committed, rel)
+	c.mu.Unlock()
+	return nil
+}
+
+func makeValidatedTorrent(seed uint64, name string, private bool, files []mi.FileInfo, singleLen int64) metainfo.ValidatedInfo {
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], seed)
+	sum := sha1.Sum(b[:])
+	h := protocol.InfoHashV1(protocol.ID(sum))
+	var privPtr *bool
+	if private {
+		p := true
+		privPtr = &p
+	}
+	info := metainfo.Info{
+		Name:    name,
+		Private: privPtr,
+		Length:  singleLen,
+		Files:   files,
+	}
+	valFiles := files
+	if len(valFiles) == 0 && singleLen > 0 {
+		valFiles = []mi.FileInfo{{Path: []string{name}, Length: singleLen}}
+	}
+	return metainfo.ValidatedInfo{
+		Info:       info,
+		Files:      valFiles,
+		Identities: protocol.TorrentIdentities{V1: &h},
+	}
+}
+
+func TestAdmissionPipelineEndToEndMappedOnlyInvariants(t *testing.T) {
+	tapDir := t.TempDir()
+	nc, err := negcache.Open(negcache.Config{Enabled: true, MaxEntries: 16_384}, negcache.NewMetrics())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, nc.Close()) }()
+
+	np, err := namepolicy.New(namepolicy.Config{Enabled: true})
+	require.NoError(t, err)
+
+	csamItem := makeValidatedTorrent(1, "Synthetic.CSAM.Test.2025.mkv", false, nil, 1_000_000_000)
+	privItem := makeValidatedTorrent(2, "Synthetic.Private.2025.mkv", true, nil, 1_000_000_000)
+	hanItem := makeValidatedTorrent(3, "Synthetic.电影.2025.mkv", false, nil, 1_000_000_000)
+	exeItem := makeValidatedTorrent(4, "Synthetic.Movie.2025", false, []mi.FileInfo{
+		{Path: []string{"Movie.mkv"}, Length: 900_000_000},
+		{Path: []string{"CodecInstaller.exe"}, Length: 1_000_000},
+	}, 0)
+	pdfItem := makeValidatedTorrent(5, "Synthetic.Ebook.2025.pdf", false, nil, 5_000_000)
+	foreignItem := makeValidatedTorrent(6, "French.Film.2025.1080p.mkv", false, nil, 1_500_000_000)
+	unmappedItem := makeValidatedTorrent(7, "UFC.312.Main.Card.2025.1080p.mkv", false, nil, 3_000_000_000)
+	goodGoItem := makeValidatedTorrent(8, "From [ExampleSite] - The.Matrix.1999.1080p.BluRay.mkv", false, nil, 2_000_000_000)
+	goodProcFallback := makeValidatedTorrent(9, "WeirdReleaseHeader_xyz_1080p.mkv", false, nil, 2_000_000_000)
+
+	target := ProcessorTarget{
+		ID: "synthetic-proc",
+		Identity: v1.Identity{
+			ID:             "synthetic-proc",
+			Version:        "4.1.0",
+			ModelVersion:   "v4",
+			PolicyVersion:  "p4",
+			ArtifactDigest: strings.Repeat("a", 64),
+		},
+		ExecutionGeneration: 29,
+		SafetyGeneration:    29,
+		PolicyGeneration:    29,
+		CoreGeneration:      29,
+		MMGLGeneration:      29,
+	}
+
+	proc := &stubProcessor{
+		target: target,
+		fn: func(j v1.Job) (v1.Result, error) {
+			switch {
+			case strings.Contains(j.Input.Name, "French.Film"):
+				return v1.Result{
+					Binding: j.Binding,
+					Outcome: v1.Completed,
+					Proposal: &v1.Proposal{
+						ContentType: "movie",
+						Language:    &v1.LanguageClaim{Audio: []string{"fr"}, Evidence: "metadata_claim"},
+					},
+					Trace: json.RawMessage(`{"audio_language":"foreign","anime":false}`),
+				}, nil
+			case strings.Contains(j.Input.Name, "WeirdReleaseHeader"):
+				return v1.Result{
+					Binding: j.Binding,
+					Outcome: v1.Completed,
+					Proposal: &v1.Proposal{
+						ContentType: "movie",
+						Extraction:  &v1.Extraction{Title: "Arrival 2016 1080p WEB-DL", Year: 2016},
+						Language:    &v1.LanguageClaim{Audio: []string{"en"}, Evidence: "metadata_claim"},
+					},
+					Trace: json.RawMessage(`{"audio_language":"english","anime":false}`),
+				}, nil
+			default:
+				return v1.Result{
+					Binding: j.Binding,
+					Outcome: v1.Completed,
+					Proposal: &v1.Proposal{
+						ContentType: "movie",
+						Language:    &v1.LanguageClaim{Audio: []string{"en"}, Evidence: "metadata_claim"},
+					},
+					Trace: json.RawMessage(`{"audio_language":"english","anime":false}`),
+				}, nil
+			}
+		},
+	}
+
+	mapper := &VideoCatalogMapper{
+		Local: stubLocalSearch{
+			byTitle: map[string]model.Content{
+				"the matrix": {Type: model.ContentTypeMovie, Source: "tmdb", ID: "603", Title: "The Matrix", ReleaseYear: 1999},
+				"arrival":    {Type: model.ContentTypeMovie, Source: "tmdb", ID: "329865", Title: "Arrival", ReleaseYear: 2016},
+			},
+		},
+	}
+	committer := &stubCommitter{}
+
+	pipe := NewPipeline(PipelineParams{
+		Config: Config{
+			Mode:                 ModeMappedOnly,
+			AllowedMediaFamilies: []string{"video"},
+			BatchSize:            32,
+			TelemetrySinkDir:     tapDir,
+			TelemetryMaxBytes:    10 * 1024 * 1024,
+		},
+		RequireEnglishAudio: true,
+		CsamBlocklist:       stubCSAM{blocked: map[protocol.InfoHash]bool{csamItem.Identities.Canonical(): true}},
+		NamePolicy:          np,
+		NegCache:            nc,
+		Processor:           proc,
+		Mapper:              mapper,
+		Committer:           committer,
+		Metrics:             NewMetrics(),
+	})
+
+	batch := []IngestItem{
+		{Validated: csamItem},
+		{Validated: privItem},
+		{Validated: hanItem},
+		{Validated: exeItem},
+		{Validated: pdfItem},
+		{Validated: foreignItem},
+		{Validated: unmappedItem},
+		{Validated: goodGoItem},
+		{Validated: goodProcFallback},
+	}
+	outs := pipe.ProcessBatchImmediate(context.Background(), batch)
+	require.Len(t, outs, 9)
+
+	// Stage 0 drops never reached Stage 1 processor!
+	require.Equal(t, 1, proc.calls, "Stage 1 must batch all 4 Stage-0 survivors into ONE single /v1/process_batch call")
+	require.Equal(t, negcache.ReasonCSAM, outs[0].Reason)
+	require.Equal(t, negcache.ReasonPrivate, outs[1].Reason)
+	require.Equal(t, negcache.ReasonNamePolicy, outs[2].Reason)
+	require.Equal(t, negcache.ReasonUnsafePayload, outs[3].Reason)
+	require.Equal(t, negcache.ReasonNoAllowedMedia, outs[4].Reason)
+
+	// Stage 1 drops non-English before Stage 2 mapper
+	require.Equal(t, negcache.ReasonNonEnglish, outs[5].Reason)
+
+	// Stage 2 drops unmapped (ZERO PG writes!)
+	require.Equal(t, negcache.ReasonUnmapped, outs[6].Reason)
+
+	// Stage 3 admits ONLY the 2 mapped English movies (Pass 1 Go NoiseV2 + Pass 2 Processor span_bio fallback!)
+	require.True(t, outs[7].Admitted)
+	require.Equal(t, "go_local", outs[7].Strategy)
+	require.Equal(t, "603", outs[7].Content.ID)
+
+	require.True(t, outs[8].Admitted)
+	require.Equal(t, "proc_local", outs[8].Strategy)
+	require.Equal(t, "329865", outs[8].Content.ID)
+
+	require.Len(t, committer.committed, 2)
+
+	// Negative cache holds all 7 dropped hashes and NONE of the 2 admitted hashes.
+	now := time.Now().Add(time.Minute)
+	for idx := 0; idx <= 6; idx++ {
+		_, hit := nc.Contains(batch[idx].Validated.Identities.Canonical(), now)
+		require.True(t, hit, "dropped item %d must be in negcache", idx)
+	}
+	for idx := 7; idx <= 8; idx++ {
+		_, hit := nc.Contains(batch[idx].Validated.Identities.Canonical(), now)
+		require.False(t, hit, "admitted item %d must NOT be in negcache", idx)
+	}
+
+	// Telemetry tap must NEVER contain CSAM or private torrent hashes/names!
+	pipe.Stop()
+	files, err := os.ReadDir(tapDir)
+	require.NoError(t, err)
+	require.NotEmpty(t, files)
+	rawTap, err := os.ReadFile(filepath.Join(tapDir, files[0].Name()))
+	require.NoError(t, err)
+	tapText := string(rawTap)
+	require.NotContains(t, tapText, "Synthetic.CSAM.Test")
+	require.NotContains(t, tapText, csamItem.Identities.Canonical().String())
+	require.NotContains(t, tapText, "Synthetic.Private")
+	require.NotContains(t, tapText, privItem.Identities.Canonical().String())
+	require.Contains(t, tapText, "The.Matrix.1999")
+	require.Contains(t, tapText, "UFC.312")
+}
+
+func TestAdmissionTransientProcessorFailureNeverNegCaches(t *testing.T) {
+	nc, err := negcache.Open(negcache.Config{Enabled: true, MaxEntries: 16_384}, nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, nc.Close()) }()
+
+	item := makeValidatedTorrent(42, "Inception.2010.1080p.BluRay.mkv", false, nil, 2_000_000_000)
+	proc := &stubProcessor{failBatch: errors.New("service_unavailable")}
+
+	pipe := NewPipeline(PipelineParams{
+		Config: Config{
+			Mode:                 ModeMappedOnly,
+			AllowedMediaFamilies: []string{"video"},
+			RetryQueueCapacity:   16,
+		},
+		NegCache:  nc,
+		Processor: proc,
+		Metrics:   NewMetrics(),
+	})
+
+	outs := pipe.ProcessBatchImmediate(context.Background(), []IngestItem{{Validated: item}})
+	require.Len(t, outs, 1)
+	require.True(t, outs[0].Deferred)
+	require.False(t, outs[0].Admitted)
+
+	// Crucial invariant: transient outage MUST NOT poison negcache!
+	_, hit := nc.Contains(item.Identities.Canonical(), time.Now().Add(time.Second))
+	require.False(t, hit, "transient processor failure must never write to negcache")
+}

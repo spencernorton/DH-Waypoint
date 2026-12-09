@@ -1,0 +1,129 @@
+// Package admission implements an opt-in, pre-database, mapped-only realtime
+// torrent admission pipeline.
+//
+// When Mode is "legacy" (default), DHT crawls follow the historical path
+// (persist raw torrent -> async classifier -> async processor).
+//
+// When Mode is "mapped_only", every fetched torrent must pass four sequential
+// gates IN MEMORY before touching PostgreSQL:
+//   - Stage 0: Deterministic safety, privacy, name-policy, and media-family gate.
+//   - Stage 1: Batched in-flight external processor review (processorapi/v1).
+//   - Stage 2: Dual-extraction canonical catalog mapping (content_id required).
+//   - Stage 3: Single-transaction PostgreSQL commit + immediate DH-TMS wake.
+//
+// Rejected and unmapped hashes are stored only in the compact negative hash
+// cache (negcache), keeping the relational index strictly mapped and compact.
+package admission
+
+import (
+	"strings"
+	"time"
+)
+
+const (
+	ModeLegacy     = "legacy"
+	ModeMappedOnly = "mapped_only"
+)
+
+// Config controls the pre-database admission pipeline.
+// Registered as "admission" on configfx; env prefix ADMISSION_*.
+type Config struct {
+	// Mode selects "legacy" (default) or "mapped_only".
+	Mode string `yaml:"mode"`
+
+	// AllowedMediaFamilies restricts Stage 0 to torrents carrying allowed
+	// media extensions (v1 default: ["video"]).
+	AllowedMediaFamilies []string `yaml:"allowed_media_families"`
+
+	// BatchSize bounds micro-batches sent to /v1/process_batch (1..32).
+	BatchSize int `yaml:"batch_size"`
+
+	// BatchLinger bounds how long a partial micro-batch waits before flushing.
+	BatchLinger time.Duration `yaml:"batch_linger"`
+
+	// Workers sets concurrent Stage 1->2->3 pipeline workers.
+	Workers int `yaml:"workers"`
+
+	// QueueCapacity bounds the in-flight channel between crawler and admission.
+	QueueCapacity int `yaml:"queue_capacity"`
+
+	// RetryQueueCapacity bounds the in-memory retry buffer for transient
+	// processor unavailability (never negatively cached).
+	RetryQueueCapacity int `yaml:"retry_queue_capacity"`
+
+	// MaxRetries caps transient processor retries per item before dropping
+	// without negative caching.
+	MaxRetries int `yaml:"max_retries"`
+
+	// TelemetrySinkDir enables an optional non-blocking JSONL telemetry tap for
+	// external training/analytics pipelines. Empty disables the tap.
+	TelemetrySinkDir string `yaml:"telemetry_sink_dir"`
+
+	// TelemetryMaxBytes hard-caps total bytes written under TelemetrySinkDir.
+	TelemetryMaxBytes int64 `yaml:"telemetry_max_bytes"`
+
+	// SkipApplicationJSON omits persisting processor_applications JSON rows on
+	// Stage 3 commits, computing release_audio_v1 via transaction-local receipt GUC.
+	SkipApplicationJSON bool `yaml:"skip_application_json"`
+}
+
+func NewDefaultConfig() Config {
+	return Config{
+		Mode:                 ModeLegacy,
+		AllowedMediaFamilies: []string{"video"},
+		BatchSize:            32,
+		BatchLinger:          25 * time.Millisecond,
+		Workers:              2,
+		QueueCapacity:        1024,
+		RetryQueueCapacity:   4096,
+		MaxRetries:           3,
+		TelemetrySinkDir:     "",
+		TelemetryMaxBytes:    2 * 1024 * 1024 * 1024, // 2 GiB
+		SkipApplicationJSON:  true,
+	}
+}
+
+func (c Config) IsMappedOnly() bool {
+	return strings.EqualFold(strings.TrimSpace(c.Mode), ModeMappedOnly)
+}
+
+func (c Config) EffectiveBatchSize() int {
+	if c.BatchSize <= 0 {
+		return 32
+	}
+	if c.BatchSize > 32 {
+		return 32
+	}
+	return c.BatchSize
+}
+
+func (c Config) EffectiveBatchLinger() time.Duration {
+	if c.BatchLinger <= 0 {
+		return 25 * time.Millisecond
+	}
+	return c.BatchLinger
+}
+
+func (c Config) EffectiveWorkers() int {
+	if c.Workers <= 0 {
+		return 2
+	}
+	if c.Workers > 16 {
+		return 16
+	}
+	return c.Workers
+}
+
+func (c Config) EffectiveRetryCapacity() int {
+	if c.RetryQueueCapacity <= 0 {
+		return 4096
+	}
+	return c.RetryQueueCapacity
+}
+
+func (c Config) EffectiveMaxRetries() int {
+	if c.MaxRetries <= 0 {
+		return 3
+	}
+	return c.MaxRetries
+}

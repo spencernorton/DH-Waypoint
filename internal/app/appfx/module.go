@@ -6,7 +6,9 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/attributioncmd"
 	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/classifiercmd"
 	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/configcmd"
+	"github.com/spencernorton/DH-Waypoint/internal/admission/admissionfx"
 	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/leancmd"
+	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/negcachecmd"
 	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/plugincmd"
 	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/processcmd"
 	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/refreshseedscmd"
@@ -35,6 +37,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/importer/importerfx"
 	"github.com/spencernorton/DH-Waypoint/internal/junkpurge/junkpurgefx"
 	"github.com/spencernorton/DH-Waypoint/internal/leanmode/leanmodefx"
+	"github.com/spencernorton/DH-Waypoint/internal/negcache/negcachefx"
 	"github.com/spencernorton/DH-Waypoint/internal/logging/loggingfx"
 	"github.com/spencernorton/DH-Waypoint/internal/metrics/queuemetrics"
 	"github.com/spencernorton/DH-Waypoint/internal/metrics/torrentmetrics"
@@ -91,6 +94,8 @@ func New() fx.Option {
 		verdictsfx.New(),
 		retentionfx.New(),
 		leanmodefx.New(),
+		negcachefx.New(),
+		admissionfx.New(),
 		seedsfx.New(),
 		fx.Module("telemetry", fx.Provide(telemetryhttp.New, telemetryprom.New)),
 		tmdbfx.New(),
@@ -127,6 +132,7 @@ func New() fx.Option {
 			attributioncmd.New,
 			classifiercmd.New,
 			configcmd.New,
+			negcachecmd.New,
 			refreshseedscmd.New,
 			reprocesscmd.New,
 			plugincmd.New,

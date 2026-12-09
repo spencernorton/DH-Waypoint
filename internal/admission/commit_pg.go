@@ -1,0 +1,281 @@
+package admission
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/spencernorton/DH-Waypoint/internal/anime"
+	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
+	"github.com/spencernorton/DH-Waypoint/internal/database/dhtms"
+	"github.com/spencernorton/DH-Waypoint/internal/database/filebundles"
+	"github.com/spencernorton/DH-Waypoint/internal/lazy"
+	"github.com/spencernorton/DH-Waypoint/internal/model"
+	"github.com/spencernorton/DH-Waypoint/internal/serving"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+// PGCommitter atomically commits a Stage 0->1->2 verified mapped release in one
+// PostgreSQL transaction, validates release_audio_v1 via PG's own trigger using
+// transaction-local GUC `dh_waypoint.direct_audio_receipt` (skipping 3 KB
+// processor_applications JSON bloat), and wakes dhtms_sync immediately.
+type PGCommitter struct {
+	dao                 lazy.Lazy[*dao.Query]
+	waker               *dhtms.SyncWaker
+	requireEnglishAudio bool
+	skipAppJSON         bool
+}
+
+func NewPGCommitter(
+	query lazy.Lazy[*dao.Query],
+	waker *dhtms.SyncWaker,
+	requireEnglishAudio bool,
+	skipAppJSON bool,
+) *PGCommitter {
+	return &PGCommitter{
+		dao:                 query,
+		waker:               waker,
+		requireEnglishAudio: requireEnglishAudio,
+		skipAppJSON:         skipAppJSON,
+	}
+}
+
+func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) error {
+	if rel.Mapped.Content.ID == "" || rel.Mapped.Content.Source == "" {
+		return errors.New("admission: refusing to commit unmapped release")
+	}
+	q, err := c.dao.Get()
+	if err != nil {
+		return err
+	}
+
+	tor := rel.Torrent
+	files := make([]*model.TorrentFile, 0, len(tor.Files))
+	for i := range tor.Files {
+		fc := tor.Files[i]
+		files = append(files, &fc)
+	}
+	tor.Files = nil
+	tor.Tags = nil
+	tor.Sources = nil
+	tor.Pieces = model.TorrentPieces{}
+
+	srcName := rel.Source
+	if srcName == "" {
+		srcName = "dht"
+	}
+	now := time.Now().UTC()
+	srcRow := model.TorrentsTorrentSource{
+		Source:      srcName,
+		InfoHash:    rel.Identity,
+		PublishedAt: sql.NullTime{Valid: true, Time: now},
+	}
+	if rel.Seeders != nil {
+		srcRow.Seeders = model.NewNullUint(*rel.Seeders)
+	}
+	if rel.Leechers != nil {
+		srcRow.Leechers = model.NewNullUint(*rel.Leechers)
+	}
+
+	content := rel.Mapped.Content
+	attrs := rel.Mapped.Attributes
+	tc := model.TorrentContent{
+		InfoHash:        rel.Identity,
+		ContentType:     model.NewNullContentType(content.Type),
+		ContentSource:   model.NewNullString(content.Source),
+		ContentID:       model.NewNullString(content.ID),
+		Languages:       attrs.Languages,
+		Episodes:        attrs.Episodes,
+		VideoResolution: attrs.VideoResolution,
+		VideoSource:     attrs.VideoSource,
+		VideoCodec:      attrs.VideoCodec,
+		Video3D:         attrs.Video3D,
+		VideoModifier:   attrs.VideoModifier,
+		ReleaseGroup:    attrs.ReleaseGroup,
+		PublishedAt:     now,
+		Size:            tor.Size,
+		FilesCount:      tor.FilesCount,
+		IsAnime:         deriveIsAnime(tor.Name, rel.ProcessorResult.Trace),
+		ReleaseDate:     attrs.Date,
+		Seeders:         srcRow.Seeders,
+		Leechers:        srcRow.Leechers,
+		Torrent:         tor,
+		Content:         content,
+	}
+	if rel.ProcessorResult.Proposal != nil && rel.ProcessorResult.Proposal.Language != nil {
+		ea := rel.ProcessorResult.Proposal.Language.EnglishAudio
+		if ea == "dub" || ea == "sub" || ea == "none" {
+			tc.EnglishAudio = model.NullEnglishAudio{Valid: true, EnglishAudio: model.EnglishAudio(ea)}
+			tc.EnglishAudioSource = model.NewNullString("processor")
+		}
+	}
+	tc.UpdateTsv()
+	tc.ID = tc.InferID()
+	tc.Torrent = model.Torrent{}
+	tc.Content = model.Content{}
+
+	identityJSON, err := json.Marshal(rel.ProcessorResult.Processor)
+	if err != nil {
+		return err
+	}
+	receiptJSON, err := json.Marshal(rel.ProcessorResult)
+	if err != nil {
+		return err
+	}
+
+	err = q.Transaction(func(tx *dao.Query) error {
+		baseDB := tx.WithContext(ctx).Torrent.UnderlyingDB()
+		newDB := func() *gorm.DB { return baseDB.Session(&gorm.Session{NewDB: true}) }
+
+		// 1. Upsert torrents row.
+		if err := tx.WithContext(ctx).Torrent.UnderlyingDB().Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "info_hash"}},
+			DoUpdates: append(clause.AssignmentColumns([]string{
+				"name", "size", "info_hash_v2", "files_status", "files_count", "updated_at",
+			}), clause.Assignment{
+				Column: clause.Column{Name: "private"},
+				Value:  clause.Expr{SQL: "torrents.private OR excluded.private"},
+			}),
+		}).Create(&tor).Error; err != nil {
+			return fmt.Errorf("commit torrents: %w", err)
+		}
+
+		// 2. Persist compact torrent_file_bundles (never legacy torrent_files).
+		if len(files) > 0 {
+			mode, merr := filebundles.WriteModeFromEnv()
+			if merr != nil {
+				return merr
+			}
+			if err := filebundles.PersistTorrentFiles(ctx, tx.WithContext(ctx).TorrentFile.UnderlyingDB(), mode, files); err != nil {
+				return fmt.Errorf("commit file bundles: %w", err)
+			}
+		}
+
+		// 3. Upsert canonical content row & attributes (if newly fetched from TMDB).
+		if content.CreatedAt.IsZero() {
+			contentCopy := content
+			contentCopy.UpdateTsv()
+			if err := newDB().Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "type"}, {Name: "source"}, {Name: "id"}},
+				DoNothing: true,
+			}).Omit(clause.Associations).Create(&contentCopy).Error; err != nil {
+				return fmt.Errorf("commit content: %w", err)
+			}
+			if len(content.Attributes) > 0 {
+				attrsCopy := make([]model.ContentAttribute, len(content.Attributes))
+				copy(attrsCopy, content.Attributes)
+				if err := newDB().Clauses(clause.OnConflict{
+					Columns:   []clause.Column{{Name: "content_type"}, {Name: "content_source"}, {Name: "content_id"}, {Name: "source"}, {Name: "key"}},
+					DoNothing: true,
+				}).Create(&attrsCopy).Error; err != nil {
+					return fmt.Errorf("commit content_attributes: %w", err)
+				}
+			}
+		}
+
+		// 4. Upsert mapped torrent_contents row (content_id IS NOT NULL guaranteed).
+		if err := newDB().Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "id"}},
+			UpdateAll: true,
+		}).Omit(clause.Associations).Create(&tc).Error; err != nil {
+			return fmt.Errorf("commit torrent_contents: %w", err)
+		}
+
+		// 5. Upsert torrents_torrent_sources row.
+		if err := newDB().Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "info_hash"}, {Name: "source"}},
+			DoNothing: true,
+		}).Create(&srcRow).Error; err != nil {
+			return fmt.Errorf("commit torrent_sources: %w", err)
+		}
+
+		// 6. Read final trigger-maintained source_revision after all source table inserts.
+		var sourceRev int64
+		if err := newDB().Raw(`SELECT revision FROM processor_publication_sources WHERE info_hash = ?`, rel.Identity).Scan(&sourceRev).Error; err != nil {
+			return fmt.Errorf("read publication source revision: %w", err)
+		}
+		if sourceRev <= 0 {
+			sourceRev = 1
+			if err := newDB().Exec(`INSERT INTO processor_publication_sources(info_hash, revision) VALUES (?, 1) ON CONFLICT(info_hash) DO NOTHING`, rel.Identity).Error; err != nil {
+				return fmt.Errorf("seed publication source revision: %w", err)
+			}
+		}
+
+		// 7. Pass exact processor receipt JSON via transaction-local GUC so PG's own
+		//    publication_record_audio_v1() trigger computes release_audio_v1 without
+		//    persisting 3 KB processor_applications rows.
+		if c.skipAppJSON {
+			if err := newDB().Exec(`SELECT set_config('dh_waypoint.direct_audio_receipt', ?, true)`, string(receiptJSON)).Error; err != nil {
+				return fmt.Errorf("set direct audio receipt: %w", err)
+			}
+		}
+
+		// 8. Insert bound processor_publication_reviews row and verify release_audio_v1.
+		var releaseAudio sql.NullString
+		row := newDB().Raw(`INSERT INTO processor_publication_reviews(
+			info_hash, processor_id, source_revision,
+			execution_generation, safety_generation, policy_generation, core_generation, mmgl_generation,
+			processor_identity, approved, reason, job_id, policy_contract
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, true, 'approved', ?, ?)
+		ON CONFLICT(info_hash, processor_id) DO UPDATE SET
+			source_revision = EXCLUDED.source_revision,
+			execution_generation = EXCLUDED.execution_generation,
+			safety_generation = EXCLUDED.safety_generation,
+			policy_generation = EXCLUDED.policy_generation,
+			core_generation = EXCLUDED.core_generation,
+			mmgl_generation = EXCLUDED.mmgl_generation,
+			processor_identity = EXCLUDED.processor_identity,
+			approved = true,
+			reason = 'approved',
+			job_id = EXCLUDED.job_id,
+			policy_contract = EXCLUDED.policy_contract,
+			evaluated_at = clock_timestamp()
+		RETURNING release_audio_v1`,
+			rel.Identity,
+			rel.Target.ID,
+			sourceRev,
+			rel.Target.ExecutionGeneration,
+			rel.Target.SafetyGeneration,
+			rel.Target.PolicyGeneration,
+			rel.Target.CoreGeneration,
+			rel.Target.MMGLGeneration,
+			string(identityJSON),
+			rel.ProcessorResult.JobID,
+			serving.PublicationReviewPolicy,
+		).Row()
+		if err := row.Scan(&releaseAudio); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("commit publication review: %w", err)
+		}
+
+		if c.requireEnglishAudio {
+			ra := releaseAudio.String
+			if ra != "english_main" && ra != "english_dub" {
+				// Roll back the entire transaction so unsearchable rows never land in PG!
+				return fmt.Errorf("%w: got %q", ErrReleaseAudioRejected, ra)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	c.waker.Wake()
+	return nil
+}
+
+func deriveIsAnime(name string, trace json.RawMessage) bool {
+	if len(trace) > 0 {
+		var tr struct {
+			Anime bool `json:"anime"`
+		}
+		if json.Unmarshal(trace, &tr) == nil && tr.Anime {
+			return true
+		}
+	}
+	return anime.Detect(name).IsKnownFansub()
+}
