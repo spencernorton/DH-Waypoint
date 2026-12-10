@@ -35,7 +35,7 @@ func (s search) TorrentContentByIdentifiers(ctx context.Context, refs []model.Co
 	// Exact-identity queries probe the content identity B-tree and episode_keys
 	// GIN indexes directly; leaving ParadeDB BM25 enabled lets ep_text |||
 	// hijack the plan into a full-catalog Tantivy scan on common episodes.
-	options = append(append([]query.Option(nil), options...), query.WithBM25Search(false), query.Where(torrentContentResolvedIdentifiersCriteria(ctx, refs)))
+	options = append(append([]query.Option{query.WithBM25Search(false)}, options...), query.Where(torrentContentResolvedIdentifiersCriteria(ctx, refs)))
 	if len(refs) == 0 {
 		return s.TorrentContent(ctx, options...)
 	}
