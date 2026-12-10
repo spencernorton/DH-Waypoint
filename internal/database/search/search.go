@@ -2,6 +2,8 @@ package search
 
 import (
 	"fmt"
+	"os"
+	"strings"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/leanmode"
@@ -26,6 +28,7 @@ type search struct {
 	adultPolicy     *serving.Policy
 	leanStore       *leanmode.Store
 	unlinkedTimeout time.Duration
+	skipUnlinked    *bool
 }
 
 type Params struct {
@@ -63,4 +66,18 @@ func New(params Params) Result {
 			}, nil
 		}),
 	}
+}
+
+// ResolveSkipUnlinked reports whether ADMISSION_MODE=mapped_only is active so
+// exact-identity searches skip the unlinked (content_id IS NULL) fallback scan
+// after completing the bounded mapped-content lookup.
+func ResolveSkipUnlinked() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("ADMISSION_MODE")), "mapped_only")
+}
+
+func (s search) shouldSkipUnlinked() bool {
+	if s.skipUnlinked != nil {
+		return *s.skipUnlinked
+	}
+	return ResolveSkipUnlinked()
 }

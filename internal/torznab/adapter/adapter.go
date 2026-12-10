@@ -314,10 +314,11 @@ func (a Adapter) Search(ctx context.Context, req torznab.SearchRequest) (torznab
 		}
 	}
 
-	if a.reranker != nil {
-		// Rerank operates in-place on the items slice; when an ID search
-		// returned both linked and unlinked rows, rank each tier separately
-		// so linked rows always remain ahead of unlinked title fallbacks.
+	if a.reranker != nil && !isChronologicalRSS(req, identifiers) {
+		// Rerank operates in-place on the items slice; skip chronological RSS
+		// feeds so pubDate order stays monotonic for *arr watermarks. When an ID
+		// search returned both linked and unlinked rows, rank each tier
+		// separately so linked rows remain ahead of unlinked title fallbacks.
 		searchResult.Items = rerankPreservingLinkedFirst(ctx, a.reranker, searchResult.Items, resolveWithUnlinked)
 	}
 
@@ -506,6 +507,18 @@ func hashKey(infoHash []byte) string {
 		out[2*i+1] = hexAlphabet[b&0x0f]
 	}
 	return string(out)
+}
+
+// isChronologicalRSS reports whether req is a chronological RSS feed poll
+// (no identifiers, no search text, and no season/episode/air-date scope).
+// RSS feeds must stay strictly ordered by publication time so *arr watermark
+// pagination never skips releases.
+func isChronologicalRSS(req torznab.SearchRequest, identifiers []model.ContentRef) bool {
+	return len(identifiers) == 0 &&
+		effectiveSearchQuery(req) == "" &&
+		!req.Season.Valid &&
+		!req.Episode.Valid &&
+		!req.AirDate.IsValid()
 }
 
 func rerankPreservingLinkedFirst(

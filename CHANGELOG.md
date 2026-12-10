@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Prevent ParadeDB `ep_text` BM25 planner cliff on exact-identity Torznab TV searches (`internal/database/search/search_torrent_content.go`, `internal/database/search/search_torrent_content_unlinked.go`, `internal/database/query/criteria.go`).** Disables ParadeDB BM25 routing on exact-identity linked queries so PostgreSQL uses the content-identity B-tree and `torrent_contents_episode_keys` GIN indexes instead of scanning full-catalog `ep_text` segments on common episodes, fixes single-child `And(Or(...))` parenthesization in `whereExpression()`, and skips the `content_id IS NULL` unlinked fallback scan when `ADMISSION_MODE=mapped_only` while retaining the bounded mapped-content lookup.
+- **Preserve strict chronological ordering on Torznab RSS feeds (`internal/torznab/adapter/dhtms.go`, `internal/torznab/adapter/adapter.go`).** Skips outcome-prior reranking on chronological empty-query RSS polls (no identifiers, text query, season/episode, or air-date filters) so `pubDate` order remains monotonic for *arr RSS watermarks and re-enables direct `dh-tmsd` RSS offset delegation when no post-SQL filters shrink the page.
+
 ## 7.0.0 — 2026-12-09
 
 Opt-in realtime pre-database mapped-only admission pipeline (`ADMISSION_MODE=mapped_only`), bounded mmap negative infohash cache (`internal/negcache`), batched processor contract (`POST /v1/process_batch`), dual-extraction catalog mapping with anti-false-attach guards, zero-bloat direct audio receipt proof (`migrations/00107_admission_direct_release_audio.sql`), and instant `dh-tmsd` L0 sync wakeups.

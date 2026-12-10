@@ -173,7 +173,7 @@ func whereExpression(db *gorm.DB) interface{} {
 	db = db.Session(&gorm.Session{DryRun: true, Initialized: true})
 	db.Find(&[]interface{}{})
 	expr := db.Statement.Clauses["WHERE"].Expression
-	if where, ok := expr.(clause.Where); ok && len(where.Exprs) > 1 {
+	if where, ok := expr.(clause.Where); ok && len(where.Exprs) > 0 {
 		return clause.And(where.Exprs...)
 	}
 	return expr

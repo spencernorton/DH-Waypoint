@@ -83,6 +83,7 @@ func (s search) TorrentContentByIdentifiersWithUnlinked(
 
 		linkedOpts := append(
 			append([]query.Option(nil), options...),
+			query.WithBM25Search(false),
 			query.Where(linkedCriteria),
 			query.Limit(limit),
 			query.Offset(offset),
@@ -93,7 +94,7 @@ func (s search) TorrentContentByIdentifiersWithUnlinked(
 		}
 		result = linked
 
-		if limit == 0 || uint(len(linked.Items)) >= limit || !exactKeys || len(keys) == 0 {
+		if s.shouldSkipUnlinked() || limit == 0 || uint(len(linked.Items)) >= limit || !exactKeys || len(keys) == 0 {
 			return nil
 		}
 
