@@ -79,6 +79,12 @@ type Config struct {
 
 	// MaxOffset caps deep pagination offsets on /torznab requests. Default 10000.
 	MaxOffset uint `yaml:"max_offset"`
+
+	// MagnetTrackers is an optional comma-separated list of public tracker
+	// announce URLs appended as &tr= hints to Torznab magnet links for
+	// verified-public (private=false) torrents only. Private torrents never
+	// receive public tracker hints. Set via env TORZNAB_MAGNET_TRACKERS.
+	MagnetTrackers []string `yaml:"magnet_trackers"`
 }
 
 // NamedAPIKey is a parsed entry from Config.APIKeys.
