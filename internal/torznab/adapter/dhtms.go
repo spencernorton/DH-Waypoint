@@ -60,8 +60,9 @@ func (a Adapter) trySearchDHTMS(
 	tier := dhtms.TierForPolicy(a.servingPolicy)
 	isIDQuery := len(identifiers) > 0
 	hasTextQuery := effectiveSearchQuery(req) != ""
-	canDelegateRSSOffset := !isIDQuery && !hasTextQuery &&
-		!req.Year.Valid && a.liveness == nil && a.verdicts == nil && a.freshness.IsZero() && a.reranker == nil
+	isRSS := isChronologicalRSS(req, identifiers)
+	canDelegateRSSOffset := isRSS &&
+		!req.Year.Valid && a.liveness == nil && a.verdicts == nil && a.freshness.IsZero()
 	// Bypass to PostgreSQL whenever the requested window exceeds dh-tmsd's 500-row
 	// cap so deep pages never silently truncate.
 	if canDelegateRSSOffset {
@@ -222,7 +223,7 @@ func (a Adapter) trySearchDHTMS(
 
 	default:
 		rssOffset := 0
-		if !req.Year.Valid && a.liveness == nil && a.verdicts == nil && a.freshness.IsZero() && a.reranker == nil {
+		if canDelegateRSSOffset {
 			// Safe to delegate offset directly when no local post-filter or reranker shrinks/reorders items.
 			rssOffset = int(offset)
 			delegatedOffset = true
@@ -277,7 +278,7 @@ func (a Adapter) trySearchDHTMS(
 	if !a.freshness.IsZero() {
 		res = a.applyFreshnessFilter(res)
 	}
-	if a.reranker != nil {
+	if a.reranker != nil && !isRSS {
 		res.Items = rerankPreservingLinkedFirst(ctx, a.reranker, res.Items, isIDQuery)
 	}
 

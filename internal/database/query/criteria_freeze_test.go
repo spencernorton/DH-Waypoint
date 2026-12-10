@@ -67,3 +67,29 @@ func TestOrCriteriaParenthesizedInOuterWhere(t *testing.T) {
 
 	require.Contains(t, sql, "torrents.private = $1 AND (torrents.size > $2 OR torrents.size < $3)")
 }
+
+func TestNestedAndOrCriteriaParenthesizedInOuterWhere(t *testing.T) {
+	db := newDryRunDB(t).Model(&model.Torrent{})
+	q := dao.Use(db)
+	ctx := dbContext{q: q, tableName: "torrents"}
+
+	nested := And(
+		DBCriteria{SQL: "torrents.private = ?", Args: []interface{}{false}},
+		And(
+			Or(
+				DBCriteria{SQL: "torrents.size > ?", Args: []interface{}{100}},
+				DBCriteria{SQL: "torrents.size < ?", Args: []interface{}{20}},
+				DBCriteria{SQL: "torrents.size = ?", Args: []interface{}{50}},
+			),
+		),
+	)
+	raw, err := nested.Raw(ctx)
+	require.NoError(t, err)
+
+	sql := db.Session(&gorm.Session{DryRun: true, NewDB: true}).
+		Model(&model.Torrent{}).
+		Where(raw.Query, raw.Args...).
+		Find(&[]model.Torrent{}).Statement.SQL.String()
+	t.Log("Generated SQL:", sql)
+	require.Contains(t, sql, "torrents.private = $1 AND (torrents.size > $2 OR torrents.size < $3 OR torrents.size = $4)")
+}
