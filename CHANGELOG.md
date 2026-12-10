@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 7.1.0 — 2026-12-09
+
+### Added
+
+- **Opt-in verified-public magnet tracker hints (`TORZNAB_MAGNET_TRACKERS`, `internal/torznab/config.go`, `internal/torznab/adapter/search_result.go`).** Appends configured public tracker announce URLs (`&tr=...`) to emitted Torznab `magneturl` attributes and enclosure URLs strictly for verified-public (`private = false`) torrents so BitTorrent clients bootstrap peers without relying solely on DHT cold-starts or client-wide tracker injection that could leak onto private torrents. Private torrents (`private = true`) never receive public tracker hints.
 
 ### Fixed
 

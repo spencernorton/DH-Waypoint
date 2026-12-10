@@ -2,6 +2,8 @@ package adapter
 
 import (
 	"context"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/spencernorton/DH-Waypoint/internal/database/dhtms"
@@ -169,6 +171,44 @@ func (a Adapter) WithVerdicts(filter VerdictsFilter, live bool, metrics Verdicts
 	return a
 }
 
+// WithMagnetTrackers configures optional public tracker announce URLs appended
+// as &tr= hints to emitted Torznab magnet links for verified-public torrents
+// (Torrent.Private == false). Invalid schemes, empty entries, userinfo-bearing
+// URLs, and duplicates are dropped.
+func (a Adapter) WithMagnetTrackers(trackers []string) Adapter {
+	a.magnetTrackers = sanitizePublicMagnetTrackers(trackers)
+	return a
+}
+
+func sanitizePublicMagnetTrackers(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		tr := strings.TrimSpace(entry)
+		if tr == "" {
+			continue
+		}
+		u, err := url.Parse(tr)
+		if err != nil || u.Host == "" || u.User != nil {
+			continue
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "udp", "http", "https":
+		default:
+			continue
+		}
+		if _, dup := seen[tr]; dup {
+			continue
+		}
+		seen[tr] = struct{}{}
+		out = append(out, tr)
+	}
+	return out
+}
+
 type Adapter struct {
 	search          search.Search
 	liveness        LivenessFilter
@@ -182,6 +222,7 @@ type Adapter struct {
 	servingPolicy   *serving.Policy
 	dhtmsMetrics    *dhtms.Metrics
 	leanStore       *leanmode.Store
+	magnetTrackers  []string
 	// now is injected for deterministic staleness tests; production
 	// callers use the zero value, which falls back to time.Now.
 	now func() time.Time
@@ -215,7 +256,7 @@ func (a Adapter) Search(ctx context.Context, req torznab.SearchRequest) (torznab
 	limit, baseOffset := requestPagination(req)
 	if a.canServeFromDHTMS(req) {
 		if res, ok := a.trySearchDHTMS(ctx, req, identifiers, limit, baseOffset); ok {
-			return torrentContentResultToTorznabResult(req, res, a.freshness.AuthoritativeZeroOnly), nil
+			return torrentContentResultToTorznabResult(req, res, a.freshness.AuthoritativeZeroOnly, a.magnetTrackers), nil
 		}
 	}
 	// A chronological RSS page can use the published_at index and check
@@ -322,7 +363,7 @@ func (a Adapter) Search(ctx context.Context, req torznab.SearchRequest) (torznab
 		searchResult.Items = rerankPreservingLinkedFirst(ctx, a.reranker, searchResult.Items, resolveWithUnlinked)
 	}
 
-	return torrentContentResultToTorznabResult(req, searchResult, a.freshness.AuthoritativeZeroOnly), nil
+	return torrentContentResultToTorznabResult(req, searchResult, a.freshness.AuthoritativeZeroOnly, a.magnetTrackers), nil
 }
 
 // applyFreshnessFilter drops dead-confidence items: every-source

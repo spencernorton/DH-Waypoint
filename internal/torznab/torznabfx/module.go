@@ -78,6 +78,8 @@ func New() fx.Option {
 						deps.ServingPolicy,
 						deps.DHTMSMetrics,
 						deps.LeanStore,
+					).WithMagnetTrackers(
+						deps.TorznabConfig.MagnetTrackers,
 					), nil
 				})
 			},

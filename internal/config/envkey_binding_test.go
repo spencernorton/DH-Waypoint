@@ -8,6 +8,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/eventprune"
 	"github.com/spencernorton/DH-Waypoint/internal/evidence"
 	"github.com/spencernorton/DH-Waypoint/internal/seeds"
+	"github.com/spencernorton/DH-Waypoint/internal/torznab"
 	"testing"
 	"time"
 )
@@ -199,4 +200,20 @@ func resolveSectionFromEnv(t *testing.T, sectionKey string, defaultValue interfa
 		t.Fatalf("resolveRootNode(%q): %v", sectionKey, err)
 	}
 	return node.Value
+}
+
+func TestEnvBinding_TorznabMagnetTrackers(t *testing.T) {
+	env := map[string]string{
+		"TORZNAB_MAGNET_TRACKERS": "udp://a.example:1337/announce,udp://b.example:6969/announce",
+	}
+	resolved := resolveSectionFromEnv(t, "torznab", torznab.NewDefaultConfig(), env)
+	cfg, ok := resolved.(torznab.Config)
+	if !ok {
+		t.Fatalf("resolved value is %T, want torznab.Config", resolved)
+	}
+	if len(cfg.MagnetTrackers) != 2 ||
+		cfg.MagnetTrackers[0] != "udp://a.example:1337/announce" ||
+		cfg.MagnetTrackers[1] != "udp://b.example:6969/announce" {
+		t.Fatalf("TORZNAB_MAGNET_TRACKERS did not bind: MagnetTrackers=%v", cfg.MagnetTrackers)
+	}
 }

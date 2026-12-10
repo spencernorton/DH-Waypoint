@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -14,10 +15,15 @@ func torrentContentResultToTorznabResult(
 	req torznab.SearchRequest,
 	res search.TorrentContentResult,
 	authoritativeZeroOnly bool,
+	publicTrackers ...[]string,
 ) torznab.SearchResult {
+	var trackers []string
+	if len(publicTrackers) > 0 {
+		trackers = publicTrackers[0]
+	}
 	entries := make([]torznab.SearchResultItem, 0, len(res.Items))
 	for _, item := range res.Items {
-		entries = append(entries, torrentContentResultItemToTorznabResultItem(item, authoritativeZeroOnly))
+		entries = append(entries, torrentContentResultItemToTorznabResultItem(item, authoritativeZeroOnly, trackers...))
 	}
 
 	total := res.TotalCount
@@ -40,7 +46,21 @@ func torrentContentResultToTorznabResult(
 	}
 }
 
-func torrentContentResultItemToTorznabResultItem(item search.TorrentContentResultItem, authoritativeZeroOnly bool) torznab.SearchResultItem {
+func magnetURIForItem(t model.Torrent, publicTrackers []string) string {
+	base := t.MagnetURI()
+	if t.Private || len(publicTrackers) == 0 {
+		return base
+	}
+	var sb strings.Builder
+	sb.WriteString(base)
+	for _, tr := range publicTrackers {
+		sb.WriteString("&tr=")
+		sb.WriteString(url.QueryEscape(tr))
+	}
+	return sb.String()
+}
+
+func torrentContentResultItemToTorznabResultItem(item search.TorrentContentResultItem, authoritativeZeroOnly bool, publicTrackers ...string) torznab.SearchResultItem {
 	category := "Unknown"
 	if item.ContentType.Valid {
 		category = item.ContentType.ContentType.Label()
@@ -95,7 +115,7 @@ func torrentContentResultItemToTorznabResultItem(item search.TorrentContentResul
 		},
 		{
 			AttrName:  torznab.AttrMagnetURL,
-			AttrValue: item.Torrent.MagnetURI(),
+			AttrValue: magnetURIForItem(item.Torrent, publicTrackers),
 		},
 		{
 			AttrName:  torznab.AttrCategory,
@@ -308,7 +328,7 @@ func torrentContentResultItemToTorznabResultItem(item search.TorrentContentResul
 		GUID:     item.InfoHash.String(),
 		PubDate:  torznab.RSSDate(item.PublishedAt),
 		Enclosure: torznab.SearchResultItemEnclosure{
-			URL:    item.Torrent.MagnetURI(),
+			URL:    magnetURIForItem(item.Torrent, publicTrackers),
 			Type:   "application/x-bittorrent;x-scheme-handler/magnet",
 			Length: strconv.FormatUint(uint64(item.Torrent.Size), 10),
 		},
