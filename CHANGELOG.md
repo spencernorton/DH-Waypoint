@@ -1,5 +1,11 @@
 # Changelog
 
+## 7.1.1 — 2026-12-09
+
+### Fixed
+
+- **Prepend `query.WithBM25Search(false)` ahead of caller `Where(...)` options on exact-identity searches (`internal/database/search/search_torrent_content.go`, `internal/database/search/search_torrent_content_unlinked.go`).** `query.Where(...)` evaluates `Criteria.Raw(b)` eagerly during left-to-right option folding, so appending `WithBM25Search(false)` after caller options allowed `TorrentContentEpisodesCriteria` to still observe `BM25Enabled() == true` and emit `torrent_contents.ep_text |||`. Prepending `WithBM25Search(false)` overrides the prefix option before any caller episode predicate is evaluated.
+
 ## 7.1.0 — 2026-12-09
 
 ### Added

@@ -82,8 +82,7 @@ func (s search) TorrentContentByIdentifiersWithUnlinked(
 		}
 
 		linkedOpts := append(
-			append([]query.Option(nil), options...),
-			query.WithBM25Search(false),
+			append([]query.Option{query.WithBM25Search(false)}, options...),
 			query.Where(linkedCriteria),
 			query.Limit(limit),
 			query.Offset(offset),
