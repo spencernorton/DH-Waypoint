@@ -10,6 +10,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/classifier"
 	"github.com/spencernorton/DH-Waypoint/internal/config/configfx"
 	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
+	"github.com/spencernorton/DH-Waypoint/internal/curation"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dhtms"
 	"github.com/spencernorton/DH-Waypoint/internal/database/search"
@@ -33,6 +34,7 @@ type pipelineParams struct {
 	CsamBlocklist    csamblocklist.Manager
 	BanningChecker   banning.Checker `name:"metainfo_banning_checker"`
 	NamePolicy       *namepolicy.Policy `optional:"true"`
+	Curation         *curation.Store    `optional:"true"`
 	NegCache         *negcache.Store    `optional:"true"`
 	ProcessorStore   *processors.Store  `optional:"true"`
 	Search           lazy.Lazy[search.Search]
@@ -89,6 +91,7 @@ func New() fx.Option {
 					CsamBlocklist:       p.CsamBlocklist,
 					BanningChecker:      p.BanningChecker,
 					NamePolicy:          p.NamePolicy,
+					Curation:            p.Curation,
 					NegCache:            p.NegCache,
 					Processor:           procCaller,
 					Mapper:              mapper,

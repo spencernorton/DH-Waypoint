@@ -1,5 +1,19 @@
 # Changelog
 
+## 7.2.0 — 2026-12-11
+
+### Added
+
+- **Live-tunable catalog curation policy engine and admin API (`internal/curation/`, `internal/curation/curationfx/`).** Persists a validated, hot-reloaded `curation_policy_v1` JSON document in `key_values` (zero schema migration; schema remains 107) and mounts admin-scoped HTTP endpoints under `/api/curation/v1` (`GET/PUT /policy`, `POST /preview`, `POST /sweep`). Operators can tune foreign-language / English-dub policy (`require_dub_evidence`, `english_original_only`, `allow_all`), Western bare-`DUBBED` handling, dub-evidence regexes, foreign dub-group denylists, non-Latin script filtering with English-dub anime carve-out, TMDB adult exclusion, `max_adult_p` and low-vote `low_vote_max_adult_p` ceilings, softcore title and low-vote overview patterns, and per-title `allowed_tmdb_ids` / `blocked_tmdb_ids` overrides without restarting or re-scoring the external classifier.
+- **Reversible retroactive curation sweep (`POST /api/curation/v1/preview`, `POST /api/curation/v1/sweep`).** Dry-run preview and scoped sweep evaluate existing catalogue rows against the active or candidate policy and hide violating rows via reversible `curation:*` entries in `processor_publication_holds` (never overwriting safety or operator holds), with optional `restore_passing` to release previously curation-held rows when a policy is relaxed, waking `dh-tmsd` sync immediately.
+- **TMDB spoken-language attribute persistence (`internal/tmdb/transformers.go`).** Persists `spoken_language:<iso>` attributes from TMDB movie `spoken_languages` and TV `languages` responses for optional spoken-English fallback tuning.
+
+### Fixed
+
+- **Enforce post-mapping original-language, English-dub, and adult/softcore curation across mapped-only admission (`internal/admission/stage0.go`, `internal/admission/pipeline.go`, `internal/classifier/admission_lookup.go`).** Defaults live TMDB admission searches to `IncludeAdult: false` (tunable via `tmdb_exclude_adult_search`), applies pre-map explicit adult/hentai, foreign dub-group, and non-Latin script checks in Stage 0, applies `max_adult_p` in Stage 1, and evaluates TMDB `original_language`, English-dub evidence, `adult`, softcore title/low-vote overview, and per-title overrides in Stage 2 before commit.
+- **Populate `torrent_contents.languages` and `english_audio` on mapped-only commits (`internal/admission/commit_pg.go`).** Preserves `content.original_language` (plus `en` and `english_audio = 'dub'` when a foreign work is admitted via English-dub evidence) instead of leaving `torrent_contents.languages` empty.
+- **Upgrade build toolchain to Go 1.26.12 and `golang.org/x/net` v0.64.0.** Resolves stdlib and `x/net` advisories `GO-2026-7052`, `GO-2026-7051`, `GO-2026-7039`, and `GO-2026-7037`.
+
 ## 7.1.1 — 2026-12-09
 
 ### Fixed
