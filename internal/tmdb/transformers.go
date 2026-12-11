@@ -20,6 +20,7 @@ const (
 	maxSeasonEpisodeAttributes  = 64
 	AttrKeyNumberOfSeasons      = "number_of_seasons"
 	AttrKeySeasonEpisodesPrefix = "season_episodes:"
+	AttrKeySpokenLanguagePrefix = "spoken_language:"
 )
 
 // normalizeAltTitleKey collapses whitespace and case so the same title spelled
@@ -157,6 +158,7 @@ func MovieDetailsToMovieModel(details MovieDetailsResponse) (movie model.Content
 		details.AlternativeTitles.Titles,
 		details.Translations.Translations,
 	)...)
+	attributes = append(attributes, spokenLanguageAttributes(details.SpokenLanguages)...)
 
 	releaseYear := releaseDate.Year
 
@@ -294,6 +296,7 @@ func TvShowDetailsToTvShowModel(details TvDetailsResponse) (movie model.Content,
 		details.AlternativeTitles.Results,
 		details.Translations.Translations,
 	)...)
+	attributes = append(attributes, spokenLanguageCodeAttributes(details.Languages)...)
 
 	return model.Content{
 		Type:             model.ContentTypeTvShow,
@@ -314,6 +317,42 @@ func TvShowDetailsToTvShowModel(details TvDetailsResponse) (movie model.Content,
 		Collections: collections,
 		Attributes:  attributes,
 	}, nil
+}
+
+func spokenLanguageAttributes(langs []struct {
+	Iso639_1 string `json:"iso_639_1"`
+	Name     string `json:"name"`
+}) []model.ContentAttribute {
+	codes := make([]string, 0, len(langs))
+	for _, l := range langs {
+		codes = append(codes, l.Iso639_1)
+	}
+	return spokenLanguageCodeAttributes(codes)
+}
+
+func spokenLanguageCodeAttributes(codes []string) []model.ContentAttribute {
+	if len(codes) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(codes))
+	attrs := make([]model.ContentAttribute, 0, len(codes))
+	for _, raw := range codes {
+		code := strings.ToLower(strings.TrimSpace(raw))
+		if len(code) < 2 || len(code) > 5 {
+			continue
+		}
+		if _, dup := seen[code]; dup {
+			continue
+		}
+		seen[code] = struct{}{}
+		attrs = append(attrs, model.ContentAttribute{
+			Source: model.SourceTmdb,
+			Key:    AttrKeySpokenLanguagePrefix + code,
+			Value:  code,
+		})
+	}
+	sort.Slice(attrs, func(i, j int) bool { return attrs[i].Key < attrs[j].Key })
+	return attrs
 }
 
 func ExternalSource(ref model.ContentRef) (externalSource string, externalID string, err error) {

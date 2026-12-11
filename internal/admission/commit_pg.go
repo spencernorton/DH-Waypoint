@@ -83,12 +83,24 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 
 	content := rel.Mapped.Content
 	attrs := rel.Mapped.Attributes
+	langs := make(model.Languages, len(attrs.Languages)+2)
+	for lang := range attrs.Languages {
+		langs[lang] = struct{}{}
+	}
+	if content.OriginalLanguage.Valid {
+		langs[content.OriginalLanguage.Language] = struct{}{}
+	}
+	if rel.EnglishDub {
+		if en := model.ParseLanguage("en"); en.Valid {
+			langs[en.Language] = struct{}{}
+		}
+	}
 	tc := model.TorrentContent{
 		InfoHash:        rel.Identity,
 		ContentType:     model.NewNullContentType(content.Type),
 		ContentSource:   model.NewNullString(content.Source),
 		ContentID:       model.NewNullString(content.ID),
-		Languages:       attrs.Languages,
+		Languages:       langs,
 		Episodes:        attrs.Episodes,
 		VideoResolution: attrs.VideoResolution,
 		VideoSource:     attrs.VideoSource,
@@ -112,6 +124,10 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 			tc.EnglishAudio = model.NullEnglishAudio{Valid: true, EnglishAudio: model.EnglishAudio(ea)}
 			tc.EnglishAudioSource = model.NewNullString(model.EnglishAudioSourceLLM)
 		}
+	}
+	if rel.EnglishDub && !tc.EnglishAudio.Valid {
+		tc.EnglishAudio = model.NullEnglishAudio{Valid: true, EnglishAudio: model.EnglishAudioDub}
+		tc.EnglishAudioSource = model.NewNullString(model.EnglishAudioSourceName)
 	}
 	tc.UpdateTsv()
 	tc.ID = tc.InferID()

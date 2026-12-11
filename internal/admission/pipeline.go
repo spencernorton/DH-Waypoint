@@ -11,8 +11,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/spencernorton/DH-Waypoint/internal/classifier"
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/classification"
 	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
+	"github.com/spencernorton/DH-Waypoint/internal/curation"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
 	"github.com/spencernorton/DH-Waypoint/internal/negcache"
@@ -20,6 +22,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo/banning"
+	"github.com/spencernorton/DH-Waypoint/internal/tmdb"
 	v1 "github.com/spencernorton/DH-Waypoint/processorapi/v1"
 	"go.uber.org/zap"
 )
@@ -72,6 +75,7 @@ type AdmittedRelease struct {
 	Source          string
 	Seeders         *uint
 	Leechers        *uint
+	EnglishDub      bool
 }
 
 // AdmitCommitter persists a single verified mapped release in one PG transaction.
@@ -98,6 +102,7 @@ type Pipeline struct {
 	csam                csamblocklist.Manager
 	banning             banning.Checker
 	namePolicy          *namepolicy.Policy
+	curation            *curation.Store
 	negCache            *negcache.Store
 	processor           ProcessorCaller
 	mapper              CatalogMapper
@@ -123,6 +128,7 @@ type PipelineParams struct {
 	CsamBlocklist       csamblocklist.Manager
 	BanningChecker      banning.Checker
 	NamePolicy          *namepolicy.Policy
+	Curation            *curation.Store
 	NegCache            *negcache.Store
 	Processor           ProcessorCaller
 	Mapper              CatalogMapper
@@ -154,6 +160,7 @@ func NewPipeline(p PipelineParams) *Pipeline {
 		csam:                p.CsamBlocklist,
 		banning:             p.BanningChecker,
 		namePolicy:          p.NamePolicy,
+		curation:            p.Curation,
 		negCache:            p.NegCache,
 		processor:           p.Processor,
 		mapper:              p.Mapper,
@@ -225,11 +232,11 @@ func (p *Pipeline) Submit(ctx context.Context, item IngestItem) bool {
 	}
 	identity := item.Validated.Identities.Canonical()
 	t0 := time.Now()
-	s0 := EvaluateStage0(item.Validated, p.csam, p.banning, p.namePolicy, p.cfg.AllowedMediaFamilies)
+	s0 := EvaluateStage0WithCuration(item.Validated, p.csam, p.banning, p.namePolicy, p.cfg.AllowedMediaFamilies, p.activeCuration())
 	p.metrics.ObserveLatency("stage0", time.Since(t0))
 	if !s0.Allowed {
 		p.metrics.ObserveStage("stage0", "drop", s0.Detail)
-		p.negCache.Put(identity, s0.Reason, 0, time.Now())
+		p.negCache.Put(identity, s0.Reason, p.negCacheTTL(s0.Reason), time.Now())
 		if !s0.PrivacyExcluded {
 			p.tap.Emit(TelemetryRecord{
 				Stage:      "stage0",
@@ -410,10 +417,10 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 			continue
 		}
 		identity := it.Validated.Identities.Canonical()
-		s0 := EvaluateStage0(it.Validated, p.csam, p.banning, p.namePolicy, p.cfg.AllowedMediaFamilies)
+		s0 := EvaluateStage0WithCuration(it.Validated, p.csam, p.banning, p.namePolicy, p.cfg.AllowedMediaFamilies, p.activeCuration())
 		if !s0.Allowed {
 			p.metrics.ObserveStage("stage0", "drop", s0.Detail)
-			p.negCache.Put(identity, s0.Reason, 0, now)
+			p.negCache.Put(identity, s0.Reason, p.negCacheTTL(s0.Reason), now)
 			if !s0.PrivacyExcluded {
 				p.tap.Emit(TelemetryRecord{
 					Stage:      "stage0",
@@ -498,9 +505,17 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 
 		res := bo.Result
 		ct, engConfirmed, rejReason, rejDetail := evaluateStage1Decision(res, p.requireEnglishAudio)
+		adultP := curation.ParseAdultPFromTrace(res.Trace)
+		curPolicy := p.activeCuration()
+		if rejReason == negcache.ReasonNone && curPolicy != nil {
+			if dec := curPolicy.EvaluateStage1Adult(adultP); !dec.Allowed {
+				rejReason = dec.NegCache
+				rejDetail = "curation_" + dec.Reason
+			}
+		}
 		if rejReason != negcache.ReasonNone {
 			p.metrics.ObserveStage("stage1", "drop", rejDetail)
-			p.negCache.Put(c.identity, rejReason, 0, time.Now())
+			p.negCache.Put(c.identity, rejReason, p.negCacheTTL(rejReason), time.Now())
 			p.tap.Emit(TelemetryRecord{
 				Stage:       "stage1",
 				Outcome:     "drop",
@@ -523,7 +538,11 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 			outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: true, Stage: "stage2", Detail: "mapper_unconfigured"}
 			continue
 		}
-		mapped, merr := p.mapper.Map(ctx, MapCandidate{
+		mapCtx := ctx
+		if curPolicy != nil {
+			mapCtx = classifier.WithSearchIncludeAdult(ctx, !curPolicy.Policy.TMDBExcludeAdultSearch)
+		}
+		mapped, merr := p.mapper.Map(mapCtx, MapCandidate{
 			Torrent:          c.torrent,
 			ContentType:      ct,
 			ProcessorResult:  res,
@@ -559,6 +578,34 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 			outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage2", Reason: negcache.ReasonUnmapped, Detail: "empty_content_id"}
 			continue
 		}
+
+		// Stage 2b: Post-map curation policy (original language / English dub /
+		// TMDB adult / softcore / per-title overrides).
+		englishDub := false
+		if curPolicy != nil {
+			dec := curPolicy.EvaluatePostMap(buildPostMapInput(c.torrent, mapped, adultP))
+			if !dec.Allowed {
+				detail := "curation_" + dec.Reason
+				p.metrics.ObserveStage("stage2", "drop", detail)
+				p.negCache.Put(c.identity, dec.NegCache, p.negCacheTTL(dec.NegCache), time.Now())
+				p.tap.Emit(TelemetryRecord{
+					Stage:        "stage2",
+					Outcome:      "drop",
+					Reason:       detail,
+					InfoHash:     c.identity.String(),
+					Name:         c.torrent.Name,
+					Size:         c.s0.TotalSize,
+					FilesCount:   c.s0.FilesCount,
+					PrimaryExt:   c.s0.PrimaryExt,
+					ContentType:  string(mapped.Content.Type),
+					MappedSource: mapped.Content.Source,
+					MappedID:     mapped.Content.ID,
+				})
+				outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage2", Reason: dec.NegCache, Detail: detail}
+				continue
+			}
+			englishDub = dec.EnglishDub
+		}
 		p.metrics.ObserveStage("stage2", "pass", mapped.Strategy)
 
 		// Stage 3: Single-transaction PG commit + immediate DH-TMS wake.
@@ -581,6 +628,7 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 			Source:          src,
 			Seeders:         c.item.Seeders,
 			Leechers:        c.item.Leechers,
+			EnglishDub:      englishDub,
 		})
 		p.metrics.ObserveLatency("stage3", time.Since(t3))
 		if err != nil {
@@ -755,6 +803,57 @@ func buildStage1Job(identity protocol.InfoHash, tor model.Torrent, target Proces
 				MatchingOutcome:   "not_attempted",
 			},
 		},
+	}
+}
+
+func (p *Pipeline) activeCuration() *curation.CompiledPolicy {
+	if p == nil || p.curation == nil {
+		return nil
+	}
+	return p.curation.Current()
+}
+
+func (p *Pipeline) negCacheTTL(reason negcache.Reason) time.Duration {
+	if reason == negcache.ReasonNonEnglish {
+		if cp := p.activeCuration(); cp != nil && cp.Policy.NonEnglishNegcacheTTLHours > 0 {
+			return time.Duration(cp.Policy.NonEnglishNegcacheTTLHours) * time.Hour
+		}
+	}
+	return 0
+}
+
+func buildPostMapInput(tor model.Torrent, mapped MappedResult, adultP *float64) curation.PostMapInput {
+	filePaths := make([]string, 0, len(tor.Files))
+	for _, f := range tor.Files {
+		if f.Path != "" {
+			filePaths = append(filePaths, f.Path)
+		}
+	}
+	var spoken []string
+	for _, a := range mapped.Content.Attributes {
+		if strings.HasPrefix(a.Key, tmdb.AttrKeySpokenLanguagePrefix) && a.Value != "" {
+			spoken = append(spoken, a.Value)
+		}
+	}
+	origLang := ""
+	if mapped.Content.OriginalLanguage.Valid {
+		origLang = mapped.Content.OriginalLanguage.Language.ID()
+	}
+	return curation.PostMapInput{
+		ReleaseName:      tor.Name,
+		FilePaths:        filePaths,
+		ParsedTitle:      mapped.Attributes.BaseTitle.String,
+		ContentType:      mapped.Content.Type,
+		ContentSource:    mapped.Content.Source,
+		ContentID:        mapped.Content.ID,
+		Title:            mapped.Content.Title,
+		OriginalTitle:    mapped.Content.OriginalTitle.String,
+		OriginalLanguage: origLang,
+		Adult:            mapped.Content.Adult.Valid && mapped.Content.Adult.Bool,
+		VoteCount:        int(mapped.Content.VoteCount.Uint),
+		Overview:         mapped.Content.Overview.String,
+		SpokenLanguages:  spoken,
+		AdultP:           adultP,
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"unicode"
 
 	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
+	"github.com/spencernorton/DH-Waypoint/internal/curation"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
 	"github.com/spencernorton/DH-Waypoint/internal/negcache"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
@@ -60,6 +61,20 @@ func EvaluateStage0(
 	banningChecker banning.Checker,
 	namePolicy *namepolicy.Policy,
 	allowedFamilies []string,
+) Stage0Result {
+	return EvaluateStage0WithCuration(validated, csam, banningChecker, namePolicy, allowedFamilies, nil)
+}
+
+// EvaluateStage0WithCuration performs Stage 0 checks plus optional pre-map
+// curation rules (explicit adult/hentai patterns, foreign-dub groups, and
+// non-Latin script filtering).
+func EvaluateStage0WithCuration(
+	validated metainfo.ValidatedInfo,
+	csam csamblocklist.Manager,
+	banningChecker banning.Checker,
+	namePolicy *namepolicy.Policy,
+	allowedFamilies []string,
+	curationPolicy *curation.CompiledPolicy,
 ) Stage0Result {
 	info := validated.Info
 	if info.Private != nil && *info.Private {
@@ -239,6 +254,25 @@ func EvaluateStage0(
 			PrimaryExt: primaryExt,
 			TotalSize:  totalSize,
 			FilesCount: filesCount,
+		}
+	}
+
+	if curationPolicy != nil {
+		filePaths := make([]string, 0, len(files))
+		for _, f := range files {
+			if len(f.Path) > 0 {
+				filePaths = append(filePaths, filepath.Join(f.Path...))
+			}
+		}
+		if dec := curationPolicy.EvaluatePreMap(bestName, filePaths); !dec.Allowed {
+			return Stage0Result{
+				Allowed:    false,
+				Reason:     dec.NegCache,
+				Detail:     "curation_" + dec.Reason,
+				PrimaryExt: primaryExt,
+				TotalSize:  totalSize,
+				FilesCount: filesCount,
+			}
 		}
 	}
 

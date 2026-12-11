@@ -16,6 +16,25 @@ func LookupTMDBByID(ctx context.Context, client tmdb.Client, ct model.ContentTyp
 	return tmdbContentByID(ctx, client, ct == model.ContentTypeTvShow, id)
 }
 
+type searchIncludeAdultKey struct{}
+
+// WithSearchIncludeAdult controls whether live TMDB searches include adult
+// titles. When unset, LookupTMDBBySearch defaults to false (exclude adult).
+func WithSearchIncludeAdult(ctx context.Context, includeAdult bool) context.Context {
+	return context.WithValue(ctx, searchIncludeAdultKey{}, includeAdult)
+}
+
+func searchIncludeAdult(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, ok := ctx.Value(searchIncludeAdultKey{}).(bool)
+	if !ok {
+		return false
+	}
+	return v
+}
+
 // LookupTMDBBySearch queries TMDB and ranks candidates using the same fuzzy,
 // anti-false-attach, English-language tie-break, episode-feasibility, and
 // no-year ambiguity-abstention rules as LocalSearch.
@@ -34,10 +53,12 @@ func LookupTMDBBySearch(
 	}
 	queryYear := int(year)
 
+	includeAdult := searchIncludeAdult(ctx)
+
 	if ct == model.ContentTypeTvShow {
 		res, err := client.SearchTv(ctx, tmdb.SearchTvRequest{
 			Query:        title,
-			IncludeAdult: true,
+			IncludeAdult: includeAdult,
 		})
 		if err != nil {
 			return model.Content{}, err
@@ -88,7 +109,7 @@ func LookupTMDBBySearch(
 	}
 	res, err := client.SearchMovie(ctx, tmdb.SearchMovieRequest{
 		Query:        title,
-		IncludeAdult: true,
+		IncludeAdult: includeAdult,
 	})
 	if err != nil {
 		return model.Content{}, err

@@ -25,6 +25,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/contentfilter/contentfilterfx"
 	"github.com/spencernorton/DH-Waypoint/internal/config/configfx"
 	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist/csamblocklistfx"
+	"github.com/spencernorton/DH-Waypoint/internal/curation/curationfx"
 	"github.com/spencernorton/DH-Waypoint/internal/dashstats/dashstatsfx"
 	"github.com/spencernorton/DH-Waypoint/internal/database/databasefx"
 	"github.com/spencernorton/DH-Waypoint/internal/database/migrations"
@@ -73,6 +74,7 @@ func New() fx.Option {
 		contentfilterfx.New(),
 		configfx.New(),
 		csamblocklistfx.New(),
+		curationfx.New(),
 		dhtcrawlerfx.New(),
 		dhtfx.New(),
 		databasefx.New(),
