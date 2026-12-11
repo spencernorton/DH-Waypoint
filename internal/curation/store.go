@@ -12,6 +12,8 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/database/dhtms"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
+	"github.com/spencernorton/DH-Waypoint/internal/worker"
+	"go.uber.org/fx"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -178,6 +180,60 @@ func (s *Store) Save(ctx context.Context, p Policy) (PolicySnapshot, error) {
 		s.source.Store("memory")
 	}
 	return s.Snapshot(), nil
+}
+
+// Worker returns the background policy-refresh worker. Registering it as a
+// worker.Worker (rather than an eager fx.Lifecycle hook) ensures non-worker CLI
+// commands such as --help, init, and config never dial PostgreSQL on startup.
+func (s *Store) Worker() worker.Worker {
+	var cancel context.CancelFunc
+	done := make(chan struct{})
+	return worker.NewWorker("curation", fx.Hook{
+		OnStart: func(context.Context) error {
+			ctx, c := context.WithCancel(context.Background())
+			cancel = c
+			go func() {
+				defer close(done)
+				if s == nil || s.dao == nil {
+					return
+				}
+				runRefresh := func() {
+					rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
+					defer rcancel()
+					if err := s.Refresh(rctx); err != nil && ctx.Err() == nil {
+						s.logger.Debugw("curation policy refresh skipped", "err", err)
+					}
+				}
+				runRefresh()
+				interval := s.refreshInterval
+				if interval <= 0 {
+					interval = defaultRefreshInterval
+				}
+				ticker := time.NewTicker(interval)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+						runRefresh()
+					}
+				}
+			}()
+			return nil
+		},
+		OnStop: func(ctx context.Context) error {
+			if cancel != nil {
+				cancel()
+			}
+			select {
+			case <-done:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	})
 }
 
 // StartRefreshLoop periodically reloads the policy from PostgreSQL until ctx
