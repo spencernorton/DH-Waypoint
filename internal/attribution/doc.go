@@ -67,8 +67,5 @@
 //
 // **First cut as of 2026-04-25** — package + CLI surface + Prowlarr
 // poller + qB client + *arr history adapter + a join function.
-// Reuses wantbridge's *arr base-URL/key env vars
-// (WANTBRIDGE_SONARR_BASE_URL, etc.) when present so the operator
-// doesn't double-configure. New env required only for Prowlarr +
-// qB.
+// Configure via ATTRIBUTION_* env vars.
 package attribution

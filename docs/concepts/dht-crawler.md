@@ -94,7 +94,6 @@ Signal extraction, dedup, quality scoring, and retention are the classifier pipe
 ## See also
 
 - [Concepts / Classification](classification.md)
-- [Concepts / Wantbridge](wantbridge.md)
 - [Configuration](../configuration.md) — `DHT_SCALING_FACTOR`, `DH_WAYPOINT_PEER_PORT`
 - [Troubleshooting](../troubleshooting.md) — DHT starvation playbook
 - [Reference / Metrics](../reference/metrics.md)

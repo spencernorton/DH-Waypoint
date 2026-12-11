@@ -6,16 +6,16 @@ import (
 	"sync"
 	"time"
 
+	"github.com/spencernorton/DH-Waypoint/internal/admission"
 	"github.com/spencernorton/DH-Waypoint/internal/blocking"
 	"github.com/spencernorton/DH-Waypoint/internal/bloom"
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/contentfilter"
 	"github.com/spencernorton/DH-Waypoint/internal/concurrency"
 	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
-	"github.com/spencernorton/DH-Waypoint/internal/admission"
 	"github.com/spencernorton/DH-Waypoint/internal/leanmode"
-	"github.com/spencernorton/DH-Waypoint/internal/negcache"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
+	"github.com/spencernorton/DH-Waypoint/internal/negcache"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/client"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/ktable"
@@ -25,7 +25,6 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo/metainforequester"
 	"github.com/spencernorton/DH-Waypoint/internal/telemetry/dualemit"
 	"github.com/spencernorton/DH-Waypoint/internal/verdicts"
-	"github.com/spencernorton/DH-Waypoint/internal/wantbridge"
 	boom "github.com/tylertreat/BoomFilters"
 	"go.uber.org/zap"
 )
@@ -85,12 +84,6 @@ type crawler struct {
 	// rule set.
 	contentFilter        *contentfilter.Filter
 	contentFilterMetrics *contentfilter.Metrics
-	// wantbridge surfaces *arr wantlist matches against the just-fetched
-	// torrent name. It's wired through the fx graph as the Wantbridge
-	// interface — a NoOp implementation when WANTBRIDGE_ENABLED=false,
-	// so the field is always non-nil and the call site doesn't gate on
-	// it. See internal/wantbridge for the matcher + tier semantics.
-	wantbridge wantbridge.Wantbridge
 	// csamBlocklist is the pre-fetch defense for community-known
 	// CSAM infohashes (issue #494) and for this instance's own
 	// banned-keyword matches, which request_meta_info hands to its

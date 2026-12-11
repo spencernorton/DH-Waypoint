@@ -27,7 +27,7 @@ The public distribution is MIT-licensed and runs independently of a browser site
 - [BitTorrent v2](bittorrent-v2.md): complete identities, raw REST v2 and processor compatibility
 - [Classification](concepts/classification.md)
 - [Evidence](evidence.md) and [compatibility](concepts/compatibility.md)
-- [Swarm health](concepts/swarm-health.md) and [wantbridge](concepts/wantbridge.md)
+- [Swarm health](concepts/swarm-health.md)
 - Client integrations: [Prowlarr](integrations/prowlarr.md), [Sonarr](integrations/sonarr.md),
   [Radarr](integrations/radarr.md), [Lidarr](integrations/lidarr.md) and [Readarr](integrations/readarr.md)
 - [Improvements](project/improvements.md) and [benchmarks](project/benchmarks.md)

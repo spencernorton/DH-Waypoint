@@ -151,7 +151,7 @@ The operation is staged through the queue, so it can be safely interrupted and r
 
 ## `dh-waypoint attribution`
 
-`attribution recon` prints a one-shot, read-only report correlating Torznab results with Prowlarr grab history, qBittorrent state and `*arr` import outcomes. It runs only with `ATTRIBUTION_ENABLED=true` and falls back to the `WANTBRIDGE_*` `*arr` settings. Not normally invoked by an operator — exposed for diagnostic use during incident response.
+`attribution recon` prints a one-shot, read-only report correlating Torznab results with Prowlarr grab history, qBittorrent state and `*arr` import outcomes. It runs only with `ATTRIBUTION_ENABLED=true` and uses the `ATTRIBUTION_*` settings. Not normally invoked by an operator — exposed for diagnostic use during incident response.
 
 ## Running inside the container
 

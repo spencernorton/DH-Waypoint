@@ -108,19 +108,10 @@ The seeder/leecher state of a torrent as DH-Waypoint records it. Deliberately th
 ### Torznab
 The [Newznab-derived API spec](https://torznab.github.io/spec-1.3-draft/) used by `*arr` clients to query indexers. DH-Waypoint serves Torznab at `/torznab/api`. See [reference/torznab-api.md](../reference/torznab-api.md).
 
-## W
-
-### wantbridge
-DH-Waypoint's active-acquisition layer. Matches discovered infohashes against `*arr`-derived wants; it is observe-only for now and reports through `dh_waypoint_wantbridge_*` metrics without changing crawl order. See [concepts/wantbridge.md](wantbridge.md).
-
-### wants
-The titles that configured `*arr` applications still report as missing. See [wantbridge](wantbridge.md).
-
 ## See also
 
 - [Concepts / Architecture](architecture.md)
 - [Concepts / DHT crawler](dht-crawler.md)
 - [Concepts / Classification](classification.md)
 - [Concepts / Swarm health](swarm-health.md)
-- [Concepts / Wantbridge](wantbridge.md)
 - [CSAM defense](../csam-defense.md)

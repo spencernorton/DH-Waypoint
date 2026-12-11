@@ -10,8 +10,8 @@ import (
 
 	anacrolixmetainfo "github.com/anacrolix/torrent/metainfo"
 
-	"github.com/spencernorton/DH-Waypoint/internal/classifier/contentfilter"
 	"github.com/spencernorton/DH-Waypoint/internal/admission"
+	"github.com/spencernorton/DH-Waypoint/internal/classifier/contentfilter"
 	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
@@ -97,27 +97,6 @@ func (c *crawler) runRequestMetaInfo(ctx context.Context) {
 				return
 			}
 		}
-
-		// Wantbridge — *arr wantlist match against the just-fetched torrent
-		// name. Match() internally fires the wantbridge metrics
-		// (`dh_waypoint_wantbridge_matches_total{tier,source}`) via the
-		// ServiceCallbacks wired in wantbridgefx. The dhtcrawler does not
-		// own its own counter here.
-		//
-		// `c.wantbridge` is always non-nil: wantbridgefx returns a NoOp
-		// implementation when WANTBRIDGE_ENABLED=false, which short-
-		// circuits internally and allocates nothing on the hot path.
-		// Match takes only an RWMutex read lock; the poll-time write lock
-		// only contends every PollInterval (default 5min) and holds for
-		// sub-millisecond.
-		//
-		// Order is contentfilter first, then wantbridge: the cheap
-		// deterministic ladder eliminates obvious junk before we spend a
-		// wantlist lookup on torrents we'd drop anyway. The Match result
-		// is consumed by metrics only at this MR; the dhtcrawler does
-		// not yet act on the tier (priority queue / persist annotation
-		// are deliberate follow-ups so this MR stays additive).
-		_ = c.wantbridge.Match(mi.Info.Name)
 
 		if c.admission != nil && c.admission.Enabled() {
 			scrapeReq := req.nodeHasPeersForHash
