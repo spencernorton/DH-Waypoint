@@ -1,5 +1,11 @@
 # Changelog
 
+## 7.2.1 — 2026-12-11
+
+### Fixed
+
+- **Move curation policy refresh loop from eager `fx.Lifecycle` hook to a `worker.Worker` (`internal/curation/store.go`, `internal/curation/curationfx/module.go`).** Prevents non-worker CLI commands such as `dh-waypoint --help`, `init`, and `config` from eagerly dialing PostgreSQL and blocking on connection retries when no database is attached, while still starting the policy hydration and periodic refresh loop automatically under `worker run --all`.
+
 ## 7.2.0 — 2026-12-11
 
 ### Added

@@ -2,20 +2,18 @@
 package curationfx
 
 import (
-	"context"
-
 	"github.com/spencernorton/DH-Waypoint/internal/curation"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dhtms"
 	"github.com/spencernorton/DH-Waypoint/internal/httpserver"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
+	"github.com/spencernorton/DH-Waypoint/internal/worker"
 	"go.uber.org/fx"
 	"go.uber.org/zap"
 )
 
 type storeParams struct {
 	fx.In
-	Lifecycle fx.Lifecycle
 	Dao       lazy.Lazy[*dao.Query]
 	SyncWaker *dhtms.SyncWaker `optional:"true"`
 	Logger    *zap.SugaredLogger
@@ -27,24 +25,14 @@ func New() fx.Option {
 		"curation",
 		fx.Provide(
 			func(p storeParams) *curation.Store {
-				store := curation.NewStore(p.Dao, p.SyncWaker, p.Logger)
-				var cancel context.CancelFunc
-				p.Lifecycle.Append(fx.Hook{
-					OnStart: func(context.Context) error {
-						ctx, c := context.WithCancel(context.Background())
-						cancel = c
-						store.StartRefreshLoop(ctx)
-						return nil
-					},
-					OnStop: func(context.Context) error {
-						if cancel != nil {
-							cancel()
-						}
-						return nil
-					},
-				})
-				return store
+				return curation.NewStore(p.Dao, p.SyncWaker, p.Logger)
 			},
+			fx.Annotate(
+				func(store *curation.Store) worker.Worker {
+					return store.Worker()
+				},
+				fx.ResultTags(`group:"workers"`),
+			),
 			fx.Annotate(
 				func(store *curation.Store) httpserver.Option {
 					return curation.NewHTTPHandler(store)
