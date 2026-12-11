@@ -133,8 +133,8 @@ func DefaultPolicy() Policy {
 
 		RejectTMDBAdult:        true,
 		TMDBExcludeAdultSearch: true,
-		MaxAdultP:              0.48,
-		LowVoteMaxAdultP:       0.25,
+		MaxAdultP:              0.55,
+		LowVoteMaxAdultP:       0.45,
 		SoftcoreMaxVoteCount:   250,
 		ExplicitAdultPatterns: []string{
 			`\bhentai\b`,
@@ -150,6 +150,7 @@ func DefaultPolicy() Policy {
 			`\b(?:umemaro|fakku|nhentai|hanime|pink[\s._-]*pineapple|bunnywalker)\b`,
 			`\b(?:pornhub|onlyfans|chaturbate|manyvids|clips4sale|bongacams|camgirl)\b`,
 			`\br18\b`,
+			`\bdeep[\s._-]+throat\b`,
 			`(?:^|[^a-z0-9])18\+(?:[^a-z0-9]|$)`,
 		},
 		SoftcoreTitlePatterns: []string{

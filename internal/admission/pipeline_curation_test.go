@@ -122,12 +122,12 @@ func TestPipelineCurationEnforcementAndHotReload(t *testing.T) {
 	require.Equal(t, "stage0", outs[0].Stage)
 	require.Equal(t, "curation_foreign_dub_group", outs[0].Detail)
 
-	// 4. Stage 1 drops adult_p >= max_adult_p (0.48).
+	// 4. Stage 1 drops adult_p >= max_adult_p (0.55).
 	highAdultPipe := NewPipeline(PipelineParams{
 		Config:              Config{Mode: ModeMappedOnly},
 		RequireEnglishAudio: true,
 		Curation:            store,
-		Processor:           curationStubProcCaller{res: englishMovieResult(0.49)},
+		Processor:           curationStubProcCaller{res: englishMovieResult(0.56)},
 		Mapper: curationStubMapper{content: model.Content{
 			Type:             model.ContentTypeMovie,
 			Source:           model.SourceTmdb,
