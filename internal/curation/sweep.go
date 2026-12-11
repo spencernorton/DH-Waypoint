@@ -362,31 +362,46 @@ func (s *Store) Sweep(ctx context.Context, req SweepRequest) (SweepResponse, err
 		return resp, nil
 	}
 
-	// 3. Apply reversible holds in bounded batches, never overwriting non-curation holds.
+	// 3. Apply reversible holds in bounded JSONB batches (passing lowercase hex
+	// strings rather than raw []byte avoids GORM slice-parameter expansion).
+	type holdPayload struct {
+		InfoHashHex string `json:"info_hash_hex"`
+		Reason      string `json:"reason"`
+	}
 	for start := 0; start < len(toHold); start += sweepWriteBatchSize {
 		end := start + sweepWriteBatchSize
 		if end > len(toHold) {
 			end = len(toHold)
 		}
 		chunk := toHold[start:end]
+		items := make([]holdPayload, 0, len(chunk))
+		for _, h := range chunk {
+			items = append(items, holdPayload{
+				InfoHashHex: hex.EncodeToString(h.infoHash),
+				Reason:      h.reason,
+			})
+		}
+		rawItems, merr := json.Marshal(items)
+		if merr != nil {
+			return resp, fmt.Errorf("marshal curation holds: %w", merr)
+		}
 		if err := db.Transaction(func(tx *gorm.DB) error {
-			for _, h := range chunk {
-				res := tx.Exec(`
-					INSERT INTO processor_publication_holds(info_hash, held, reason, request_id, updated_at)
-					VALUES (?, true, ?, ?, clock_timestamp())
-					ON CONFLICT (info_hash) DO UPDATE SET
-						held = true,
-						reason = EXCLUDED.reason,
-						request_id = EXCLUDED.request_id,
-						updated_at = clock_timestamp()
-					WHERE NOT processor_publication_holds.held
-					   OR processor_publication_holds.reason LIKE 'curation:%'
-				`, h.infoHash, h.reason, reqID)
-				if res.Error != nil {
-					return res.Error
-				}
-				resp.AppliedHolds += int(res.RowsAffected)
+			res := tx.Exec(`
+				INSERT INTO processor_publication_holds(info_hash, held, reason, request_id, updated_at)
+				SELECT decode(x.info_hash_hex, 'hex'), true, x.reason, ?, clock_timestamp()
+				FROM jsonb_to_recordset(?::jsonb) AS x(info_hash_hex text, reason text)
+				ON CONFLICT (info_hash) DO UPDATE SET
+					held = true,
+					reason = EXCLUDED.reason,
+					request_id = EXCLUDED.request_id,
+					updated_at = clock_timestamp()
+				WHERE NOT processor_publication_holds.held
+				   OR processor_publication_holds.reason LIKE 'curation:%'
+			`, reqID, string(rawItems))
+			if res.Error != nil {
+				return res.Error
 			}
+			resp.AppliedHolds += int(res.RowsAffected)
 			return nil
 		}); err != nil {
 			return resp, fmt.Errorf("apply curation holds: %w", err)
@@ -394,29 +409,41 @@ func (s *Store) Sweep(ctx context.Context, req SweepRequest) (SweepResponse, err
 	}
 
 	// 4. Release curation-only holds that now pass the relaxed policy.
+	type restorePayload struct {
+		InfoHashHex string `json:"info_hash_hex"`
+	}
 	for start := 0; start < len(toRestore); start += sweepWriteBatchSize {
 		end := start + sweepWriteBatchSize
 		if end > len(toRestore) {
 			end = len(toRestore)
 		}
 		chunk := toRestore[start:end]
+		items := make([]restorePayload, 0, len(chunk))
+		for _, ih := range chunk {
+			items = append(items, restorePayload{InfoHashHex: hex.EncodeToString(ih)})
+		}
+		rawItems, merr := json.Marshal(items)
+		if merr != nil {
+			return resp, fmt.Errorf("marshal curation restores: %w", merr)
+		}
 		if err := db.Transaction(func(tx *gorm.DB) error {
-			for _, ih := range chunk {
-				res := tx.Exec(`
-					UPDATE processor_publication_holds
-					SET held = false,
-						reason = 'curation_restored',
-						request_id = ?,
-						updated_at = clock_timestamp()
-					WHERE info_hash = ?
-					  AND held = true
-					  AND reason LIKE 'curation:%'
-				`, reqID, ih)
-				if res.Error != nil {
-					return res.Error
-				}
-				resp.AppliedRestores += int(res.RowsAffected)
+			res := tx.Exec(`
+				UPDATE processor_publication_holds
+				SET held = false,
+					reason = 'curation_restored',
+					request_id = ?,
+					updated_at = clock_timestamp()
+				WHERE info_hash IN (
+					SELECT decode(x.info_hash_hex, 'hex')
+					FROM jsonb_to_recordset(?::jsonb) AS x(info_hash_hex text)
+				)
+				  AND held = true
+				  AND reason LIKE 'curation:%'
+			`, reqID, string(rawItems))
+			if res.Error != nil {
+				return res.Error
 			}
+			resp.AppliedRestores += int(res.RowsAffected)
 			return nil
 		}); err != nil {
 			return resp, fmt.Errorf("restore curation holds: %w", err)

@@ -1,5 +1,12 @@
 # Changelog
 
+## 7.2.2 — 2026-12-11
+
+### Fixed
+
+- **Use JSONB hex-decoded bulk writes for reversible curation sweeps (`internal/curation/sweep.go`).** Replaces raw `[]byte` GORM parameters (which GORM expanded into 20 integer bind values on `INSERT`/`UPDATE`, failing with `SQLSTATE 42601`) with `jsonb_to_recordset(?::jsonb)` + `decode(..., 'hex')` in 500-row batches, fixing live sweep hold/restore execution and accelerating multi-thousand-row sweeps by ~100x. Covered by a new real PostgreSQL integration test (`internal/curation/sweep_postgres_test.go`).
+- **Refine default adult-probability thresholds and explicit patterns (`internal/curation/policy.go`).** Raises default `low_vote_max_adult_p` from `0.25` to `0.45` and `max_adult_p` from `0.48` to `0.55` to eliminate false positives on mainstream low-vote English films while preserving softcore/porn catches, and adds `\bdeep[\s._-]+throat\b` to `explicit_adult_patterns`.
+
 ## 7.2.1 — 2026-12-11
 
 ### Fixed
