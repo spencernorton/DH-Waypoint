@@ -12,6 +12,7 @@
 
 - **Enforce post-mapping original-language, English-dub, and adult/softcore curation across mapped-only admission (`internal/admission/stage0.go`, `internal/admission/pipeline.go`, `internal/classifier/admission_lookup.go`).** Defaults live TMDB admission searches to `IncludeAdult: false` (tunable via `tmdb_exclude_adult_search`), applies pre-map explicit adult/hentai, foreign dub-group, and non-Latin script checks in Stage 0, applies `max_adult_p` in Stage 1, and evaluates TMDB `original_language`, English-dub evidence, `adult`, softcore title/low-vote overview, and per-title overrides in Stage 2 before commit.
 - **Populate `torrent_contents.languages` and `english_audio` on mapped-only commits (`internal/admission/commit_pg.go`).** Preserves `content.original_language` (plus `en` and `english_audio = 'dub'` when a foreign work is admitted via English-dub evidence) instead of leaving `torrent_contents.languages` empty.
+- **Upgrade build toolchain to Go 1.26.12 and `golang.org/x/net` v0.64.0.** Resolves stdlib and `x/net` advisories `GO-2026-7052`, `GO-2026-7051`, `GO-2026-7039`, and `GO-2026-7037`.
 
 ## 7.1.1 — 2026-12-09
 

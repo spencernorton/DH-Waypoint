@@ -1,6 +1,6 @@
 module github.com/spencernorton/DH-Waypoint/tools/protocolinterop
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/anacrolix/go-utp v0.0.0-20260908033909-9f1664acf866
