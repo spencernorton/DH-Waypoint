@@ -128,7 +128,7 @@ When an unknown infohash survives triage and `get_peers` returns candidate peer 
 4. **Piece Pipelining & Cryptographic Verification (`requestAllPieces`, `readAllPieces`, `ParseMetaInfoBytes`):**
    - Requests all 16 KiB `ut_metadata` pieces (`msg_type = 0`), reassembles the raw info dictionary bytes, and verifies `SHA-1(pieces) == infoHash`.
    - Parses `name`, `length`, `piece length`, and `files` (`internal/protocol/metainfo`), truncating persisted file rows at `saveFilesThreshold` while preserving the authoritative `FilesCount` and `FilesComplete` flag.
-5. **Pre-Persist Curation (`contentFilter` & `wantbridge`):**
+5. **Pre-Persist Curation (`contentFilter`):**
    - Immediately after `doRequestMetaInfo` succeeds, `contentFilter.DecideDeterministic` evaluates primary file extension (selected from the *largest* file by byte size, not the first file), script rules, and format gates before the torrent ever enters `persistTorrents`.
 
 ---

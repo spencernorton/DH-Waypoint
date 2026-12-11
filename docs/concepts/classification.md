@@ -79,7 +79,7 @@ It queues the work through the job queue, so it can be interrupted and resumed. 
 ## See also
 
 - [Concepts / DHT crawler](dht-crawler.md)
-- [Concepts / Wantbridge](wantbridge.md) — wants are derived from `*arr` grabs and reuse the canonical-label table
+- [Evidence](../evidence.md) — `*arr` grabs and imports feed the canonical-label table
 - [Reference / CLI](../reference/cli.md) — `classifier show`, `reprocess`
 - [Reference / Metrics](../reference/metrics.md)
 - [Configuration](../configuration.md)

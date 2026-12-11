@@ -26,9 +26,7 @@ type Config struct {
 	QBTPassword string `yaml:"qbt_password"`
 
 	// *arr endpoints — optional but highly desirable. Without them
-	// the report skips the import-outcome column. The recon CLI
-	// REUSES wantbridge's *arr URL+key when these aren't set, so
-	// the operator doesn't have to double-configure.
+	// the report skips the import-outcome column.
 	SonarrBaseURL string `yaml:"sonarr_base_url"`
 	SonarrAPIKey  string `yaml:"sonarr_api_key"`
 	RadarrBaseURL string `yaml:"radarr_base_url"`
@@ -63,10 +61,8 @@ func (c Config) HasQB() bool {
 	return strings.TrimSpace(c.QBTBaseURL) != "" && strings.TrimSpace(c.QBTUsername) != ""
 }
 
-// ArrEndpoint returns the (baseURL, apiKey) pair for one *arr
-// source, falling back to env-only operators who set the wantbridge
-// vars. The CLI factory is responsible for merging from
-// wantbridge.Config when these are blank.
+// ArrEndpoint returns the configured (baseURL, apiKey) pair for one *arr
+// source.
 func (c Config) ArrEndpoint(s Source) (baseURL, apiKey string) {
 	switch s {
 	case SourceSonarr:

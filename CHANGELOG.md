@@ -1,5 +1,11 @@
 # Changelog
 
+## 7.3.0 — 2026-12-11
+
+### Removed
+
+- **Retire the observe-only `wantbridge` subsystem (`internal/wantbridge/`, `internal/dhtcrawler/`, `internal/app/appfx/`, `docs/concepts/wantbridge.md`).** Wantbridge polled `*arr` instances outbound from the crawler container and matched post-BEP-9 torrent names solely to emit shadow `dh_waypoint_wantbridge_*` counters while discarding the match result. Because DHT crawlers commonly run behind VPN egress firewalls where outbound LAN polling is unsafe and pre-BEP-9 title prioritization is impossible on raw infohashes, DH-Waypoint standardizes on Torznab serving plus inbound `*arr` Evidence webhooks (`POST /evidence/arr/<instance>`). `dh-waypoint attribution recon` now reads `*arr` endpoints solely from `ATTRIBUTION_*`.
+
 ## 7.2.2 — 2026-12-11
 
 ### Fixed

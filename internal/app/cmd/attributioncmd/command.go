@@ -21,7 +21,6 @@ import (
 
 	"github.com/jedib0t/go-pretty/v6/table"
 	"github.com/spencernorton/DH-Waypoint/internal/attribution"
-	"github.com/spencernorton/DH-Waypoint/internal/wantbridge"
 	"github.com/urfave/cli/v2"
 	"go.uber.org/fx"
 	"go.uber.org/zap"
@@ -30,7 +29,6 @@ import (
 type Params struct {
 	fx.In
 	AttributionConfig attribution.Config
-	WantbridgeConfig  wantbridge.Config // for *arr URL/key fallback
 	Logger            *zap.SugaredLogger
 }
 
@@ -74,7 +72,7 @@ func New(p Params) (Result, error) {
 }
 
 func runRecon(ctx *cli.Context, p Params) error {
-	cfg := mergeArrFallback(p.AttributionConfig, p.WantbridgeConfig)
+	cfg := p.AttributionConfig
 	filters := attribution.Filters{
 		SinceHours:       ctx.Int("since-hours"),
 		IndexerSubstring: ctx.String("indexer"),
@@ -95,31 +93,6 @@ func runRecon(ctx *cli.Context, p Params) error {
 		}
 	}
 	return nil
-}
-
-// mergeArrFallback fills in missing *arr URL+key from the wantbridge
-// config so the operator doesn't double-configure. ATTRIBUTION_*
-// values take precedence; wantbridge fills the gaps.
-func mergeArrFallback(a attribution.Config, w wantbridge.Config) attribution.Config {
-	if a.SonarrBaseURL == "" {
-		a.SonarrBaseURL = w.SonarrBaseURL
-	}
-	if a.SonarrAPIKey == "" {
-		a.SonarrAPIKey = w.SonarrAPIKey
-	}
-	if a.RadarrBaseURL == "" {
-		a.RadarrBaseURL = w.RadarrBaseURL
-	}
-	if a.RadarrAPIKey == "" {
-		a.RadarrAPIKey = w.RadarrAPIKey
-	}
-	if a.LidarrBaseURL == "" {
-		a.LidarrBaseURL = w.LidarrBaseURL
-	}
-	if a.LidarrAPIKey == "" {
-		a.LidarrAPIKey = w.LidarrAPIKey
-	}
-	return a
 }
 
 func renderReport(w interface {

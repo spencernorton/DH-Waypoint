@@ -1,12 +1,12 @@
 package appfx
 
 import (
+	"github.com/spencernorton/DH-Waypoint/internal/admission/admissionfx"
 	"github.com/spencernorton/DH-Waypoint/internal/animedb/animedbfx"
 	"github.com/spencernorton/DH-Waypoint/internal/app/cli"
 	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/attributioncmd"
 	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/classifiercmd"
 	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/configcmd"
-	"github.com/spencernorton/DH-Waypoint/internal/admission/admissionfx"
 	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/leancmd"
 	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/negcachecmd"
 	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/plugincmd"
@@ -38,11 +38,11 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/importer/importerfx"
 	"github.com/spencernorton/DH-Waypoint/internal/junkpurge/junkpurgefx"
 	"github.com/spencernorton/DH-Waypoint/internal/leanmode/leanmodefx"
-	"github.com/spencernorton/DH-Waypoint/internal/negcache/negcachefx"
 	"github.com/spencernorton/DH-Waypoint/internal/logging/loggingfx"
 	"github.com/spencernorton/DH-Waypoint/internal/metrics/queuemetrics"
 	"github.com/spencernorton/DH-Waypoint/internal/metrics/torrentmetrics"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy/namepolicyfx"
+	"github.com/spencernorton/DH-Waypoint/internal/negcache/negcachefx"
 	"github.com/spencernorton/DH-Waypoint/internal/processor/processorfx"
 	"github.com/spencernorton/DH-Waypoint/internal/processors/processorsfx"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/dhtfx"
@@ -60,7 +60,6 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/verdicts/verdictsfx"
 	"github.com/spencernorton/DH-Waypoint/internal/version"
 	"github.com/spencernorton/DH-Waypoint/internal/version/healthcheck"
-	"github.com/spencernorton/DH-Waypoint/internal/wantbridge/wantbridgefx"
 	"github.com/spencernorton/DH-Waypoint/internal/worker"
 	"go.uber.org/fx"
 )
@@ -119,7 +118,6 @@ func New() fx.Option {
 			}),
 			fx.Provide(healthcheck.New),
 		),
-		wantbridgefx.New(),
 		fx.Module("worker", fx.Provide(worker.NewRegistry)),
 		// Attribution config — registered here rather than its own
 		// fx module because attribution doesn't need a worker /

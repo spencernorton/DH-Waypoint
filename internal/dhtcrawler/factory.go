@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/spencernorton/DH-Waypoint/internal/admission"
 	"github.com/spencernorton/DH-Waypoint/internal/blocking"
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/contentfilter"
 	"github.com/spencernorton/DH-Waypoint/internal/concurrency"
@@ -12,10 +13,9 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
 	"github.com/spencernorton/DH-Waypoint/internal/database/search"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
-	"github.com/spencernorton/DH-Waypoint/internal/admission"
 	"github.com/spencernorton/DH-Waypoint/internal/leanmode"
-	"github.com/spencernorton/DH-Waypoint/internal/negcache"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
+	"github.com/spencernorton/DH-Waypoint/internal/negcache"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/client"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/ktable"
@@ -25,7 +25,6 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo/metainforequester"
 	"github.com/spencernorton/DH-Waypoint/internal/telemetry/dualemit"
 	"github.com/spencernorton/DH-Waypoint/internal/verdicts"
-	"github.com/spencernorton/DH-Waypoint/internal/wantbridge"
 	"github.com/spencernorton/DH-Waypoint/internal/worker"
 	boom "github.com/tylertreat/BoomFilters"
 	"go.uber.org/fx"
@@ -49,13 +48,12 @@ type Params struct {
 	Client               lazy.Lazy[client.Client]
 	MetainfoRequester    metainforequester.Requester
 	BanningChecker       banning.Checker `name:"metainfo_banning_checker"`
-	Wantbridge           wantbridge.Wantbridge
 	CsamBlocklist        csamblocklist.Manager
 	VerdictsStore        *verdicts.Store
 	VerdictsConfig       verdicts.Config
 	VerdictsMetrics      *verdicts.Metrics
-	LeanStore            *leanmode.Store   `optional:"true"`
-	LeanMetrics          *leanmode.Metrics `optional:"true"`
+	LeanStore            *leanmode.Store     `optional:"true"`
+	LeanMetrics          *leanmode.Metrics   `optional:"true"`
 	NegCache             *negcache.Store     `optional:"true"`
 	Admission            *admission.Pipeline `optional:"true"`
 	Search               lazy.Lazy[search.Search]
@@ -322,7 +320,6 @@ func buildCrawler(
 		persistedTotal:       persistedTotal,
 		contentFilter:        cf,
 		contentFilterMetrics: cfMetrics,
-		wantbridge:           params.Wantbridge,
 		csamBlocklist:        params.CsamBlocklist,
 		verdicts:             params.VerdictsStore,
 		verdictsLive:         params.VerdictsConfig.ReadersEnabled,
