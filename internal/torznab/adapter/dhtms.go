@@ -59,63 +59,45 @@ func (a Adapter) trySearchDHTMS(
 ) (search.TorrentContentResult, bool) {
 	tier := dhtms.TierForPolicy(a.servingPolicy)
 	isIDQuery := len(identifiers) > 0
-	hasTextQuery := effectiveSearchQuery(req) != ""
+	query := effectiveSearchQuery(req)
 	isRSS := isChronologicalRSS(req, identifiers)
-	canDelegateRSSOffset := isRSS &&
-		!req.Year.Valid && a.liveness == nil && a.verdicts == nil && a.freshness.IsZero()
-	// Bypass to PostgreSQL whenever the requested window exceeds dh-tmsd's 500-row
-	// cap so deep pages never silently truncate.
-	if canDelegateRSSOffset {
-		if limit+1 > 500 {
-			a.dhtmsMetrics.RecordRead("torznab", "bypass")
-			return search.TorrentContentResult{}, false
-		}
-	} else if limit+offset+1 > 500 {
+	postFilter := req.Year.Valid || a.liveness != nil || a.verdicts != nil || !a.freshness.IsZero()
+	delegateOffset := isRSS && !postFilter
+	// Leave room for the extra row that tells us whether another page exists.
+	if limit >= 500 || (!delegateOffset && offset >= 500-limit) {
 		a.dhtmsMetrics.RecordRead("torznab", "bypass")
 		return search.TorrentContentResult{}, false
 	}
-	fetchLimit := int(limit + offset + 1)
-	if fetchLimit < 25 {
-		fetchLimit = 25
+	fetchLimit := max(25, int(limit+offset+1))
+	if postFilter {
+		fetchLimit = max(200, fetchLimit)
 	}
 	ctOpt, anyClauses, impossible := torznabFilterClauses(req)
 	if impossible && len(identifiers) == 0 {
 		a.dhtmsMetrics.RecordRead("torznab", "hit")
 		return search.TorrentContentResult{}, true
 	}
-	// Over-fetch modestly only when local post-filters (year/liveness/verdicts/freshness) are active.
-	if req.Year.Valid || a.liveness != nil || a.verdicts != nil || !a.freshness.IsZero() {
-		if fetchLimit < 200 {
-			fetchLimit = 200
-		}
-	}
 
-	type taggedHit struct {
-		hit           dhtms.DocHit
-		contentSource string
-		contentID     string
-		linked        bool
-	}
-
-	var (
-		collected       []taggedHit
-		seen            = make(map[string]struct{})
-		delegatedOffset bool
-	)
-	addHit := func(h dhtms.DocHit, src, cid string, linked bool) {
-		if len(h.InfoHashV1) != 40 {
-			return
+	var items []search.TorrentContentResultItem
+	seen := make(map[string]struct{})
+	addHits := func(hits []dhtms.DocHit, ref model.ContentRef, linked bool) {
+		if len(items) == 0 {
+			items = slices.Grow(items, len(hits))
 		}
-		if _, dup := seen[h.InfoHashV1]; dup {
-			return
+		for i := range hits {
+			h := &hits[i]
+			if len(h.InfoHashV1) != 40 {
+				continue
+			}
+			if _, dup := seen[h.InfoHashV1]; dup {
+				continue
+			}
+			seen[h.InfoHashV1] = struct{}{}
+			tc, ok := dhtms.DocHitToTorrentContent(*h, ref.Source, ref.ID)
+			if ok && matchesTorznabFilters(req, tc, h.Year, linked) {
+				items = append(items, search.TorrentContentResultItem{TorrentContent: tc})
+			}
 		}
-		seen[h.InfoHashV1] = struct{}{}
-		collected = append(collected, taggedHit{
-			hit:           h,
-			contentSource: src,
-			contentID:     cid,
-			linked:        linked,
-		})
 	}
 
 	recordErr := func(err error) {
@@ -139,9 +121,7 @@ func (a Adapter) trySearchDHTMS(
 	switch {
 	case isIDQuery:
 		linkedOnly := search.ResolveSkipUnlinked()
-		var linkedHits, unlinkedHits []taggedHit
-		seenLinked := make(map[string]struct{})
-		seenUnlinked := make(map[string]struct{})
+		var fallback [][]dhtms.DocHit
 		anyEntityFound := false
 		for _, ref := range identifiers {
 			lu, err := a.dhtms.Lookup(ctx, dhtms.LookupRequest{
@@ -159,35 +139,14 @@ func (a Adapter) trySearchDHTMS(
 				recordErr(err)
 				return search.TorrentContentResult{}, false
 			}
-			// Older daemons ignore linked_only during rolling upgrades.
-			if linkedOnly {
-				lu.Unlinked = nil
-			}
-			if lu.EntityFound || len(lu.Linked) > 0 || len(lu.Unlinked) > 0 {
+			// Defer title matches until all IDs have been searched. An exact
+			// link on any ID wins, even when an earlier ID returned the same hash.
+			addHits(lu.Linked, ref, true)
+			anyEntityFound = anyEntityFound || lu.EntityFound || len(lu.Linked) > 0
+			// Older daemons may ignore linked_only during rolling upgrades.
+			if !linkedOnly && len(lu.Unlinked) > 0 {
 				anyEntityFound = true
-			}
-			for _, h := range lu.Linked {
-				if len(h.InfoHashV1) == 40 {
-					if _, dup := seenLinked[h.InfoHashV1]; !dup {
-						seenLinked[h.InfoHashV1] = struct{}{}
-						linkedHits = append(linkedHits, taggedHit{
-							hit: h, contentSource: ref.Source, contentID: ref.ID, linked: true,
-						})
-					}
-				}
-			}
-			for _, h := range lu.Unlinked {
-				if len(h.InfoHashV1) == 40 {
-					if _, dupL := seenLinked[h.InfoHashV1]; dupL {
-						continue
-					}
-					if _, dupU := seenUnlinked[h.InfoHashV1]; !dupU {
-						seenUnlinked[h.InfoHashV1] = struct{}{}
-						unlinkedHits = append(unlinkedHits, taggedHit{
-							hit: h, linked: false,
-						})
-					}
-				}
+				fallback = append(fallback, lu.Unlinked)
 			}
 		}
 		if !anyEntityFound {
@@ -195,22 +154,18 @@ func (a Adapter) trySearchDHTMS(
 			a.dhtmsMetrics.RecordRead("torznab", "bypass")
 			return search.TorrentContentResult{}, false
 		}
-		collected = append(collected, linkedHits...)
-		for _, uh := range unlinkedHits {
-			if _, dupL := seenLinked[uh.hit.InfoHashV1]; dupL {
-				continue
-			}
-			collected = append(collected, uh)
+		for _, hits := range fallback {
+			addHits(hits, model.ContentRef{}, false)
 		}
 
-	case hasTextQuery:
+	case query != "":
 		searchClauses := anyClauses
 		if len(searchClauses) == 0 && ctOpt != nil {
 			c := *ctOpt
 			searchClauses = []dhtms.FilterClause{{ContentType: &c}}
 		}
 		sr, err := a.dhtms.Search(ctx, dhtms.SearchRequest{
-			Query:      effectiveSearchQuery(req),
+			Query:      query,
 			Mode:       dhtms.ModeAnd,
 			Tier:       tier,
 			Limit:      fetchLimit,
@@ -223,23 +178,13 @@ func (a Adapter) trySearchDHTMS(
 			recordErr(err)
 			return search.TorrentContentResult{}, false
 		}
-		for _, h := range sr.Docs {
-			addHit(h, "", "", false)
-		}
+		addHits(sr.Docs, model.ContentRef{}, false)
 
 	default:
 		rssOffset := 0
-		if canDelegateRSSOffset {
-			// Safe to delegate offset directly when no local post-filter or reranker shrinks/reorders items.
+		if delegateOffset {
 			rssOffset = int(offset)
-			delegatedOffset = true
 			fetchLimit = int(limit + 1)
-			if fetchLimit < 1 {
-				fetchLimit = 1
-			}
-			if fetchLimit > 500 {
-				fetchLimit = 500
-			}
 		}
 		rss, err := a.dhtms.RSS(ctx, dhtms.RSSRequest{
 			ContentType: ctOpt,
@@ -253,23 +198,7 @@ func (a Adapter) trySearchDHTMS(
 			recordErr(err)
 			return search.TorrentContentResult{}, false
 		}
-		for _, h := range rss.Docs {
-			addHit(h, "", "", false)
-		}
-	}
-
-	items := make([]search.TorrentContentResultItem, 0, len(collected))
-	for _, th := range collected {
-		tc, ok := dhtms.DocHitToTorrentContent(th.hit, th.contentSource, th.contentID)
-		if !ok {
-			continue
-		}
-		if !matchesTorznabFilters(req, tc, th.hit.Year, th.linked) {
-			continue
-		}
-		items = append(items, search.TorrentContentResultItem{
-			TorrentContent: tc,
-		})
+		addHits(rss.Docs, model.ContentRef{}, false)
 	}
 
 	res := search.TorrentContentResult{Items: items}
@@ -289,7 +218,7 @@ func (a Adapter) trySearchDHTMS(
 	}
 
 	start := int(offset)
-	if delegatedOffset {
+	if delegateOffset {
 		start = 0
 	}
 	if start >= len(res.Items) {

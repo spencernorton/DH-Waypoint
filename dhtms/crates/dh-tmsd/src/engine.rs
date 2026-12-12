@@ -11,8 +11,7 @@ use dh_tms_hashdir::{encode_hex, parse_info_hash_hex, HashDir, InfoHash};
 use dh_tms_policy::{PolicyError, PolicyOp, PolicyPlane, PolicyTier, RevokeReason};
 use dh_tms_search::l0::L0Doc;
 use dh_tms_search::{
-    term_hash, CustomSearchPlane, QueryMode, SearchError, SearchFilterClause, MAX_VIDEO_CODEC,
-    MAX_VIDEO_SOURCE,
+    term_hash, CustomSearchPlane, QueryMode, SearchError, MAX_VIDEO_CODEC, MAX_VIDEO_SOURCE,
 };
 use dh_tms_swarm::{SwarmError, SwarmPlane, SwarmUpdate};
 use parking_lot::{Mutex, RwLock};
@@ -238,37 +237,7 @@ pub struct DocHit {
     pub files: Option<Vec<FileEntryResp>>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct FilterClause {
-    #[serde(default)]
-    pub content_type: Option<u8>,
-    #[serde(default)]
-    pub resolutions: Vec<u8>,
-    #[serde(default)]
-    pub exclude_resolutions: Vec<u8>,
-    #[serde(default)]
-    pub require_anime: bool,
-    #[serde(default)]
-    pub require_3d: bool,
-    #[serde(default)]
-    pub video_source: Option<u8>,
-    #[serde(default)]
-    pub video_codec: Option<u8>,
-}
-
-impl FilterClause {
-    fn to_search_clause(&self) -> SearchFilterClause {
-        SearchFilterClause {
-            content_type: self.content_type,
-            resolutions: self.resolutions.clone(),
-            exclude_resolutions: self.exclude_resolutions.clone(),
-            require_anime: self.require_anime,
-            require_3d: self.require_3d,
-            video_source: self.video_source,
-            video_codec: self.video_codec,
-        }
-    }
-}
+pub use dh_tms_search::SearchFilterClause as FilterClause;
 
 #[derive(Debug, Deserialize)]
 pub struct SearchRequest {
@@ -1073,6 +1042,34 @@ pub struct DaemonEngine {
     pub allow_clock_override: bool,
 }
 
+struct ReadFilters<'a> {
+    engine: &'a DaemonEngine,
+    clauses: &'a [FilterClause],
+    tv: Option<(u16, Option<u16>)>,
+    mask: Option<roaring::RoaringBitmap>,
+    require_v1: bool,
+    min_seeders: Option<u32>,
+}
+
+impl ReadFilters<'_> {
+    fn matches_l0(&self, doc: &L0Doc) -> bool {
+        self.tv.is_none_or(|(s, e)| doc.matches_tv(s, e))
+            && (self.clauses.is_empty() || self.clauses.iter().any(|c| c.matches_l0(doc)))
+    }
+
+    fn matches_doc(&self, id: u32) -> bool {
+        (!self.require_v1 || self.engine.has_v1_hash(id))
+            && self.min_seeders.is_none_or(|min| {
+                self.engine
+                    .swarm
+                    .read(id)
+                    .ok()
+                    .and_then(|sw| sw.seeders)
+                    .is_some_and(|n| n >= min)
+            })
+    }
+}
+
 impl DaemonEngine {
     pub fn open(
         db_root: &Path,
@@ -1233,7 +1230,7 @@ impl DaemonEngine {
         if (doc_id as usize) < self.core.num_docs {
             return self.hash_dir.get_hashes_for_doc(doc_id);
         }
-        if let Some(ov) = self.search.l0.get_doc(doc_id) {
+        if let Some(ov) = self.search.l0.shared_doc(doc_id) {
             return (ov.info_hash_v1, ov.info_hash_v2);
         }
         (None, None)
@@ -1246,7 +1243,7 @@ impl DaemonEngine {
     ) -> Result<u32, DaemonError> {
         if let Some(d) = doc_id {
             if (d as usize) >= self.core.num_docs
-                && ((d as usize) >= self.policy.max_docs || self.search.l0.get_doc(d).is_none())
+                && ((d as usize) >= self.policy.max_docs || self.search.l0.shared_doc(d).is_none())
             {
                 return Err(DaemonError::BadRequest(format!("doc_id {d} out of range")));
             }
@@ -1390,84 +1387,65 @@ impl DaemonEngine {
         Ok(HydratedCatalogFields::default())
     }
 
+    /// Apply the same structured filters to base postings and live replacements.
+    /// Episode facets use these exact predicates as well.
+    fn read_filters<'a>(
+        &'a self,
+        clauses: &'a [FilterClause],
+        tv: Option<(u16, Option<u16>)>,
+        tier: PolicyTier,
+        require_v1: bool,
+        min_seeders: Option<u32>,
+    ) -> Result<ReadFilters<'a>, DaemonError> {
+        let mut mask = (!clauses.is_empty()).then(|| {
+            self.search
+                .build_filter_bitmap(clauses, self.policy.snapshot().bitmap_for(tier))
+        });
+        if let Some((s, ep)) = tv {
+            mask = Some(self.search.tv_mask(s, ep, mask.as_ref())?);
+        }
+        Ok(ReadFilters {
+            mask,
+            clauses,
+            tv,
+            engine: self,
+            require_v1,
+            min_seeders,
+        })
+    }
+
+    fn hydrate_ids(
+        &self,
+        ids: Vec<u32>,
+        tier: PolicyTier,
+        now: Option<u32>,
+        include_files: bool,
+    ) -> Result<Vec<DocHit>, DaemonError> {
+        let mut docs = Vec::with_capacity(ids.len());
+        for d in ids {
+            let (sec, ms) = self.fresh_now(now);
+            if self.policy.authorize_egress_one(d, tier, sec, ms)? {
+                docs.push(self.hydrate_hit(d, 0.0, include_files)?);
+            }
+        }
+        Ok(docs)
+    }
+
     fn hydrate_hit(
         &self,
         doc_id: u32,
         score: f32,
         include_files: bool,
     ) -> Result<DocHit, DaemonError> {
-        let l0_ov = self.search.l0.get_doc(doc_id);
-        let swarm_auth_override = self.swarm_auth_overrides.read().get(doc_id);
-        if (doc_id as usize) >= self.core.num_docs {
-            let ov = l0_ov
-                .ok_or_else(|| DaemonError::Internal(format!("missing dynamic L0 doc {doc_id}")))?;
-            let (v1, v2) = (ov.info_hash_v1, ov.info_hash_v2);
-            let magnet_xt = if let Some(h1) = v1 {
-                InfoHash::V1(h1).to_magnet_xt()
-            } else if let Some(h2) = v2 {
-                InfoHash::V2(h2).to_magnet_xt()
-            } else {
-                String::new()
-            };
-            let sw = self.swarm.read(doc_id)?;
-            let HydratedCatalogFields {
-                content_source,
-                content_id,
-                content_title,
-                alt_identifiers,
-                year: catalog_year,
-            } = self.hydrate_catalog_fields(ov.entity_id)?;
-            let (seeders_authoritative, tracker_checked_at) =
-                swarm_auth_override.unwrap_or((ov.seeders_authoritative, ov.tracker_checked_at));
-            let files = if include_files {
-                Some(
-                    ov.files
-                        .into_iter()
-                        .map(|(path, size, extension)| FileEntryResp {
-                            path,
-                            size,
-                            extension,
-                        })
-                        .collect(),
-                )
-            } else {
-                None
-            };
-            return Ok(DocHit {
-                doc_id,
-                score,
-                info_hash_v1: v1.map(|h| encode_hex(&h)),
-                info_hash_v2: v2.map(|h| encode_hex(&h)),
-                magnet_xt,
-                name: ov.name,
-                size_bytes: ov.size_bytes,
-                content_type: ov.content_type,
-                resolution: ov.resolution,
-                is_anime: ov.is_anime,
-                video_3d: ov.video_3d,
-                video_source: ov.video_source,
-                video_codec: ov.video_codec,
-                entity_id: ov.entity_id,
-                content_source,
-                content_id,
-                content_title,
-                alt_identifiers,
-                year: if ov.year != 0 { ov.year } else { catalog_year },
-                published_epoch: ov.published_epoch,
-                created_epoch: ov.created_epoch,
-                files_count: ov.files_count,
-                episodes_json: ov.episodes_json,
-                release_group: ov.release_group,
-                seeders: sw.seeders,
-                leechers: sw.leechers,
-                seeders_authoritative,
-                tracker_checked_at,
-                peak_seeders: sw.peak_seeders,
-                checked_epoch_min: sw.checked_epoch_min,
-                files,
-            });
+        let l0_ov = self.search.l0.shared_doc(doc_id);
+        let base = self.core.metas().get(doc_id as usize);
+        if base.is_none() && l0_ov.is_none() {
+            return Err(DaemonError::Internal(format!(
+                "missing dynamic L0 doc {doc_id}"
+            )));
         }
-        let mut meta = self.core.metas()[doc_id as usize];
+        let swarm_auth_override = self.swarm_auth_overrides.read().get(doc_id);
+        let mut meta = base.copied().unwrap_or_default();
         let mut is_anime = meta.is_anime();
         let mut video_3d = meta.video_3d();
         let mut video_source = meta.source();
@@ -1490,7 +1468,10 @@ impl DaemonEngine {
                 meta.files_count = ov.files_count;
             }
         }
-        let (v1, v2) = self.hash_dir.get_hashes_for_doc(doc_id);
+        let (v1, v2) = match &l0_ov {
+            Some(ov) if base.is_none() => (ov.info_hash_v1, ov.info_hash_v2),
+            _ => self.hash_dir.get_hashes_for_doc(doc_id),
+        };
         let magnet_xt = if let Some(h1) = v1 {
             InfoHash::V1(h1).to_magnet_xt()
         } else if let Some(h2) = v2 {
@@ -1527,24 +1508,38 @@ impl DaemonEngine {
         };
         let (seeders_authoritative, tracker_checked_at) =
             swarm_auth_override.unwrap_or((base_auth, base_checked_at));
-        let (mut name, files) = if include_files {
-            let full = self.core.hydrate_full(doc_id)?;
-            let fl = full
-                .files
-                .into_iter()
-                .map(|f| FileEntryResp {
-                    path: f.path,
-                    size: f.size,
-                    extension: f.ext,
-                })
-                .collect();
-            (full.name, Some(fl))
-        } else {
-            (self.core.get_name(doc_id)?.to_owned(), None)
+        let name = match &l0_ov {
+            Some(doc) => doc.name.clone(),
+            None => self.core.get_name(doc_id)?.to_owned(),
         };
-        if let Some(ov) = l0_ov {
-            name = ov.name;
-        }
+        let files = if !include_files {
+            None
+        } else if let Some(doc) = l0_ov.filter(|d| base.is_none() || !d.files.is_empty()) {
+            Some(
+                doc.files
+                    .iter()
+                    .map(|(path, size, extension)| FileEntryResp {
+                        path: path.clone(),
+                        size: *size,
+                        extension: extension.clone(),
+                    })
+                    .collect(),
+            )
+        } else {
+            // Partial metadata updates may omit the unchanged base file list.
+            Some(
+                self.core
+                    .hydrate_full(doc_id)?
+                    .files
+                    .into_iter()
+                    .map(|f| FileEntryResp {
+                        path: f.path,
+                        size: f.size,
+                        extension: f.ext,
+                    })
+                    .collect(),
+            )
+        };
         Ok(DocHit {
             doc_id,
             score,
@@ -1592,78 +1587,36 @@ impl DaemonEngine {
         let now_m = now_epoch_ms();
         self.policy.lease().check(now_m)?;
 
-        let search_clauses: Vec<SearchFilterClause> = req
-            .any_clauses
-            .iter()
-            .map(FilterClause::to_search_clause)
-            .collect();
-        let clause_bm = if !search_clauses.is_empty() {
-            let snap = self.policy.snapshot();
-            Some(
-                self.search
-                    .build_filter_bitmap(&search_clauses, snap.bitmap_for(tier)),
-            )
-        } else {
-            None
-        };
-        let l0_closure = |ov: &L0Doc| search_clauses.iter().any(|c| c.matches_l0(ov));
-        let l0_pred: Option<&dyn Fn(&L0Doc) -> bool> = if !search_clauses.is_empty() {
-            Some(&l0_closure)
-        } else {
-            None
-        };
-        let min_seeders = req.min_seeders;
-        let require_v1 = req.require_v1;
-        let doc_closure = |doc_id: u32| {
-            if require_v1 && !self.has_v1_hash(doc_id) {
-                return false;
-            }
-            if let Some(min_s) = min_seeders {
-                return self
-                    .swarm
-                    .read(doc_id)
-                    .ok()
-                    .and_then(|sw| sw.seeders)
-                    .is_some_and(|s| s >= min_s);
-            }
-            true
-        };
-        let doc_pred: Option<&dyn Fn(u32) -> bool> = if min_seeders.is_some() || require_v1 {
-            Some(&doc_closure)
-        } else {
-            None
-        };
+        let filters = self.read_filters(
+            &req.any_clauses,
+            req.tv_season.map(|s| (s, req.tv_episode)),
+            tier,
+            req.require_v1,
+            req.min_seeders,
+        )?;
+        let live = |doc: &L0Doc| filters.matches_l0(doc);
+        let doc = |id| filters.matches_doc(id);
+        let l0_pred: Option<&dyn Fn(&L0Doc) -> bool> = filters.mask.as_ref().map(|_| &live as _);
+        let doc_pred: Option<&dyn Fn(u32) -> bool> =
+            (req.require_v1 || req.min_seeders.is_some()).then_some(&doc);
 
-        let scored = if let Some(season) = req.tv_season {
-            self.search.tvsearch_text_filtered(
-                &req.query,
-                season,
-                req.tv_episode,
-                clause_bm.as_ref(),
-                l0_pred,
-                doc_pred,
-                &self.policy,
-                tier,
-                &self.core,
-                limit,
-                now_s,
-                now_m,
-            )?
-        } else {
-            self.search.search_text_filtered(
-                &req.query,
-                mode,
-                clause_bm.as_ref(),
-                l0_pred,
-                doc_pred,
-                &self.policy,
-                tier,
-                &self.core,
-                limit,
-                now_s,
-                now_m,
-            )?
-        };
+        let scored = self.search.search_text_filtered(
+            &req.query,
+            if req.tv_season.is_some() {
+                QueryMode::And
+            } else {
+                mode
+            },
+            filters.mask.as_ref(),
+            l0_pred,
+            doc_pred,
+            &self.policy,
+            tier,
+            &self.core,
+            limit,
+            now_s,
+            now_m,
+        )?;
 
         let mut docs = Vec::with_capacity(scored.len());
         for sd in scored {
@@ -1681,7 +1634,7 @@ impl DaemonEngine {
             let (facet_s, facet_m) = self.fresh_now(req.now_epoch);
             let (ct, res, tot) = self.search.text_facet_counts_filtered(
                 &req.query,
-                clause_bm.as_ref(),
+                filters.mask.as_ref(),
                 l0_pred,
                 doc_pred,
                 &self.policy,
@@ -1782,29 +1735,9 @@ impl DaemonEngine {
             now_m,
         )?;
 
-        let mut linked = Vec::with_capacity(linked_ids.len());
-        for d in linked_ids {
-            let (egress_s, egress_m) = self.fresh_now(req.now_epoch);
-            if self
-                .policy
-                .authorize_egress_one(d, tier, egress_s, egress_m)?
-            {
-                linked.push(self.hydrate_hit(d, 0.0, req.include_files)?);
-            }
-        }
-        let mut unlinked = Vec::with_capacity(unlinked_ids.len());
-        for d in unlinked_ids {
-            let (egress_s, egress_m) = self.fresh_now(req.now_epoch);
-            if self
-                .policy
-                .authorize_egress_one(d, tier, egress_s, egress_m)?
-            {
-                unlinked.push(self.hydrate_hit(d, 0.0, req.include_files)?);
-            }
-        }
         Ok(LookupResponse {
-            linked,
-            unlinked,
+            linked: self.hydrate_ids(linked_ids, tier, req.now_epoch, req.include_files)?,
+            unlinked: self.hydrate_ids(unlinked_ids, tier, req.now_epoch, req.include_files)?,
             entity_found,
         })
     }
@@ -1817,51 +1750,21 @@ impl DaemonEngine {
         self.policy.lease().check(now_m)?;
         let ct_opt = req.content_type.filter(|&c| c != CT_UNKNOWN);
 
-        let search_clauses: Vec<SearchFilterClause> = req
-            .any_clauses
-            .iter()
-            .map(FilterClause::to_search_clause)
-            .collect();
-        let clause_bm = if !search_clauses.is_empty() {
-            let snap = self.policy.snapshot();
-            Some(
-                self.search
-                    .build_filter_bitmap(&search_clauses, snap.bitmap_for(tier)),
-            )
-        } else {
-            None
-        };
-        let l0_closure = |ov: &L0Doc| search_clauses.iter().any(|c| c.matches_l0(ov));
-        let l0_pred: Option<&dyn Fn(&L0Doc) -> bool> = if !search_clauses.is_empty() {
-            Some(&l0_closure)
-        } else {
-            None
-        };
-        let min_seeders = req.min_seeders;
-        let require_v1 = req.require_v1;
-        let doc_closure = |doc_id: u32| {
-            if require_v1 && !self.has_v1_hash(doc_id) {
-                return false;
-            }
-            if let Some(min_s) = min_seeders {
-                return self
-                    .swarm
-                    .read(doc_id)
-                    .ok()
-                    .and_then(|sw| sw.seeders)
-                    .is_some_and(|s| s >= min_s);
-            }
-            true
-        };
-        let doc_pred: Option<&dyn Fn(u32) -> bool> = if min_seeders.is_some() || require_v1 {
-            Some(&doc_closure)
-        } else {
-            None
-        };
-
+        let filters = self.read_filters(
+            &req.any_clauses,
+            None,
+            tier,
+            req.require_v1,
+            req.min_seeders,
+        )?;
+        let live = |doc: &L0Doc| filters.matches_l0(doc);
+        let doc = |id| filters.matches_doc(id);
+        let l0_pred: Option<&dyn Fn(&L0Doc) -> bool> = filters.mask.as_ref().map(|_| &live as _);
+        let doc_pred: Option<&dyn Fn(u32) -> bool> =
+            (req.require_v1 || req.min_seeders.is_some()).then_some(&doc);
         let doc_ids = self.search.browse_newest_filtered(
             ct_opt,
-            clause_bm.as_ref(),
+            filters.mask.as_ref(),
             l0_pred,
             doc_pred,
             &self.policy,
@@ -1872,21 +1775,12 @@ impl DaemonEngine {
             now_s,
             now_m,
         )?;
-        let mut docs = Vec::with_capacity(doc_ids.len());
-        for d in doc_ids {
-            let (egress_s, egress_m) = self.fresh_now(req.now_epoch);
-            if self
-                .policy
-                .authorize_egress_one(d, tier, egress_s, egress_m)?
-            {
-                docs.push(self.hydrate_hit(d, 0.0, req.include_files)?);
-            }
-        }
+        let docs = self.hydrate_ids(doc_ids, tier, req.now_epoch, req.include_files)?;
         let total_count = if req.include_total {
             let (count_s, count_m) = self.fresh_now(req.now_epoch);
             Some(self.search.count_browse_filtered(
                 ct_opt,
-                clause_bm.as_ref(),
+                filters.mask.as_ref(),
                 l0_pred,
                 doc_pred,
                 &self.policy,
@@ -1962,16 +1856,7 @@ impl DaemonEngine {
                 now_m,
             )?
         };
-        let mut docs = Vec::with_capacity(doc_ids.len());
-        for d in doc_ids {
-            let (egress_s, egress_m) = self.fresh_now(req.now_epoch);
-            if self
-                .policy
-                .authorize_egress_one(d, tier, egress_s, egress_m)?
-            {
-                docs.push(self.hydrate_hit(d, 0.0, req.include_files)?);
-            }
-        }
+        let docs = self.hydrate_ids(doc_ids, tier, req.now_epoch, req.include_files)?;
         Ok(RssResponse {
             docs,
             total_count: None,
@@ -1986,7 +1871,7 @@ impl DaemonEngine {
         let mut targets: Vec<u32> = Vec::with_capacity(req.doc_ids.len() + req.info_hashes.len());
         for d in req.doc_ids {
             if (d as usize) < self.core.num_docs
-                || ((d as usize) < self.policy.max_docs && self.search.l0.get_doc(d).is_some())
+                || ((d as usize) < self.policy.max_docs && self.search.l0.shared_doc(d).is_some())
             {
                 targets.push(d);
             }
@@ -1998,16 +1883,7 @@ impl DaemonEngine {
                 }
             }
         }
-        let mut docs = Vec::with_capacity(targets.len());
-        for d in targets {
-            let (egress_s, egress_m) = self.fresh_now(req.now_epoch);
-            if self
-                .policy
-                .authorize_egress_one(d, tier, egress_s, egress_m)?
-            {
-                docs.push(self.hydrate_hit(d, 0.0, true)?);
-            }
-        }
+        let docs = self.hydrate_ids(targets, tier, req.now_epoch, true)?;
         Ok(RssResponse {
             docs,
             total_count: None,
@@ -2113,7 +1989,7 @@ impl DaemonEngine {
         if let Some(ov) = self.swarm_auth_overrides.read().get(doc_id) {
             return Ok(ov);
         }
-        if let Some(l0) = self.search.l0.get_doc(doc_id) {
+        if let Some(l0) = self.search.l0.shared_doc(doc_id) {
             return Ok((l0.seeders_authoritative, l0.tracker_checked_at));
         }
         if (doc_id as usize) < self.core.num_docs {
@@ -2263,7 +2139,7 @@ impl DaemonEngine {
                     )));
                 }
                 if (d as usize) >= self.core.num_docs
-                    && self.search.l0.get_doc(d).is_none()
+                    && self.search.l0.shared_doc(d).is_none()
                     && v1_opt.is_none()
                     && v2_opt.is_none()
                 {
@@ -2418,7 +2294,7 @@ impl DaemonEngine {
         let upserted = self
             .search
             .l0
-            .upsert_batch(&batch, req.sync)
+            .upsert_batch(batch, req.sync)
             .map_err(|e| DaemonError::Internal(e.to_string()))?;
         if !assigned_ids.is_empty() {
             self.swarm_auth_overrides

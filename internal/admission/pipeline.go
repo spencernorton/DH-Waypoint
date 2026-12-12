@@ -180,7 +180,7 @@ func (p *Pipeline) Enabled() bool {
 }
 
 func (p *Pipeline) Start(ctx context.Context) {
-	if p == nil || !p.cfg.IsMappedOnly() {
+	if !p.Enabled() {
 		return
 	}
 	p.mu.Lock()
@@ -221,34 +221,37 @@ func (p *Pipeline) Stop() {
 	}
 }
 
-// Submit runs Stage 0 synchronously (<10us) and enqueues survivors for Stage 1..3.
-// Returns true if the item passed Stage 0 and was accepted into the pipeline queue.
-func (p *Pipeline) Submit(ctx context.Context, item IngestItem) bool {
-	if p == nil || !p.cfg.IsMappedOnly() {
-		return false
+// Recheck policy at dispatch, including retries and directly submitted batches.
+// Private metadata must stay out of the telemetry stream at both entry points.
+func (p *Pipeline) stage0(item *IngestItem) (protocol.InfoHash, Stage0Result) {
+	v := item.Validated
+	if v.Identities.V1 == nil && v.Identities.V2 == nil {
+		return protocol.InfoHash{}, Stage0Result{Reason: negcache.ReasonUnsafePayload, Detail: "missing_identity"}
 	}
-	if item.Validated.Identities.V1 == nil && item.Validated.Identities.V2 == nil {
-		return false
-	}
-	identity := item.Validated.Identities.Canonical()
-	t0 := time.Now()
-	s0 := EvaluateStage0WithCuration(item.Validated, p.csam, p.banning, p.namePolicy, p.cfg.AllowedMediaFamilies, p.activeCuration())
-	p.metrics.ObserveLatency("stage0", time.Since(t0))
-	if !s0.Allowed {
-		p.metrics.ObserveStage("stage0", "drop", s0.Detail)
-		p.negCache.Put(identity, s0.Reason, p.negCacheTTL(s0.Reason), time.Now())
-		if !s0.PrivacyExcluded {
+	id := v.Identities.Canonical()
+	s := EvaluateStage0WithCuration(v, p.csam, p.banning, p.namePolicy, p.cfg.AllowedMediaFamilies, p.activeCuration())
+	if !s.Allowed {
+		p.metrics.ObserveStage("stage0", "drop", s.Detail)
+		p.negCache.Put(id, s.Reason, p.negCacheTTL(s.Reason), time.Now())
+		if !s.PrivacyExcluded {
 			p.tap.Emit(TelemetryRecord{
-				Stage:      "stage0",
-				Outcome:    "drop",
-				Reason:     s0.Detail,
-				InfoHash:   identity.String(),
-				Name:       item.Validated.Info.BestName(),
-				Size:       s0.TotalSize,
-				FilesCount: s0.FilesCount,
-				PrimaryExt: s0.PrimaryExt,
+				Stage: "stage0", Outcome: "drop", Reason: s.Detail, InfoHash: id.String(),
+				Name: v.Info.BestName(), Size: s.TotalSize, FilesCount: s.FilesCount, PrimaryExt: s.PrimaryExt,
 			})
 		}
+	}
+	return id, s
+}
+
+// Submit checks local policy and queues eligible metadata for processing.
+func (p *Pipeline) Submit(ctx context.Context, item IngestItem) bool {
+	if !p.Enabled() {
+		return false
+	}
+	t0 := time.Now()
+	_, s0 := p.stage0(&item)
+	p.metrics.ObserveLatency("stage0", time.Since(t0))
+	if !s0.Allowed {
 		return false
 	}
 	p.metrics.ObserveStage("stage0", "pass", "allowed")
@@ -269,58 +272,33 @@ func (p *Pipeline) runWorker(ctx context.Context) {
 	linger := p.cfg.EffectiveBatchLinger()
 	batch := make([]IngestItem, 0, maxBatch)
 	timer := time.NewTimer(linger)
-	if !timer.Stop() {
-		select {
-		case <-timer.C:
-		default:
-		}
-	}
+	timer.Stop()
 	defer timer.Stop()
 
 	flush := func() {
 		if len(batch) == 0 {
 			return
 		}
-		_ = p.ProcessBatchImmediate(ctx, batch)
-		clear(batch) // release metadata and callbacks while the worker is idle
+		p.ProcessBatchImmediate(ctx, batch)
+		clear(batch)
 		batch = batch[:0]
 	}
+	defer flush()
 
 	for {
-		if len(batch) == 0 {
-			select {
-			case <-ctx.Done():
-				return
-			case <-p.stopCh:
-				return
-			case item := <-p.inCh:
-				batch = append(batch, item)
-				if len(batch) >= maxBatch {
-					flush()
-				} else {
-					timer.Reset(linger)
-				}
-			}
-			continue
-		}
-
 		select {
 		case <-ctx.Done():
-			flush()
 			return
 		case <-p.stopCh:
-			flush()
 			return
 		case item := <-p.inCh:
 			batch = append(batch, item)
-			if len(batch) >= maxBatch {
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
+			if len(batch) == maxBatch {
+				timer.Stop()
 				flush()
+			} else if len(batch) == 1 {
+				// Bound the wait from the first item, even under a steady trickle.
+				timer.Reset(linger)
 			}
 		case <-timer.C:
 			flush()
@@ -389,8 +367,7 @@ func (p *Pipeline) dispatchDueRetries(now time.Time) {
 	p.metrics.SetRetryDepth(len(pending))
 }
 
-// ProcessBatchImmediate executes Stage 0 (if called directly), Stage 1, Stage 2,
-// and Stage 3 synchronously on a slice of up to 32 IngestItems.
+// ProcessBatchImmediate runs all four admission stages synchronously.
 func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem) []StageOutcome {
 	outcomes := make([]StageOutcome, len(items))
 	if len(items) == 0 {
@@ -406,37 +383,16 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 	}
 
 	survivors := make([]stage1Candidate, 0, len(items))
-	now := time.Now()
 	for i, it := range items {
-		if it.Validated.Identities.V1 == nil && it.Validated.Identities.V2 == nil {
-			outcomes[i] = StageOutcome{Stage: "stage0", Reason: negcache.ReasonUnsafePayload, Detail: "missing_identity"}
-			continue
-		}
-		identity := it.Validated.Identities.Canonical()
-		s0 := EvaluateStage0WithCuration(it.Validated, p.csam, p.banning, p.namePolicy, p.cfg.AllowedMediaFamilies, p.activeCuration())
+		identity, s0 := p.stage0(&it)
 		if !s0.Allowed {
-			p.metrics.ObserveStage("stage0", "drop", s0.Detail)
-			p.negCache.Put(identity, s0.Reason, p.negCacheTTL(s0.Reason), now)
-			if !s0.PrivacyExcluded {
-				p.tap.Emit(TelemetryRecord{
-					Stage:      "stage0",
-					Outcome:    "drop",
-					Reason:     s0.Detail,
-					InfoHash:   identity.String(),
-					Name:       it.Validated.Info.BestName(),
-					Size:       s0.TotalSize,
-					FilesCount: s0.FilesCount,
-					PrimaryExt: s0.PrimaryExt,
-				})
-			}
 			outcomes[i] = StageOutcome{Identity: identity, Stage: "stage0", Reason: s0.Reason, Detail: s0.Detail}
 			continue
 		}
-		src := it.Source
-		if src == "" {
-			src = "dht"
+		if it.Source == "" {
+			it.Source = "dht"
 		}
-		tor := model.TorrentFromMetadata(it.Validated, src, p.savePieces, p.saveFilesThreshold)
+		tor := model.TorrentFromMetadata(it.Validated, it.Source, p.savePieces, p.saveFilesThreshold)
 		survivors = append(survivors, stage1Candidate{
 			idx:      i,
 			item:     it,
@@ -617,10 +573,6 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 			outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: true, Stage: "stage3", Detail: "committer_unconfigured"}
 			continue
 		}
-		src := c.item.Source
-		if src == "" {
-			src = "dht"
-		}
 		err := p.committer.CommitMapped(ctx, AdmittedRelease{
 			Identity:        c.identity,
 			Validated:       c.item.Validated,
@@ -628,7 +580,7 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 			Mapped:          mapped,
 			Target:          target,
 			ProcessorResult: res,
-			Source:          src,
+			Source:          c.item.Source,
 			Seeders:         c.item.Seeders,
 			Leechers:        c.item.Leechers,
 			EnglishDub:      englishDub,

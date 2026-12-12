@@ -55,15 +55,7 @@ func (attachTmdbContentBySearchAction) compileAction(ctx compilerContext) (actio
 						query = alias.Display
 					}
 					if alias.DirectAttach && alias.TMDBID > 0 {
-						var (
-							c   model.Content
-							err error
-						)
-						if alias.TMDBType == model.ContentTypeTvShow {
-							c, err = ctx.tmdbGetTVShowByTMDBID(alias.TMDBID)
-						} else {
-							c, err = ctx.tmdbGetMovieByTMDBID(alias.TMDBID)
-						}
+						c, err := tmdbContentByID(ctx.Context, ctx.tmdbClient, alias.TMDBType == model.ContentTypeTvShow, alias.TMDBID)
 						if err == nil {
 							cl.AttachContent(&c)
 							return cl, nil
@@ -74,27 +66,16 @@ func (attachTmdbContentBySearchAction) compileAction(ctx compilerContext) (actio
 				}
 			}
 
-			var content *model.Content
-			switch cl.ContentType.ContentType {
-			case model.ContentTypeTvShow:
-				result, searchErr := ctx.tmdbSearchTVShow(query, cl.Date.Year)
-				processingstate.Search(ctx.Context, searchErr != nil && !errors.Is(searchErr, classification.ErrUnmatched))
-				if searchErr != nil {
-					return cl, searchErr
-				}
-				content = &result
-			default:
-				if len(cl.Episodes) > 0 {
-					return cl, classification.ErrUnmatched
-				}
-				result, searchErr := ctx.tmdbSearchMovie(query, cl.Date.Year)
-				processingstate.Search(ctx.Context, searchErr != nil && !errors.Is(searchErr, classification.ErrUnmatched))
-				if searchErr != nil {
-					return cl, searchErr
-				}
-				content = &result
+			tv := cl.ContentType.ContentType == model.ContentTypeTvShow
+			if !tv && len(cl.Episodes) > 0 {
+				return cl, classification.ErrUnmatched
 			}
-			cl.AttachContent(content)
+			content, err := ctx.tmdbSearchTitle(query, cl.Date.Year, tv)
+			processingstate.Search(ctx.Context, err != nil && !errors.Is(err, classification.ErrUnmatched))
+			if err != nil {
+				return cl, err
+			}
+			cl.AttachContent(&content)
 			return cl, nil
 		},
 	}, nil

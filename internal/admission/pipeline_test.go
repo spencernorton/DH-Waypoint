@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	mi "github.com/anacrolix/torrent/metainfo"
@@ -60,7 +62,7 @@ var _ classifier.LocalSearch = stubLocalSearch{}
 type stubProcessor struct {
 	target    ProcessorTarget
 	failBatch error
-	calls     int
+	calls     atomic.Int32
 	fn        func(v1.Job) (v1.Result, error)
 }
 
@@ -68,7 +70,7 @@ func (s *stubProcessor) ActiveProcessor(context.Context) (ProcessorTarget, error
 	return s.target, nil
 }
 func (s *stubProcessor) ProcessBatch(_ context.Context, _ ProcessorTarget, jobs []v1.Job) ([]processors.BatchOutcome, error) {
-	s.calls++
+	s.calls.Add(1)
 	if s.failBatch != nil {
 		return nil, s.failBatch
 	}
@@ -243,7 +245,7 @@ func TestAdmissionPipelineEndToEndMappedOnlyInvariants(t *testing.T) {
 	require.Len(t, outs, 9)
 
 	// Stage 0 drops never reached Stage 1 processor!
-	require.Equal(t, 1, proc.calls, "Stage 1 must batch all 4 Stage-0 survivors into ONE single /v1/process_batch call")
+	require.Equal(t, 1, int(proc.calls.Load()), "Stage 1 must batch all 4 Stage-0 survivors into ONE single /v1/process_batch call")
 	require.Equal(t, negcache.ReasonCSAM, outs[0].Reason)
 	require.Equal(t, negcache.ReasonPrivate, outs[1].Reason)
 	require.Equal(t, negcache.ReasonNamePolicy, outs[2].Reason)
@@ -381,4 +383,34 @@ func TestRetryBackpressureDoesNotExhaustAttempts(t *testing.T) {
 	require.Equal(t, "ready", (<-p.inCh).Source)
 	require.Len(t, p.retries, 1)
 	require.Equal(t, "later", p.retries[0].Source)
+}
+
+func TestWorkerFlushesFullTimedAndFinalBatches(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		proc := &stubProcessor{failBatch: errors.New("synthetic outage")}
+		cfg := NewDefaultConfig()
+		cfg.Mode, cfg.Workers, cfg.BatchSize, cfg.BatchLinger = ModeMappedOnly, 1, 3, 100*time.Millisecond
+		p := NewPipeline(PipelineParams{Config: cfg, Processor: proc, Metrics: NewMetrics()})
+		p.Start(t.Context())
+		submit := func(n uint64) {
+			v := makeValidatedTorrent(n, "Synthetic.Orbit.2025.1080p.mkv", false, nil, 900000000)
+			require.True(t, p.Submit(t.Context(), IngestItem{Validated: v}))
+			synctest.Wait()
+		}
+		submit(1)
+		time.Sleep(75 * time.Millisecond)
+		submit(2)
+		require.Zero(t, int(proc.calls.Load()))
+		time.Sleep(26 * time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, 1, int(proc.calls.Load()))
+		submit(3)
+		submit(4)
+		submit(5)
+		require.Equal(t, 2, int(proc.calls.Load()))
+		submit(6)
+		p.Stop()
+		require.Equal(t, 3, int(proc.calls.Load()))
+		require.Len(t, p.retries, 6)
+	})
 }

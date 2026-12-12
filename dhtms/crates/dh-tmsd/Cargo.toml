@@ -9,6 +9,7 @@ rust-version.workspace = true
 ahash.workspace = true
 arc-swap.workspace = true
 parking_lot.workspace = true
+roaring.workspace = true
 dh-tms-core.workspace = true
 dh-tms-format.workspace = true
 dh-tms-grammar.workspace = true

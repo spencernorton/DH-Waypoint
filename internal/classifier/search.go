@@ -137,15 +137,18 @@ func (l localSearch) ContentBySearch(
 
 	episodes := searchEpisodesFromContext(ctx)
 	filtered := items
-	strictMap := make(map[model.ContentRef]bool, len(items))
+	var graceOnly map[model.ContentRef]bool
 	if ct == model.ContentTypeTvShow && hasPositiveSeasonOrEpisode(episodes) {
-		filtered = make([]search.ContentResultItem, 0, len(items))
+		filtered = items[:0]
+		graceOnly = make(map[model.ContentRef]bool)
 		for _, item := range items {
 			strictOK, graceOK := contentEpisodeFeasibility(item.Content, episodes)
 			if !graceOK {
 				continue
 			}
-			strictMap[item.Content.Ref()] = strictOK
+			if !strictOK {
+				graceOnly[item.Content.Ref()] = true
+			}
 			filtered = append(filtered, item)
 		}
 	}
@@ -164,7 +167,7 @@ func (l localSearch) ContentBySearch(
 			if baseYearPenalty != nil {
 				p += baseYearPenalty(item)
 			}
-			if strictOK, exists := strictMap[item.Content.Ref()]; exists && !strictOK {
+			if graceOnly[item.Content.Ref()] {
 				p += 50
 			}
 			return p
@@ -186,11 +189,8 @@ func (l localSearch) ContentBySearch(
 	if len(ranked) == 0 {
 		return model.Content{}, classification.ErrUnmatched
 	}
-	if abstainAmbig && year.IsNil() && len(scored) >= 2 {
-		a, b := scored[0], scored[1]
-		if sameAdmissionScore(a, b) {
-			return model.Content{}, classification.ErrUnmatched
-		}
+	if abstainAmbig && year.IsNil() && ambiguousTop(scored) {
+		return model.Content{}, classification.ErrUnmatched
 	}
 
 	return ranked[0].Content, nil
@@ -330,31 +330,17 @@ func localContentSearchQueries(title string, fuzzyMatchEnabled bool) []string {
 
 	queries := []string{fmt.Sprintf("\"%s\"", title)}
 	if fuzzyMatchEnabled {
-		if q := tokenAndSearchQuery(title); q != "" {
-			queries = append(queries, q)
+		tokens := dedupeStrings(fts.TokenizeFlat(title))
+		if len(tokens) > 0 {
+			queries = append(queries, strings.Join(tokens, " "))
 		}
-		if q := tokenOrSearchQuery(title); q != "" && q != title {
-			queries = append(queries, q)
+		if significant := significantSearchTokens(tokens); len(significant) >= 2 {
+			if q := strings.Join(significant, " | "); q != title {
+				queries = append(queries, q)
+			}
 		}
 	}
-
 	return dedupeStrings(queries)
-}
-
-func tokenAndSearchQuery(title string) string {
-	tokens := dedupeStrings(fts.TokenizeFlat(title))
-	if len(tokens) == 0 {
-		return ""
-	}
-	return strings.Join(tokens, " ")
-}
-
-func tokenOrSearchQuery(title string) string {
-	tokens := significantSearchTokens(fts.TokenizeFlat(title))
-	if len(tokens) < 2 {
-		return ""
-	}
-	return strings.Join(tokens, " | ")
 }
 
 var weakSearchTokens = map[string]struct{}{
@@ -365,22 +351,13 @@ var weakSearchTokens = map[string]struct{}{
 
 func significantSearchTokens(tokens []string) []string {
 	out := make([]string, 0, len(tokens))
-	seen := make(map[string]struct{}, len(tokens))
 	for _, tok := range tokens {
-		if len(tok) < 2 {
-			continue
+		if _, weak := weakSearchTokens[tok]; !weak && len(tok) >= 2 {
+			out = append(out, tok)
 		}
-		if _, weak := weakSearchTokens[tok]; weak {
-			continue
-		}
-		if _, ok := seen[tok]; ok {
-			continue
-		}
-		seen[tok] = struct{}{}
-		out = append(out, tok)
 	}
 	if len(out) == 0 {
-		return dedupeStrings(tokens)
+		return tokens
 	}
 	return out
 }

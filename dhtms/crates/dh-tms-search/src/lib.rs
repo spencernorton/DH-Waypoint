@@ -42,7 +42,8 @@ pub enum QueryMode {
 
 /// Structured conjunctive filter clause evaluated as a disjunction (`any_clauses`)
 /// across base static facet RoaringBitmaps and live L0 overlay documents.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
 pub struct SearchFilterClause {
     pub content_type: Option<u8>,
     pub resolutions: Vec<u8>,
@@ -455,47 +456,29 @@ impl CustomSearchBuilder {
 
     pub fn index_doc_episodes(&mut self, doc_id: u32, entity_id: u32, episodes: &[EpisodeSpec]) {
         for &ep in episodes {
-            match ep {
-                EpisodeSpec::WholeSeason(s) => {
-                    self.ep_to_docs
-                        .entry(ep_key_global_whole_season(s))
-                        .or_default()
-                        .insert(doc_id);
-                    self.ep_to_docs
-                        .entry(ep_key_global_any_season(s))
-                        .or_default()
-                        .insert(doc_id);
-                    if entity_id != 0 {
-                        self.ep_to_docs
-                            .entry(ep_key_entity_whole_season(entity_id, s))
-                            .or_default()
-                            .insert(doc_id);
-                        self.ep_to_docs
-                            .entry(ep_key_entity_any_season(entity_id, s))
-                            .or_default()
-                            .insert(doc_id);
-                    }
-                }
-                EpisodeSpec::Episode(s, e) => {
-                    self.ep_to_docs
-                        .entry(ep_key_global_episode(s, e))
-                        .or_default()
-                        .insert(doc_id);
-                    self.ep_to_docs
-                        .entry(ep_key_global_any_season(s))
-                        .or_default()
-                        .insert(doc_id);
-                    if entity_id != 0 {
-                        self.ep_to_docs
-                            .entry(ep_key_entity_episode(entity_id, s, e))
-                            .or_default()
-                            .insert(doc_id);
-                        self.ep_to_docs
-                            .entry(ep_key_entity_any_season(entity_id, s))
-                            .or_default()
-                            .insert(doc_id);
-                    }
-                }
+            let (season, global, linked) = match ep {
+                EpisodeSpec::WholeSeason(s) => (
+                    s,
+                    ep_key_global_whole_season(s),
+                    ep_key_entity_whole_season(entity_id, s),
+                ),
+                EpisodeSpec::Episode(s, e) => (
+                    s,
+                    ep_key_global_episode(s, e),
+                    ep_key_entity_episode(entity_id, s, e),
+                ),
+            };
+            self.ep_to_docs.entry(global).or_default().insert(doc_id);
+            self.ep_to_docs
+                .entry(ep_key_global_any_season(season))
+                .or_default()
+                .insert(doc_id);
+            if entity_id != 0 {
+                self.ep_to_docs.entry(linked).or_default().insert(doc_id);
+                self.ep_to_docs
+                    .entry(ep_key_entity_any_season(entity_id, season))
+                    .or_default()
+                    .insert(doc_id);
             }
         }
     }
@@ -1261,14 +1244,14 @@ impl CustomSearchPlane {
 
         let snap = policy.snapshot();
         let base_mask = snap.bitmap_for(tier);
-        let effective_mask_owned;
-        let mask: &RoaringBitmap = match extra_filter {
-            Some(f) => {
-                effective_mask_owned = base_mask & f;
-                &effective_mask_owned
-            }
-            None => base_mask,
-        };
+        // Remove replaced base postings before the top-k cutoff. Removing them
+        // only after ranking can turn a full page into an empty one.
+        let mut filtered = extra_filter.map(|f| base_mask & f);
+        if self.l0.has_entries() {
+            self.l0
+                .exclude_superseded(filtered.get_or_insert_with(|| base_mask.clone()));
+        }
+        let mask = filtered.as_ref().unwrap_or(base_mask);
         if mask.is_empty() && !self.l0.has_entries() {
             return Ok(Vec::new());
         }
@@ -1339,7 +1322,7 @@ impl CustomSearchPlane {
                 let mut seen: HashSet<u32> = res.iter().map(|s| s.doc_id).collect();
                 for (doc_id, score) in l0_hits {
                     let l0_ok = if let Some(pred) = l0_pred {
-                        self.l0.get_doc(doc_id).is_some_and(|ov| pred(&ov))
+                        self.l0.shared_doc(doc_id).is_some_and(|ov| pred(&ov))
                     } else {
                         extra_filter.is_none_or(|f| f.contains(doc_id))
                     };
@@ -1364,12 +1347,12 @@ impl CustomSearchPlane {
         if mode == QueryMode::Phrase && raw_toks.len() >= 2 {
             let mut filtered = Vec::with_capacity(top_k);
             for sd in res {
-                let name_owned = if let Some(ov) = self.l0.get_doc(sd.doc_id) {
-                    ov.name
-                } else {
-                    core.get_name(sd.doc_id)?.to_owned()
+                let live = self.l0.shared_doc(sd.doc_id);
+                let name = match &live {
+                    Some(doc) => doc.name.as_str(),
+                    None => core.get_name(sd.doc_id)?,
                 };
-                let ntoks = tokenize_alnum(&name_owned);
+                let ntoks = tokenize_alnum(name);
                 if contains_subslice(&ntoks, &raw_toks) {
                     filtered.push(sd);
                     if filtered.len() >= top_k {
@@ -2109,6 +2092,48 @@ impl CustomSearchPlane {
         Ok(total)
     }
 
+    // A single episode also matches whole-season packs. Season-only requests
+    // use the index containing all episodes, including high episode numbers.
+    fn episode_mask(
+        &self,
+        entity: Option<u32>,
+        s: u16,
+        ep: Option<u16>,
+    ) -> Result<RoaringBitmap, SearchError> {
+        let key = match (entity, ep) {
+            (Some(id), Some(e)) => ep_key_entity_episode(id, s, e),
+            (Some(id), None) => ep_key_entity_any_season(id, s),
+            (None, Some(e)) => ep_key_global_episode(s, e),
+            (None, None) => ep_key_global_any_season(s),
+        };
+        let mut mask = self.ep_bms.get_bitmap(key)?.unwrap_or_default();
+        if ep.is_some() {
+            let packs = entity.map_or_else(
+                || ep_key_global_whole_season(s),
+                |id| ep_key_entity_whole_season(id, s),
+            );
+            if let Some(bm) = self.ep_bms.get_bitmap(packs)? {
+                mask |= bm;
+            }
+        }
+        Ok(mask)
+    }
+
+    /// Restrict base documents to TV or unclassified releases for this episode.
+    pub fn tv_mask(
+        &self,
+        s: u16,
+        ep: Option<u16>,
+        extra: Option<&RoaringBitmap>,
+    ) -> Result<RoaringBitmap, SearchError> {
+        let mut mask = self.episode_mask(None, s, ep)?;
+        mask &= &self.facet_ct[CT_TV_SHOW as usize] | &self.facet_ct[CT_UNKNOWN as usize];
+        if let Some(f) = extra {
+            mask &= f;
+        }
+        Ok(mask)
+    }
+
     /// Hardened Torznab ID + Fixed Two-Tier Unlinked Fallback:
     /// - Per-entity episode keys (no 0..=200 cap, no 0xFFFF sentinel collision!)
     /// - Tier 1: exact normalized `strict_title_hashes` + multi-word `family_hashes` (allowing `CT_UNKNOWN`!)
@@ -2169,65 +2194,19 @@ impl CustomSearchPlane {
         let mask = snap.bitmap_for(tier);
         let metas = core.metas();
 
-        // 1. Linked lookup using per-entity episode keys!
-        let mut linked_bm = if entity_id != 0 {
-            if let Some((s, ep_opt)) = season_ep {
-                match ep_opt {
-                    Some(ep) => {
-                        let mut bm = self
-                            .ep_bms
-                            .get_bitmap(ep_key_entity_episode(entity_id, s, ep))?
-                            .unwrap_or_default();
-                        if let Some(wb) = self
-                            .ep_bms
-                            .get_bitmap(ep_key_entity_whole_season(entity_id, s))?
-                        {
-                            bm |= wb;
-                        }
-                        bm
-                    }
-                    None => self
-                        .ep_bms
-                        .get_bitmap(ep_key_entity_any_season(entity_id, s))?
-                        .unwrap_or_default(),
-                }
-            } else {
-                self.entity_bms
-                    .get_bitmap(entity_id as u64)?
-                    .unwrap_or_default()
-            }
-        } else {
-            RoaringBitmap::new()
+        let mut linked_bm = match (entity_id, season_ep) {
+            (0, _) => RoaringBitmap::new(),
+            (id, Some((s, ep))) => self.episode_mask(Some(id), s, ep)?,
+            (id, None) => self.entity_bms.get_bitmap(id as u64)?.unwrap_or_default(),
         };
         linked_bm &= mask;
 
         let has_l0 = self.l0.has_entries();
-        let doc_pub_epoch = |d: u32| -> u32 {
-            if let Some(ov) = self.l0.get_doc(d) {
-                ov.published_epoch
-            } else {
-                metas
-                    .get(d as usize)
-                    .map(|m| m.published_epoch)
-                    .unwrap_or(0)
-            }
-        };
-        let doc_ct_year = |d: u32| -> (u8, u16) {
-            if let Some(ov) = self.l0.get_doc(d) {
-                (ov.content_type, ov.year)
-            } else if let Some(m) = metas.get(d as usize) {
-                (m.content_type, m.year)
-            } else {
-                (CT_UNKNOWN, 0)
-            }
-        };
-
-        // Already ordered newest-first within each content_type! Collect and sort by (published_epoch DESC, doc_id ASC)
+        let live_links = self.l0.entity_hits(entity_id, season_ep, &mut linked_bm);
         let mut linked_keys: Vec<_> = linked_bm
             .iter()
             .filter(|&d| {
-                (!has_l0 || !self.l0.is_superseded(d))
-                    && !policy.is_denied_atomic(d)
+                !policy.is_denied_atomic(d)
                     && (tier != PolicyTier::Payload || policy.payload_expires_at(d) > now_epoch_sec)
                     && doc_pred.is_none_or(|p| p(d))
             })
@@ -2237,18 +2216,10 @@ impl CustomSearchPlane {
                     .map(|m| (std::cmp::Reverse(m.published_epoch), d))
             })
             .collect();
-        if has_l0 && entity_id != 0 {
-            let mut seen_linked: HashSet<u32> = linked_keys.iter().map(|&(_, d)| d).collect();
-            for (d, epoch) in self.l0.entity_hits(entity_id, season_ep) {
-                if !seen_linked.insert(d) {
-                    continue;
-                }
-                if doc_pred.is_some_and(|p| !p(d)) {
-                    continue;
-                }
-                if !policy.authorize_egress_one(d, tier, now_epoch_sec, now_ms)? {
-                    continue;
-                }
+        for (d, epoch) in live_links {
+            if doc_pred.is_none_or(|p| p(d))
+                && policy.authorize_egress_one(d, tier, now_epoch_sec, now_ms)?
+            {
                 linked_keys.push((std::cmp::Reverse(epoch), d));
             }
         }
@@ -2290,25 +2261,9 @@ impl CustomSearchPlane {
             query_token_sets.push(toks);
         }
 
-        // Unlinked episode filter (global episode keys, NO 0..=200 cap!)
-        let global_ep_mask: Option<RoaringBitmap> = match season_ep {
-            Some((s, Some(ep))) => {
-                let mut bm = self
-                    .ep_bms
-                    .get_bitmap(ep_key_global_episode(s, ep))?
-                    .unwrap_or_default();
-                if let Some(wb) = self.ep_bms.get_bitmap(ep_key_global_whole_season(s))? {
-                    bm |= wb;
-                }
-                Some(bm)
-            }
-            Some((s, None)) => Some(
-                self.ep_bms
-                    .get_bitmap(ep_key_global_any_season(s))?
-                    .unwrap_or_default(),
-            ),
-            None => None,
-        };
+        let global_ep_mask = season_ep
+            .map(|(s, ep)| self.episode_mask(None, s, ep))
+            .transpose()?;
 
         // Allowed content_types: requested ct_filter OR unclassified CT_UNKNOWN!
         let mut unlinked_cands = RoaringBitmap::new();
@@ -2331,115 +2286,80 @@ impl CustomSearchPlane {
         let mut seen_unlinked: HashSet<u32> = linked.iter().copied().collect();
         let mut unlinked: Vec<u32> = Vec::with_capacity(needed);
 
-        // Tier 1 candidates: check CT (requested or CT_UNKNOWN) and per-candidate year compatibility!
-        let mut t1_docs: Vec<u32> = unlinked_cands
-            .iter()
-            .filter(|&d| {
-                if (has_l0 && self.l0.is_superseded(d))
-                    || seen_unlinked.contains(&d)
-                    || policy.is_denied_atomic(d)
-                    || (tier == PolicyTier::Payload
-                        && policy.payload_expires_at(d) <= now_epoch_sec)
-                    || doc_pred.is_some_and(|p| !p(d))
-                {
-                    return false;
-                }
-                let (dct, dyr) = doc_ct_year(d);
-                if ct_filter != CT_UNKNOWN && dct != ct_filter && dct != CT_UNKNOWN {
-                    return false;
-                }
-                // Per-candidate year check (ZERO whole-corpus year bitmap unions!)
-                if canonical_year > 0 && dyr > 0 {
-                    let diff = (dyr as i32) - (canonical_year as i32);
-                    if ct_filter == CT_MOVIE && !(-1..=1).contains(&diff) {
-                        return false;
-                    }
-                    if ct_filter == CT_TV_SHOW && diff < -1 {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
+        // Rank both title indexes by requested type, newest date, then doc ID.
+        // Read each candidate once. A live update replaces its base row.
+        let mut ranked = Vec::new();
+        let mut consider = |d: u32, ct: u8, year: u16, epoch: u32| {
+            if (ct_filter == CT_UNKNOWN || ct == ct_filter || ct == CT_UNKNOWN)
+                && unlinked_year_compatible(ct_filter, canonical_year, year, &[])
+            {
+                ranked.push((
+                    ct_filter != CT_UNKNOWN && ct != ct_filter,
+                    std::cmp::Reverse(epoch),
+                    d,
+                    year,
+                ));
+            }
+        };
         if has_l0 {
-            let mut seen_t1: HashSet<u32> = t1_docs.iter().copied().collect();
-            let mut l0_cands: Vec<u32> = Vec::new();
-            for &sh in &strict_set {
-                l0_cands.extend(self.l0.lookup_strict_title(sh));
-            }
-            for &fh in &multi_family_set {
-                l0_cands.extend(self.l0.lookup_family(fh));
-            }
-            for d in l0_cands {
-                if seen_unlinked.contains(&d) || !seen_t1.insert(d) {
-                    continue;
+            self.l0.exclude_superseded(&mut unlinked_cands);
+        }
+        for d in unlinked_cands.iter() {
+            if !seen_unlinked.contains(&d)
+                && !policy.is_denied_atomic(d)
+                && (tier != PolicyTier::Payload || policy.payload_expires_at(d) > now_epoch_sec)
+                && doc_pred.is_none_or(|p| p(d))
+            {
+                if let Some(m) = metas.get(d as usize) {
+                    consider(d, m.content_type, m.year, m.published_epoch);
                 }
-                let Some(ov) = self.l0.get_doc(d) else {
-                    continue;
-                };
-                if ov.entity_id != 0 {
-                    continue;
-                }
-                if doc_pred.is_some_and(|p| !p(d)) {
-                    continue;
-                }
-                if !policy.authorize_egress_one(d, tier, now_epoch_sec, now_ms)? {
-                    continue;
-                }
-                if let Some((s, ep_opt)) = season_ep {
-                    if !l0::doc_matches_episode(&ov.episodes, s, ep_opt) {
-                        continue;
-                    }
-                }
-                if ct_filter != CT_UNKNOWN
-                    && ov.content_type != ct_filter
-                    && ov.content_type != CT_UNKNOWN
-                {
-                    continue;
-                }
-                if canonical_year > 0 && ov.year > 0 {
-                    let diff = (ov.year as i32) - (canonical_year as i32);
-                    if ct_filter == CT_MOVIE && !(-1..=1).contains(&diff) {
-                        continue;
-                    }
-                    if ct_filter == CT_TV_SHOW && diff < -1 {
-                        continue;
-                    }
-                }
-                t1_docs.push(d);
             }
         }
-        t1_docs.sort_unstable_by(|&a, &b| {
-            let (cta, _) = doc_ct_year(a);
-            let (ctb, _) = doc_ct_year(b);
-            let ta = (ct_filter != CT_UNKNOWN && cta == ct_filter) as u8;
-            let tb = (ct_filter != CT_UNKNOWN && ctb == ct_filter) as u8;
-            tb.cmp(&ta)
-                .then_with(|| doc_pub_epoch(b).cmp(&doc_pub_epoch(a)))
-                .then_with(|| a.cmp(&b))
-        });
-
-        for d in t1_docs {
-            if unlinked.len() >= needed {
-                break;
-            }
-            let (_, dyr) = doc_ct_year(d);
-            // Refine TV S1-only year rule if needed via fast name parse
-            if ct_filter == CT_TV_SHOW && canonical_year > 0 && dyr > 0 {
-                let name_opt = if let Some(ov) = self.l0.get_doc(d) {
-                    Some(ov.name)
-                } else {
-                    core.get_name(d).ok().map(str::to_owned)
+        if has_l0 {
+            let candidates = strict_set
+                .iter()
+                .flat_map(|&h| self.l0.lookup_strict_title(h))
+                .chain(
+                    multi_family_set
+                        .iter()
+                        .flat_map(|&h| self.l0.lookup_family(h)),
+                );
+            let mut seen = HashSet::new();
+            for d in candidates {
+                if !seen.insert(d) || seen_unlinked.contains(&d) || doc_pred.is_some_and(|p| !p(d))
+                {
+                    continue;
+                }
+                let Some(ov) = self.l0.shared_doc(d) else {
+                    continue;
                 };
-                if let Some(name) = name_opt {
-                    let pr = parse_release_name(&name);
-                    if !unlinked_year_compatible(ct_filter, canonical_year, pr.year, &pr.episodes) {
-                        continue;
-                    }
+                if ov.entity_id == 0
+                    && season_ep.is_none_or(|(s, e)| l0::doc_matches_episode(&ov.episodes, s, e))
+                    && policy.authorize_egress_one(d, tier, now_epoch_sec, now_ms)?
+                {
+                    consider(d, ov.content_type, ov.year, ov.published_epoch);
                 }
             }
-            seen_unlinked.insert(d);
-            unlinked.push(d);
+        }
+        ranked.sort_unstable();
+        for (_, _, d, year) in ranked {
+            if unlinked.len() == needed {
+                break;
+            }
+            if ct_filter == CT_TV_SHOW && canonical_year > 0 && year > 0 {
+                let live = self.l0.shared_doc(d);
+                let name = match &live {
+                    Some(doc) => doc.name.as_str(),
+                    None => core.get_name(d)?,
+                };
+                let pr = parse_release_name(name);
+                if !unlinked_year_compatible(ct_filter, canonical_year, pr.year, &pr.episodes) {
+                    continue;
+                }
+            }
+            if seen_unlinked.insert(d) {
+                unlinked.push(d);
+            }
         }
 
         // Tier 2 bounded token-conjunctive backstop: prioritize typed ct_filter pass BEFORE CT_UNKNOWN pass!
@@ -2585,46 +2505,9 @@ impl CustomSearchPlane {
         now_epoch_sec: u32,
         now_ms: u64,
     ) -> Result<Vec<ScoredDoc>, SearchError> {
-        let mut ep_bm = match episode {
-            Some(ep) => {
-                let mut bm = self
-                    .ep_bms
-                    .get_bitmap(ep_key_global_episode(season, ep))?
-                    .unwrap_or_default();
-                if let Some(wb) = self.ep_bms.get_bitmap(ep_key_global_whole_season(season))? {
-                    bm |= wb;
-                }
-                bm
-            }
-            None => self
-                .ep_bms
-                .get_bitmap(ep_key_global_any_season(season))?
-                .unwrap_or_default(),
-        };
-        // Allow TV_SHOW OR CT_UNKNOWN so unclassified new TV episodes aren't hidden!
-        let mut ct_ok = self.facet_ct[CT_TV_SHOW as usize].clone();
-        ct_ok |= &self.facet_ct[CT_UNKNOWN as usize];
-        ep_bm &= &ct_ok;
-        if let Some(f) = extra_filter {
-            ep_bm &= f;
-        }
-        let mut l0_ep_docs: HashSet<u32> = HashSet::new();
-        if self.l0.has_entries() {
-            for d in self.l0.matching_episode_docs(season, episode) {
-                if let Some(ov) = self.l0.get_doc(d) {
-                    if (ov.content_type == CT_TV_SHOW || ov.content_type == CT_UNKNOWN)
-                        && l0_pred.is_none_or(|p| p(&ov))
-                    {
-                        ep_bm.insert(d);
-                        l0_ep_docs.insert(d);
-                    }
-                }
-            }
-        }
-        if ep_bm.is_empty() {
-            return Ok(Vec::new());
-        }
-        let combined_l0 = |ov: &l0::L0Doc| l0_ep_docs.contains(&ov.doc_id);
+        let ep_bm = self.tv_mask(season, episode, extra_filter)?;
+        let combined_l0 =
+            |doc: &l0::L0Doc| doc.matches_tv(season, episode) && l0_pred.is_none_or(|p| p(doc));
         self.search_text_filtered(
             title,
             QueryMode::And,
@@ -3158,7 +3041,7 @@ impl CustomSearchPlane {
                 if doc_pred.is_some_and(|p| !p(doc_id)) {
                     continue;
                 }
-                let Some(ov) = self.l0.get_doc(doc_id) else {
+                let Some(ov) = self.l0.shared_doc(doc_id) else {
                     continue;
                 };
                 if let Some(pred) = l0_pred {

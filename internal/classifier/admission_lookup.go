@@ -29,10 +29,7 @@ func searchIncludeAdult(ctx context.Context) bool {
 	if ctx == nil {
 		return false
 	}
-	v, ok := ctx.Value(searchIncludeAdultKey{}).(bool)
-	if !ok {
-		return false
-	}
+	v, _ := ctx.Value(searchIncludeAdultKey{}).(bool)
 	return v
 }
 
@@ -49,119 +46,66 @@ func LookupTMDBBySearch(
 	preferEnglish bool,
 	abstainAmbiguousNoYear bool,
 ) (model.Content, error) {
-	if client == nil || title == "" {
+	tv := ct == model.ContentTypeTvShow
+	if client == nil || title == "" || (!tv && len(episodes) > 0) {
 		return model.Content{}, classification.ErrUnmatched
 	}
-	queryYear := int(year)
-
-	includeAdult := searchIncludeAdult(ctx)
-
-	if ct == model.ContentTypeTvShow {
-		res, err := client.SearchTv(ctx, tmdb.SearchTvRequest{
-			Query:        title,
-			IncludeAdult: includeAdult,
-		})
-		if err != nil {
-			return model.Content{}, err
-		}
-		ranked, scored := rankMatchCandidatesScored[tmdb.SearchTvResult](
-			title,
-			res.Results,
-			func(item tmdb.SearchTvResult) []string { return []string{item.Name, item.OriginalName} },
-			func(item tmdb.SearchTvResult) int {
-				return yearProximityPenalty(queryYear, yearFromDateString(item.FirstAirDate))
-			},
-			func(item tmdb.SearchTvResult) candidateTieBreak {
-				return candidateTieBreak{
-					PreferLang: preferEnglish && item.OriginalLanguage == "en",
-					Popularity: item.Popularity,
-					VoteCount:  item.VoteCount,
-				}
-			},
-			true,
-		)
-		if len(ranked) == 0 {
-			return model.Content{}, classification.ErrUnmatched
-		}
-		if hasPositiveSeasonOrEpisode(episodes) {
-			// A popularity tie-break cannot establish which namesake owns
-			// the episode. Check the best feasible hit and any equal rivals,
-			// with a hard limit on detail requests even for ambiguous names.
-			var best model.Content
-			bestIdx := -1
-			for i, candidate := range ranked {
-				if bestIdx >= 0 && (!abstainAmbiguousNoYear || !year.IsNil() || !sameAdmissionScore(scored[bestIdx], scored[i])) {
-					break
-				}
-				if i == 3 {
-					return model.Content{}, classification.ErrUnmatched
-				}
-				det, derr := tmdbContentByID(ctx, client, true, candidate.ID)
-				if errors.Is(derr, classification.ErrUnmatched) {
-					continue
-				}
-				if derr != nil {
-					return model.Content{}, derr
-				}
-				if strict, _ := contentEpisodeFeasibility(det, episodes); !strict {
-					continue
-				}
-				if bestIdx >= 0 {
-					return model.Content{}, classification.ErrUnmatched
-				}
-				best, bestIdx = det, i
-			}
-			if bestIdx < 0 {
-				return model.Content{}, classification.ErrUnmatched
-			}
-			return best, nil
-		}
-		if abstainAmbiguousNoYear && year.IsNil() && len(scored) >= 2 {
-			a, b := scored[0], scored[1]
-			if sameAdmissionScore(a, b) {
-				return model.Content{}, classification.ErrUnmatched
-			}
-		}
-		return tmdbContentByID(ctx, client, true, ranked[0].ID)
-	}
-
-	if len(episodes) > 0 {
-		return model.Content{}, classification.ErrUnmatched
-	}
-	res, err := client.SearchMovie(ctx, tmdb.SearchMovieRequest{
-		Query:        title,
-		IncludeAdult: includeAdult,
-	})
+	q := tmdbTitleQuery{title: title, year: year, fuzzy: true, includeAdult: searchIncludeAdult(ctx), preferEnglish: preferEnglish}
+	ranked, scores, err := q.search(ctx, client, tv)
 	if err != nil {
 		return model.Content{}, err
 	}
-	ranked, scored := rankMatchCandidatesScored[tmdb.SearchMovieResult](
-		title,
-		res.Results,
-		func(item tmdb.SearchMovieResult) []string { return []string{item.Title, item.OriginalTitle} },
-		func(item tmdb.SearchMovieResult) int {
-			return yearProximityPenalty(queryYear, yearFromDateString(item.ReleaseDate))
-		},
-		func(item tmdb.SearchMovieResult) candidateTieBreak {
-			return candidateTieBreak{
-				PreferLang: preferEnglish && item.OriginalLanguage == "en",
-				Popularity: item.Popularity,
-				VoteCount:  item.VoteCount,
-			}
-		},
-		true,
-	)
-	// Keep the local movie search year window on remote fallback too.
-	if len(ranked) == 0 || scored[0].penalty > 1 {
+
+	checkTies := abstainAmbiguousNoYear && year.IsNil()
+	if tv && hasPositiveSeasonOrEpisode(episodes) {
+		return matchSeries(ctx, client, episodes, ranked, scores, checkTies)
+	}
+	if (!tv && scores[0].penalty > 1) || (checkTies && ambiguousTop(scores)) {
 		return model.Content{}, classification.ErrUnmatched
 	}
-	if abstainAmbiguousNoYear && year.IsNil() && len(scored) >= 2 {
-		a, b := scored[0], scored[1]
-		if sameAdmissionScore(a, b) {
+	content, err := tmdbContentByID(ctx, client, tv, ranked[0].id)
+	// A search result may lack a year or have an outdated release date.
+	if err == nil && !tv && yearProximityPenalty(int(year), int(content.ReleaseYear)) > 1 {
+		return model.Content{}, classification.ErrUnmatched
+	}
+	return content, err
+}
+
+// Check the best feasible series and equally ranked rivals. Popularity
+// cannot establish which namesake owns a yearless episode.
+func matchSeries(ctx context.Context, client tmdb.Client, episodes model.Episodes, ranked []tmdbCandidate, scored []scoredMatchCandidate, checkTies bool) (model.Content, error) {
+	var best model.Content
+	bestIdx := -1
+	for i, candidate := range ranked {
+		if bestIdx >= 0 && (!checkTies || !sameAdmissionScore(scored[bestIdx], scored[i])) {
+			break
+		}
+		if i == maxSeriesProbes {
 			return model.Content{}, classification.ErrUnmatched
 		}
+		det, derr := tmdbContentByID(ctx, client, true, candidate.id)
+		if errors.Is(derr, classification.ErrUnmatched) {
+			continue
+		}
+		if derr != nil {
+			return model.Content{}, derr
+		}
+		if strict, _ := contentEpisodeFeasibility(det, episodes); !strict {
+			continue
+		}
+		if bestIdx >= 0 {
+			return model.Content{}, classification.ErrUnmatched
+		}
+		best, bestIdx = det, i
 	}
-	return tmdbContentByID(ctx, client, false, ranked[0].ID)
+	if bestIdx < 0 {
+		return model.Content{}, classification.ErrUnmatched
+	}
+	return best, nil
+}
+
+func ambiguousTop(scores []scoredMatchCandidate) bool {
+	return len(scores) > 1 && sameAdmissionScore(scores[0], scores[1])
 }
 
 func sameAdmissionScore(a, b scoredMatchCandidate) bool {

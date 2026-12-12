@@ -85,7 +85,8 @@ func BenchmarkRankAdmissionAliases(b *testing.B) {
 
 type admissionMovieCatalog struct {
 	tmdb.Client
-	details int
+	details    int
+	detailDate string
 }
 
 func (m *admissionMovieCatalog) SearchMovie(context.Context, tmdb.SearchMovieRequest) (tmdb.SearchMovieResponse, error) {
@@ -93,10 +94,10 @@ func (m *admissionMovieCatalog) SearchMovie(context.Context, tmdb.SearchMovieReq
 }
 func (m *admissionMovieCatalog) MovieDetails(context.Context, tmdb.MovieDetailsRequest) (tmdb.MovieDetailsResponse, error) {
 	m.details++
-	return tmdb.MovieDetailsResponse{ID: 77, Title: "Synthetic Orbit", ReleaseDate: "2002-01-01"}, nil
+	return tmdb.MovieDetailsResponse{ID: 77, Title: "Synthetic Orbit", ReleaseDate: m.detailDate}, nil
 }
 func TestAdmissionMovieRejectsDistantYearBeforeFetchingDetails(t *testing.T) {
-	m := new(admissionMovieCatalog)
+	m := &admissionMovieCatalog{detailDate: "2002-01-01"}
 	_, err := LookupTMDBBySearch(t.Context(), m, model.ContentTypeMovie, "Synthetic Orbit", 2023, nil, false, true)
 	require.ErrorIs(t, err, classification.ErrUnmatched)
 	require.Zero(t, m.details)
@@ -104,4 +105,8 @@ func TestAdmissionMovieRejectsDistantYearBeforeFetchingDetails(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "77", c.ID)
 	require.Equal(t, 1, m.details)
+	// Details can disagree with a stale summary of a namesake.
+	m.detailDate = "2025-07-12"
+	_, err = LookupTMDBBySearch(t.Context(), m, model.ContentTypeMovie, "Synthetic Orbit", 2002, nil, false, true)
+	require.ErrorIs(t, err, classification.ErrUnmatched)
 }
