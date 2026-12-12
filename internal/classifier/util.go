@@ -131,7 +131,7 @@ func rankMatchCandidatesScored[T any](
 					idx: i, levDist: 0, tsr: 1.0, penalty: penalty,
 					preferLang: tb.PreferLang, popularity: tb.Popularity, voteCount: tb.VoteCount,
 				})
-				continue
+				break
 			}
 
 			var normCand string
@@ -144,6 +144,15 @@ func rankMatchCandidatesScored[T any](
 				continue
 			}
 
+			// An exact normalized title is already optimal for this item.
+			// Keep scoring other items so aliases and ties still compete.
+			if normCand == normTarget {
+				consider(scoredMatchCandidate{
+					idx: i, levDist: 0, tsr: 1, penalty: penalty,
+					preferLang: tb.PreferLang, popularity: tb.Popularity, voteCount: tb.VoteCount,
+				})
+				break
+			}
 			if !targetIsJP && firstToken(normCand) != targetFirstTok {
 				continue
 			}

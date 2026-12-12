@@ -7,10 +7,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
 	"github.com/spencernorton/DH-Waypoint/internal/database/filebundles"
+	"github.com/spencernorton/DH-Waypoint/internal/database/swarm"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
 	"github.com/spencernorton/DH-Waypoint/internal/processor"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
-	"gorm.io/gen"
 	"gorm.io/gorm/clause"
 )
 
@@ -189,67 +189,87 @@ func (c *crawler) runPersistSources(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case scrapes := <-c.persistSources.Out():
-			srcs := make([]*model.TorrentsTorrentSource, 0, len(scrapes))
-
-			hashSet := make(map[protocol.ID]struct{}, len(scrapes))
-			for _, s := range scrapes {
-				if _, ok := hashSet[s.infoHash]; ok {
-					continue
-				}
-
-				hashSet[s.infoHash] = struct{}{}
-
-				if src, err := createTorrentSourceModel(s); err != nil {
-					c.logger.Errorf("error creating torrent source model: %s", err.Error())
-				} else {
-					srcs = append(srcs, &src)
-				}
+			count, err := c.persistScrapes(ctx, scrapes)
+			if err != nil {
+				c.logger.Errorf("error persisting torrent sources: %s", err)
+				continue
 			}
-
-			if persistErr := c.dao.WithContext(ctx).TorrentsTorrentSource.Clauses(
-				clause.OnConflict{
-					Columns: []clause.Column{
-						{Name: string(c.dao.TorrentsTorrentSource.InfoHash.ColumnName())},
-						{Name: string(c.dao.TorrentsTorrentSource.Source.ColumnName())},
-					},
-					DoUpdates: clause.AssignmentColumns([]string{
-						string(c.dao.TorrentsTorrentSource.Seeders.ColumnName()),
-						string(c.dao.TorrentsTorrentSource.Leechers.ColumnName()),
-						// sets to null, fixes torrents indexed before 0.8.0 with published_at
-						// 0001-01-01 00:00:00+00:
-						string(c.dao.TorrentsTorrentSource.PublishedAt.ColumnName()),
-						string(c.dao.TorrentsTorrentSource.UpdatedAt.ColumnName()),
-					}),
-				},
-			).Where(
-				// check that the torrent record hasn't been deleted:
-				gen.Exists(c.dao.WithContext(ctx).Torrent.Where(
-					c.dao.Torrent.InfoHash.EqCol(c.dao.TorrentsTorrentSource.InfoHash),
-				)),
-			).CreateInBatches(srcs, 100); persistErr != nil {
-				c.logger.Errorf("error persisting torrent sources: %s", persistErr.Error())
-			} else {
-				c.persistedTotal.With(prometheus.Labels{"entity": "TorrentsTorrentSource"}).Add(float64(len(srcs)))
-				c.logger.Debugw("persisted torrent sources", "count", len(srcs))
-			}
+			c.persistedTotal.With(prometheus.Labels{"entity": "TorrentsTorrentSource"}).Add(float64(count))
+			c.logger.Debugw("persisted torrent sources", "count", count)
 		}
 	}
 }
 
-func createTorrentSourceModel(
-	result infoHashWithScrape,
-) (model.TorrentsTorrentSource, error) {
-	identity := protocol.InfoHashV1(result.infoHash)
-	if result.identity != nil {
-		identity = *result.identity
-	}
-	seeders := model.NewNullUint(uint(result.bfsd.ApproximatedSize()))
-	leechers := model.NewNullUint(uint(result.bfpe.ApproximatedSize()))
+// Lock surviving torrents in the same order as the tracker writer. A scrape
+// that raced a removal must not fail the entire batch or recreate its source.
+const upsertScrapesSQL = `WITH live AS MATERIALIZED (
+	SELECT t.info_hash, s.seeders, s.leechers
+	FROM unnest($1::bytea[], $2::int[], $3::int[]) AS s(info_hash,seeders,leechers)
+	JOIN torrents t ON t.info_hash = s.info_hash
+	ORDER BY t.info_hash FOR UPDATE OF t
+)
+INSERT INTO torrents_torrent_sources(source,info_hash,seeders,leechers,created_at,updated_at)
+SELECT 'dht',info_hash,seeders,leechers,now(),now() FROM live
+ON CONFLICT (info_hash,source) DO UPDATE SET
+	seeders = excluded.seeders, leechers = excluded.leechers,
+	updated_at = excluded.updated_at,
+	published_at = CASE WHEN torrents_torrent_sources.published_at < '2000-01-01'
+		THEN NULL ELSE torrents_torrent_sources.published_at END`
 
-	return model.TorrentsTorrentSource{
-		Source:   "dht",
-		InfoHash: identity,
-		Seeders:  seeders,
-		Leechers: leechers,
-	}, nil
+func (c *crawler) persistScrapes(ctx context.Context, scrapes []infoHashWithScrape) (int64, error) {
+	// BEP 33 estimates a union of observations. Summing overcounts shared
+	// peers, while keeping only the first reply drops distinct observations.
+	merged := make(map[protocol.InfoHash]*infoHashWithScrape, len(scrapes))
+	for i := range scrapes {
+		s := &scrapes[i]
+		identity := protocol.InfoHashV1(s.infoHash)
+		if s.identity != nil {
+			identity = *s.identity
+		}
+		if prev := merged[identity]; prev != nil {
+			if err := prev.bfsd.Merge(&s.bfsd); err != nil {
+				return 0, err
+			}
+			if err := prev.bfpe.Merge(&s.bfpe); err != nil {
+				return 0, err
+			}
+		} else {
+			merged[identity] = s
+		}
+	}
+	hashes := make([][]byte, 0, len(merged))
+	seeders := make([]int32, 0, len(merged))
+	leechers := make([]int32, 0, len(merged))
+	for h, s := range merged {
+		// A saturated filter has no finite estimate. Do not turn it into zero.
+		if s.bfsd.BitSet().Count() == s.bfsd.Cap() || s.bfpe.BitSet().Count() == s.bfpe.Cap() {
+			continue
+		}
+		hashes = append(hashes, h.Bytes())
+		seeders = append(seeders, int32(s.bfsd.ApproximatedSize()))
+		leechers = append(leechers, int32(s.bfpe.ApproximatedSize()))
+	}
+	if len(hashes) == 0 {
+		return 0, nil
+	}
+	var count int64
+	err := c.dao.Transaction(func(tx *dao.Query) error {
+		conn := tx.WithContext(ctx).TorrentsTorrentSource.UnderlyingDB().Statement.ConnPool
+		res, err := conn.ExecContext(ctx, upsertScrapesSQL, hashes, seeders, leechers)
+		if err != nil {
+			return err
+		}
+		count, err = res.RowsAffected()
+		if err != nil || count == 0 {
+			return err
+		}
+		// The next statement sees both our writes and a tracker transaction
+		// that committed while we waited. Changed counts emit swarm outbox rows.
+		_, err = conn.ExecContext(ctx, swarm.SyncCountsSQL, hashes)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
 }

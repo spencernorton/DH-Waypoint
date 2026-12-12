@@ -345,6 +345,38 @@ impl L0Overlay {
             .collect()
     }
 
+    /// Read only index keys for linked search. Large file lists and term vectors
+    /// are needed only when hydrating hits on the final page.
+    pub(crate) fn entity_hits(
+        &self,
+        entity_id: u32,
+        filter: Option<(u16, Option<u16>)>,
+    ) -> Vec<(u32, u32)> {
+        let g = self.inner.read();
+        let Some(ids) = g.entity_idx.get(&entity_id) else {
+            return Vec::new();
+        };
+        ids.iter()
+            .filter_map(|&id| {
+                let doc = g.docs.get(&id)?;
+                if let Some((season, episode)) = filter {
+                    if !doc_matches_episode(&doc.episodes, season, episode) {
+                        return None;
+                    }
+                }
+                Some((id, doc.published_epoch))
+            })
+            .collect()
+    }
+
+    pub fn has_v1_hash(&self, doc_id: u32) -> bool {
+        self.inner
+            .read()
+            .docs
+            .get(&doc_id)
+            .is_some_and(|doc| doc.info_hash_v1.is_some())
+    }
+
     pub fn lookup_entity(&self, entity_id: u32) -> Vec<u32> {
         let g = self.inner.read();
         g.entity_idx.get(&entity_id).cloned().unwrap_or_default()

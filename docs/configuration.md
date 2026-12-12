@@ -325,11 +325,18 @@ See [reference/cli.md](reference/cli.md) for the full CLI surface.
 By default (`ADMISSION_MODE=legacy`), DH-Waypoint persists crawled torrents before asynchronous classification and external processor review. Operators running a mapped-only catalogue with an active pinned external processor can opt into pre-database admission:
 
 - `ADMISSION_MODE`: `legacy` (default) or `mapped_only`. In `mapped_only` mode, crawled metadata flows through Stage 0 (local CSAM/private/name-policy/media-payload checks), Stage 1 (batched `POST /v1/process_batch` external processor review), Stage 2 (dual-extraction canonical catalog mapping requiring `content_id IS NOT NULL`), and Stage 3 (atomic single-transaction PostgreSQL commit + immediate `dh-tmsd` sync wake). Unmapped, excluded, or audio-rejected releases are never written to PostgreSQL.
-- `ADMISSION_WORKERS`: concurrent admission pipeline workers (default `4`).
-- `ADMISSION_BATCH_SIZE` / `ADMISSION_BATCH_LINGER`: micro-batch size (`1..32`, default `32`) and linger window (default `50ms`).
+- `ADMISSION_WORKERS`: concurrent admission pipeline workers (default `2`).
+- `ADMISSION_BATCH_SIZE` / `ADMISSION_BATCH_LINGER`: micro-batch size (`1..32`, default `32`) and linger window (default `25ms`).
+- `ADMISSION_MAX_RETRIES` (default `3`) and `ADMISSION_RETRY_QUEUE_CAPACITY` (default `4096`) bound transient retries in memory. A failed or deferred item retries after 5, 10 and 20 seconds by default. The processor's `retry_after_seconds` can extend the wait. Exhaustion, a full retry queue or a restart can lose pending items. A later crawl can submit them again.
 - `ADMISSION_SKIP_APPLICATION_JSON`: when `true` (default), Stage 3 passes the bound processor receipt via transaction-local `SET LOCAL dh_waypoint.direct_audio_receipt` (migration `00107`) so `publication_release_audio_v1()` validates audio fail-closed without persisting multi-kilobyte `processor_applications` rows.
 - `ADMISSION_TELEMETRY_SINK_DIR` / `ADMISSION_TELEMETRY_MAX_BYTES`: optional directory for non-blocking rotating JSONL telemetry of privacy- and CSAM-excluded Stage 0–3 outcomes (empty disables).
 - `NEGCACHE_ENABLED`, `NEGCACHE_PATH`, `NEGCACHE_MAX_ENTRIES` (default `25000000`), `NEGCACHE_REJECT_TTL` (default `2160h` / 90d), `NEGCACHE_UNMAPPED_TTL` (default `336h` / 14d): configures the bounded mmap-backed negative infohash cache consulted before BEP-9 metadata retrieval. Use `dh-waypoint negcache seed` to pre-seed hashes from a newline-delimited hex file or stdin, and `dh-waypoint negcache stats` to inspect cache geometry.
+
+Mapped-only crawlers flush partial discovery batches every 250 ms and DHT scrape batches every second. Full batches still flush immediately. These intervals bound batching time only. Network delays and worker queues still affect time to publication.
+
+DHT seed and peer counts are estimates. Within a batch the crawler combines Bloom filters for a hash before estimating its swarm size. A tracker measurement, including zero, wins over the estimate. If tracker quorum later clears that measurement, search returns to the remaining source counts or leaves them unknown.
+
+In `ADMISSION_MODE=mapped_only`, Torznab searches by IMDb, TMDB or TVDB ID require catalog links on both PostgreSQL and DH-TMS. Legacy mode retains the unlinked title fallback. Upgrade the core and companion together for the lookup and swarm updates. New PostgreSQL search terms apply as releases are indexed. An upgrade alone does not rewrite older rows or clear existing negative cache entries.
 
 ## See also
 

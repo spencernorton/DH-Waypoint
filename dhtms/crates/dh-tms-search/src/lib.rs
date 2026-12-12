@@ -2223,7 +2223,7 @@ impl CustomSearchPlane {
         };
 
         // Already ordered newest-first within each content_type! Collect and sort by (published_epoch DESC, doc_id ASC)
-        let mut linked: Vec<u32> = linked_bm
+        let mut linked_keys: Vec<_> = linked_bm
             .iter()
             .filter(|&d| {
                 (!has_l0 || !self.l0.is_superseded(d))
@@ -2231,10 +2231,15 @@ impl CustomSearchPlane {
                     && (tier != PolicyTier::Payload || policy.payload_expires_at(d) > now_epoch_sec)
                     && doc_pred.is_none_or(|p| p(d))
             })
+            .filter_map(|d| {
+                metas
+                    .get(d as usize)
+                    .map(|m| (std::cmp::Reverse(m.published_epoch), d))
+            })
             .collect();
         if has_l0 && entity_id != 0 {
-            let mut seen_linked: HashSet<u32> = linked.iter().copied().collect();
-            for d in self.l0.lookup_entity(entity_id) {
+            let mut seen_linked: HashSet<u32> = linked_keys.iter().map(|&(_, d)| d).collect();
+            for (d, epoch) in self.l0.entity_hits(entity_id, season_ep) {
                 if !seen_linked.insert(d) {
                     continue;
                 }
@@ -2244,24 +2249,17 @@ impl CustomSearchPlane {
                 if !policy.authorize_egress_one(d, tier, now_epoch_sec, now_ms)? {
                     continue;
                 }
-                if let Some((s, ep_opt)) = season_ep {
-                    let ok = self
-                        .l0
-                        .get_doc(d)
-                        .is_some_and(|ov| l0::doc_matches_episode(&ov.episodes, s, ep_opt));
-                    if !ok {
-                        continue;
-                    }
-                }
-                linked.push(d);
+                linked_keys.push((std::cmp::Reverse(epoch), d));
             }
         }
-        linked.sort_unstable_by(|&a, &b| {
-            doc_pub_epoch(b)
-                .cmp(&doc_pub_epoch(a))
-                .then_with(|| a.cmp(&b))
-        });
-        linked.truncate(limit);
+        // Compute each sort key once. Avoid repeatedly cloning live documents
+        // in the comparator, and order only the requested page.
+        if linked_keys.len() > limit {
+            linked_keys.select_nth_unstable(limit);
+            linked_keys.truncate(limit);
+        }
+        linked_keys.sort_unstable();
+        let mut linked: Vec<u32> = linked_keys.into_iter().map(|(_, d)| d).collect();
 
         if linked.len() >= limit || titles_and_aliases.is_empty() {
             policy.filter_egress_docs(&mut linked, tier, now_epoch_sec, now_ms)?;

@@ -282,6 +282,7 @@ func (p *Pipeline) runWorker(ctx context.Context) {
 			return
 		}
 		_ = p.ProcessBatchImmediate(ctx, batch)
+		clear(batch) // release metadata and callbacks while the worker is idle
 		batch = batch[:0]
 	}
 
@@ -327,14 +328,14 @@ func (p *Pipeline) runWorker(ctx context.Context) {
 	}
 }
 
-func (p *Pipeline) enqueueRetry(item IngestItem) {
+func (p *Pipeline) enqueueRetry(item IngestItem, retryAfter time.Duration) {
 	if item.retries >= p.cfg.EffectiveMaxRetries() {
 		p.metrics.ObserveStage("stage1", "drop_retry_exhausted", "transient_error")
 		return
 	}
 	item.retries++
-	backoff := time.Duration(5*(1<<(item.retries-1))) * time.Second
-	item.nextTryAt = time.Now().Add(backoff)
+	backoff := min(time.Hour, 5*time.Second<<min(item.retries-1, 10))
+	item.nextTryAt = time.Now().Add(max(backoff, retryAfter))
 
 	p.retryMu.Lock()
 	capLimit := p.cfg.EffectiveRetryCapacity()
@@ -343,9 +344,8 @@ func (p *Pipeline) enqueueRetry(item IngestItem) {
 	} else {
 		p.metrics.ObserveStage("stage1", "drop_retry_full", "transient_error")
 	}
-	depth := len(p.retries)
+	p.metrics.SetRetryDepth(len(p.retries))
 	p.retryMu.Unlock()
-	p.metrics.SetRetryDepth(depth)
 }
 
 func (p *Pipeline) runRetryPump(ctx context.Context) {
@@ -360,36 +360,33 @@ func (p *Pipeline) runRetryPump(ctx context.Context) {
 		case <-p.stopCh:
 			return
 		case now := <-ticker.C:
-			p.retryMu.Lock()
-			if len(p.retries) == 0 {
-				p.retryMu.Unlock()
-				continue
-			}
-			var due, pending []IngestItem
-			for _, it := range p.retries {
-				if !now.Before(it.nextTryAt) {
-					due = append(due, it)
-				} else {
-					pending = append(pending, it)
-				}
-			}
-			p.retries = pending
-			p.metrics.SetRetryDepth(len(pending))
-			p.retryMu.Unlock()
-
-			for _, it := range due {
-				select {
-				case p.inCh <- it:
-				case <-ctx.Done():
-					return
-				case <-p.stopCh:
-					return
-				default:
-					p.enqueueRetry(it)
-				}
-			}
+			p.dispatchDueRetries(now)
 		}
 	}
+}
+
+func (p *Pipeline) dispatchDueRetries(now time.Time) {
+	p.retryMu.Lock()
+	defer p.retryMu.Unlock()
+	if len(p.retries) == 0 {
+		return
+	}
+	// Reuse the bounded queue. A busy input channel is not a
+	// processor attempt and must not spend the retry budget.
+	pending := p.retries[:0]
+	for _, it := range p.retries {
+		if !now.Before(it.nextTryAt) {
+			select {
+			case p.inCh <- it:
+				continue
+			default:
+			}
+		}
+		pending = append(pending, it)
+	}
+	clear(p.retries[len(pending):])
+	p.retries = pending
+	p.metrics.SetRetryDepth(len(pending))
 }
 
 // ProcessBatchImmediate executes Stage 0 (if called directly), Stage 1, Stage 2,
@@ -406,10 +403,9 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 		identity protocol.InfoHash
 		torrent  model.Torrent
 		s0       Stage0Result
-		job      v1.Job
 	}
 
-	var survivors []stage1Candidate
+	survivors := make([]stage1Candidate, 0, len(items))
 	now := time.Now()
 	for i, it := range items {
 		if it.Validated.Identities.V1 == nil && it.Validated.Identities.V2 == nil {
@@ -465,7 +461,7 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 		p.logger.Debugw("active processor unavailable; deferring batch for retry", "count", len(survivors), "err", err)
 		for _, c := range survivors {
 			p.metrics.ObserveStage("stage1", "defer", "processor_unavailable")
-			p.enqueueRetry(c.item)
+			p.enqueueRetry(c.item, 0)
 			outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: true, Stage: "stage1", Detail: "processor_unavailable"}
 		}
 		return outcomes
@@ -475,9 +471,7 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 	jobs := make([]v1.Job, len(survivors))
 	deadline := time.Now().UTC().Add(30 * time.Second).Format(time.RFC3339)
 	for i := range survivors {
-		j := buildStage1Job(survivors[i].identity, survivors[i].torrent, target, deadline)
-		survivors[i].job = j
-		jobs[i] = j
+		jobs[i] = buildStage1Job(survivors[i].identity, survivors[i].torrent, target, deadline)
 	}
 
 	t1 := time.Now()
@@ -487,7 +481,7 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 		p.logger.Debugw("stage1 batch call failed; deferring for retry", "count", len(survivors), "err", err)
 		for _, c := range survivors {
 			p.metrics.ObserveStage("stage1", "defer", "transport_error")
-			p.enqueueRetry(c.item)
+			p.enqueueRetry(c.item, 0)
 			outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: true, Stage: "stage1", Detail: "transport_error"}
 		}
 		return outcomes
@@ -498,12 +492,21 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 		bo := batchOut[i]
 		if bo.Err != nil {
 			p.metrics.ObserveStage("stage1", "defer", "item_error")
-			p.enqueueRetry(c.item)
+			p.enqueueRetry(c.item, 0)
 			outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: true, Stage: "stage1", Detail: bo.Err.Error()}
 			continue
 		}
 
 		res := bo.Result
+		// A valid batch can still contain transient item decisions. Never
+		// turn those into long-lived scope exclusions for the next crawl.
+		if res.Outcome == v1.Deferred || res.Outcome == v1.Failed {
+			detail := "processor_" + string(res.Outcome)
+			p.metrics.ObserveStage("stage1", "defer", detail)
+			p.enqueueRetry(c.item, time.Duration(res.RetryAfterSeconds)*time.Second)
+			outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: true, Stage: "stage1", Detail: detail}
+			continue
+		}
 		ct, engConfirmed, rejReason, rejDetail := evaluateStage1Decision(res, p.requireEnglishAudio)
 		adultP := curation.ParseAdultPFromTrace(res.Trace)
 		curPolicy := p.activeCuration()
@@ -567,7 +570,7 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 				outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage2", Reason: negcache.ReasonUnmapped, Detail: "unmapped"}
 			} else {
 				p.metrics.ObserveStage("stage2", "defer", "mapper_error")
-				p.enqueueRetry(c.item)
+				p.enqueueRetry(c.item, 0)
 				outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: true, Stage: "stage2", Detail: merr.Error()}
 			}
 			continue
@@ -639,7 +642,7 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 			} else {
 				p.metrics.ObserveStage("stage3", "defer", "commit_error")
 				p.logger.Warnw("stage3 commit failed; deferring for retry", "hash", c.identity.String(), "err", err)
-				p.enqueueRetry(c.item)
+				p.enqueueRetry(c.item, 0)
 				outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: true, Stage: "stage3", Detail: err.Error()}
 			}
 			continue
@@ -760,6 +763,9 @@ func buildStage1Job(identity protocol.InfoHash, tor model.Torrent, target Proces
 		}
 	}
 	fc := int64(len(files))
+	if tor.FilesCount.Valid {
+		fc = int64(tor.FilesCount.Uint)
+	}
 	cfg := target.Configuration
 	if len(cfg) == 0 {
 		cfg = json.RawMessage(`{}`)
@@ -795,7 +801,7 @@ func buildStage1Job(identity protocol.InfoHash, tor model.Torrent, target Proces
 			InfoHash:      identity.String(),
 			Name:          tor.Name,
 			Size:          int64(tor.Size),
-			FilesComplete: true,
+			FilesComplete: tor.FilesStatus != model.FilesStatusOverThreshold && fc == int64(len(files)),
 			FileCount:     &fc,
 			Files:         files,
 			Deterministic: v1.Deterministic{

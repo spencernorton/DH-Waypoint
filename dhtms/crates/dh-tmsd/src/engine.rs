@@ -314,6 +314,9 @@ pub struct SearchResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct LookupRequest {
+    /// Exact catalog links only. Skip all title fallback, even for a sparse page.
+    #[serde(default)]
+    pub linked_only: bool,
     #[serde(default)]
     pub entity_id: u32,
     #[serde(default)]
@@ -830,6 +833,13 @@ impl L0CatalogOverlay {
                 rec.entity_id = eid;
             }
         }
+        // The PostgreSQL delta query intentionally overlaps its previous window.
+        // Replayed identical rows already have a durable WAL record.
+        rec.alt_identifiers.sort_unstable();
+        rec.alt_identifiers.dedup();
+        if self.by_id.get(&rec.entity_id) == Some(&rec) {
+            return Ok(rec.entity_id);
+        }
         let ent = CatalogOverlayWalEntry {
             entity_id: rec.entity_id,
             content_type: rec.content_type,
@@ -1058,6 +1068,7 @@ pub struct DaemonEngine {
     pub catalog: MmapContentCatalog,
     pub l0_catalog: RwLock<L0CatalogOverlay>,
     pub search: CustomSearchPlane,
+    swarm_writer: Mutex<()>,
     swarm_auth_overrides: RwLock<SwarmAuthOverlay>,
     pub allow_clock_override: bool,
 }
@@ -1113,6 +1124,7 @@ impl DaemonEngine {
             catalog,
             l0_catalog: RwLock::new(l0_catalog),
             search,
+            swarm_writer: Mutex::new(()),
             swarm_auth_overrides: RwLock::new(swarm_auth_overrides),
             allow_clock_override: false,
         };
@@ -1194,10 +1206,7 @@ impl DaemonEngine {
         if (doc_id as usize) < self.core.num_docs {
             self.hash_dir.get_v1_for_doc(doc_id).is_some()
         } else {
-            self.search
-                .l0
-                .get_doc(doc_id)
-                .is_some_and(|ov| ov.info_hash_v1.is_some())
+            self.search.l0.has_v1_hash(doc_id)
         }
     }
 
@@ -1742,7 +1751,7 @@ impl DaemonEngine {
                 if year == 0 {
                     year = rec.year;
                 }
-                if titles.is_empty() {
+                if !req.linked_only && titles.is_empty() {
                     titles.push(rec.title);
                     if !rec.original_title.is_empty() {
                         titles.push(rec.original_title);
@@ -1760,7 +1769,7 @@ impl DaemonEngine {
         };
         let (linked_ids, unlinked_ids) = self.search.lookup_entity_with_fallback_filtered(
             entity_id,
-            &titles,
+            if req.linked_only { &[] } else { &titles },
             effective_ct,
             year,
             season_ep,
@@ -2120,27 +2129,55 @@ impl DaemonEngine {
         &self,
         req: SwarmUpdateRequest,
     ) -> Result<SwarmUpdateResponse, DaemonError> {
+        // Serialize watermark checks with both WAL writes. An older observation
+        // must not replace the authority of a newer count, including within a batch.
+        let _writer = self.swarm_writer.lock();
+        let mut checked = HashMap::with_capacity(req.updates.len());
         let mut updates = Vec::with_capacity(req.updates.len());
         let mut auth_updates: Vec<(u32, bool, u32)> = Vec::new();
         let mut pending_auth: HashMap<u32, (bool, u32)> = HashMap::new();
         for item in req.updates {
             let doc_id = self.resolve_doc_id(item.doc_id, item.info_hash.as_deref())?;
+            let previous = match checked.get(&doc_id) {
+                Some(&minute) => minute,
+                None => self.swarm.read(doc_id)?.checked_epoch_min,
+            };
+            // A full PostgreSQL fallback snapshot explicitly clears tracker
+            // authority and its timestamp. Carry forward the ordering watermark
+            // so the replacement counts survive stale-write checks and replay.
+            let minute = if item.checked_epoch_min == 0
+                && item.seeders_authoritative == Some(false)
+                && item.tracker_checked_at == Some(0)
+            {
+                previous
+            } else if item.checked_epoch_min < previous {
+                continue;
+            } else {
+                item.checked_epoch_min
+            };
             if item.seeders_authoritative.is_some() || item.tracker_checked_at.is_some() {
                 let (cur_auth, cur_checked) = if let Some(&prev) = pending_auth.get(&doc_id) {
                     prev
                 } else {
                     self.current_swarm_auth(doc_id)?
                 };
+                if item
+                    .tracker_checked_at
+                    .is_some_and(|ts| ts != 0 && ts < cur_checked)
+                {
+                    continue;
+                }
                 let next_auth = item.seeders_authoritative.unwrap_or(cur_auth);
                 let next_checked = item.tracker_checked_at.unwrap_or(cur_checked);
                 pending_auth.insert(doc_id, (next_auth, next_checked));
                 auth_updates.push((doc_id, next_auth, next_checked));
             }
+            checked.insert(doc_id, minute);
             updates.push(SwarmUpdate {
                 doc_id,
                 seeders: item.seeders,
                 leechers: item.leechers,
-                checked_epoch_min: item.checked_epoch_min,
+                checked_epoch_min: minute,
                 tracker_id: item.tracker_id,
             });
         }

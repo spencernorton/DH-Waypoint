@@ -2,6 +2,7 @@ package classifier
 
 import (
 	"context"
+	"errors"
 
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/classification"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
@@ -67,7 +68,9 @@ func LookupTMDBBySearch(
 			title,
 			res.Results,
 			func(item tmdb.SearchTvResult) []string { return []string{item.Name, item.OriginalName} },
-			func(item tmdb.SearchTvResult) int { return yearProximityPenalty(queryYear, yearFromDateString(item.FirstAirDate)) },
+			func(item tmdb.SearchTvResult) int {
+				return yearProximityPenalty(queryYear, yearFromDateString(item.FirstAirDate))
+			},
 			func(item tmdb.SearchTvResult) candidateTieBreak {
 				return candidateTieBreak{
 					PreferLang: preferEnglish && item.OriginalLanguage == "en",
@@ -80,24 +83,42 @@ func LookupTMDBBySearch(
 		if len(ranked) == 0 {
 			return model.Content{}, classification.ErrUnmatched
 		}
-		if len(ranked) >= 2 && hasPositiveSeasonOrEpisode(episodes) {
-			maxProbe := 3
-			if len(ranked) < maxProbe {
-				maxProbe = len(ranked)
-			}
-			for i := 0; i < maxProbe; i++ {
-				det, derr := tmdbContentByID(ctx, client, true, ranked[i].ID)
-				if derr != nil {
+		if hasPositiveSeasonOrEpisode(episodes) {
+			// A popularity tie-break cannot establish which namesake owns
+			// the episode. Check the best feasible hit and any equal rivals,
+			// with a hard limit on detail requests even for ambiguous names.
+			var best model.Content
+			bestIdx := -1
+			for i, candidate := range ranked {
+				if bestIdx >= 0 && (!abstainAmbiguousNoYear || !year.IsNil() || !sameAdmissionScore(scored[bestIdx], scored[i])) {
+					break
+				}
+				if i == 3 {
+					return model.Content{}, classification.ErrUnmatched
+				}
+				det, derr := tmdbContentByID(ctx, client, true, candidate.ID)
+				if errors.Is(derr, classification.ErrUnmatched) {
 					continue
 				}
-				if strictOK, _ := contentEpisodeFeasibility(det, episodes); strictOK {
-					return det, nil
+				if derr != nil {
+					return model.Content{}, derr
 				}
+				if strict, _ := contentEpisodeFeasibility(det, episodes); !strict {
+					continue
+				}
+				if bestIdx >= 0 {
+					return model.Content{}, classification.ErrUnmatched
+				}
+				best, bestIdx = det, i
 			}
+			if bestIdx < 0 {
+				return model.Content{}, classification.ErrUnmatched
+			}
+			return best, nil
 		}
 		if abstainAmbiguousNoYear && year.IsNil() && len(scored) >= 2 {
 			a, b := scored[0], scored[1]
-			if a.levDist == b.levDist && a.penalty == b.penalty && a.preferLang == b.preferLang {
+			if sameAdmissionScore(a, b) {
 				return model.Content{}, classification.ErrUnmatched
 			}
 		}
@@ -118,7 +139,9 @@ func LookupTMDBBySearch(
 		title,
 		res.Results,
 		func(item tmdb.SearchMovieResult) []string { return []string{item.Title, item.OriginalTitle} },
-		func(item tmdb.SearchMovieResult) int { return yearProximityPenalty(queryYear, yearFromDateString(item.ReleaseDate)) },
+		func(item tmdb.SearchMovieResult) int {
+			return yearProximityPenalty(queryYear, yearFromDateString(item.ReleaseDate))
+		},
 		func(item tmdb.SearchMovieResult) candidateTieBreak {
 			return candidateTieBreak{
 				PreferLang: preferEnglish && item.OriginalLanguage == "en",
@@ -128,14 +151,19 @@ func LookupTMDBBySearch(
 		},
 		true,
 	)
-	if len(ranked) == 0 {
+	// Keep the local movie search year window on remote fallback too.
+	if len(ranked) == 0 || scored[0].penalty > 1 {
 		return model.Content{}, classification.ErrUnmatched
 	}
 	if abstainAmbiguousNoYear && year.IsNil() && len(scored) >= 2 {
 		a, b := scored[0], scored[1]
-		if a.levDist == b.levDist && a.penalty == b.penalty && a.preferLang == b.preferLang {
+		if sameAdmissionScore(a, b) {
 			return model.Content{}, classification.ErrUnmatched
 		}
 	}
 	return tmdbContentByID(ctx, client, false, ranked[0].ID)
+}
+
+func sameAdmissionScore(a, b scoredMatchCandidate) bool {
+	return a.levDist == b.levDist && a.penalty == b.penalty && a.preferLang == b.preferLang
 }

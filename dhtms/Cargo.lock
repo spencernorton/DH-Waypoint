@@ -339,6 +339,7 @@ dependencies = [
  "dh-tms-search",
  "dh-tms-swarm",
  "parking_lot",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

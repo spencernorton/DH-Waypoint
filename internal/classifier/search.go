@@ -35,17 +35,28 @@ type localSearch struct {
 	// fuzzyMatchEnabled mirrors Config.FuzzyMatchEnabled; activates ±1 year
 	// retrieval window and the fuzzy scoring path.
 	fuzzyMatchEnabled bool
+	attributesOnly    bool
 }
 
 // NewLocalSearch wraps a database search with the classifier's local candidate
 // and alias policy. The shared semaphore bounds its database work; no metadata
 // API or model client is constructed.
 func NewLocalSearch(backend search.Search, cfg Config) LocalSearch {
+	return newLocalSearch(backend, cfg, false)
+}
+
+// NewAdmissionSearch keeps all attributes used for identification, episode
+// feasibility and curation, without fetching collections or source descriptions.
+func NewAdmissionSearch(backend search.Search, cfg Config) LocalSearch {
+	return newLocalSearch(backend, cfg, true)
+}
+
+func newLocalSearch(backend search.Search, cfg Config, attributesOnly bool) LocalSearch {
 	if backend == nil {
 		return nil
 	}
 	return localSearchSemaphore{
-		search:    localSearch{Search: backend, altTitleMatch: cfg.AltTitleMatch, fuzzyMatchEnabled: cfg.FuzzyMatchEnabled},
+		search:    localSearch{Search: backend, attributesOnly: attributesOnly, altTitleMatch: cfg.AltTitleMatch, fuzzyMatchEnabled: cfg.FuzzyMatchEnabled},
 		semaphore: make(chan struct{}, 1),
 	}
 }
@@ -70,13 +81,19 @@ func contentMatchCandidates(item search.ContentResultItem, altTitleMatch bool) [
 	return candidates
 }
 
+func (l localSearch) hydration() query.Option {
+	if l.attributesOnly {
+		return search.ContentAttributesOnly()
+	}
+	return query.Options(search.ContentDefaultPreload(), search.ContentDefaultHydrate())
+}
+
 func (l localSearch) ContentByID(ctx context.Context, ref model.ContentRef) (model.Content, error) {
 	options := []query.Option{
 		query.Where(
 			search.ContentTypeCriteria(ref.Type),
 		),
-		search.ContentDefaultPreload(),
-		search.ContentDefaultHydrate(),
+		l.hydration(),
 		query.Limit(1),
 	}
 	if ref.Source == "tmdb" {
@@ -171,7 +188,7 @@ func (l localSearch) ContentBySearch(
 	}
 	if abstainAmbig && year.IsNil() && len(scored) >= 2 {
 		a, b := scored[0], scored[1]
-		if a.levDist == b.levDist && a.penalty == b.penalty && a.preferLang == b.preferLang {
+		if sameAdmissionScore(a, b) {
 			return model.Content{}, classification.ErrUnmatched
 		}
 	}
@@ -247,8 +264,7 @@ func (l localSearch) contentSearchPass(
 		query.SearchString(pass.query),
 		query.OrderByQueryStringRank(),
 		query.Limit(uint(pass.limit)),
-		search.ContentDefaultPreload(),
-		search.ContentDefaultHydrate(),
+		l.hydration(),
 	}
 	if pass.useYear && !year.IsNil() {
 		if l.fuzzyMatchEnabled {

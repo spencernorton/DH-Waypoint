@@ -138,12 +138,14 @@ func (a Adapter) trySearchDHTMS(
 
 	switch {
 	case isIDQuery:
+		linkedOnly := search.ResolveSkipUnlinked()
 		var linkedHits, unlinkedHits []taggedHit
 		seenLinked := make(map[string]struct{})
 		seenUnlinked := make(map[string]struct{})
 		anyEntityFound := false
 		for _, ref := range identifiers {
 			lu, err := a.dhtms.Lookup(ctx, dhtms.LookupRequest{
+				LinkedOnly:    linkedOnly,
 				ContentType:   dhtms.ContentTypeToCode(string(ref.Type)),
 				ContentSource: ref.Source,
 				ContentID:     ref.ID,
@@ -156,6 +158,10 @@ func (a Adapter) trySearchDHTMS(
 			if err != nil {
 				recordErr(err)
 				return search.TorrentContentResult{}, false
+			}
+			// Older daemons ignore linked_only during rolling upgrades.
+			if linkedOnly {
+				lu.Unlinked = nil
 			}
 			if lu.EntityFound || len(lu.Linked) > 0 || len(lu.Unlinked) > 0 {
 				anyEntityFound = true
