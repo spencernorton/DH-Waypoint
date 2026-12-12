@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Local title matching uses the catalog release year when the full release date is missing, with the same exact or one-year fuzzy window.
 - DH-TMS now waits for incoming connections on Unix and ranks only the requested page of linked releases. Mapped-only Torznab ID searches skip unlinked title matches, including when paired with an older daemon. Repeated identical catalog updates skip the extra WAL write.
 - New mapped releases include catalog titles, aliases, alternate IDs and saved file terms in the PostgreSQL search vector on the first commit. Admission fetches only the catalog associations needed for matching and checks episode feasibility and ambiguity before attaching a TMDB series. Movie searches reject known release years more than one year apart.
 - Admission retries individual failed and deferred processor results without adding them to the negative cache. A truncated file list now carries the full file count and an incomplete flag.

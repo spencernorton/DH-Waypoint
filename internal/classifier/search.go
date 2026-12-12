@@ -267,19 +267,11 @@ func (l localSearch) contentSearchPass(
 		l.hydration(),
 	}
 	if pass.useYear && !year.IsNil() {
+		delta := 0
 		if l.fuzzyMatchEnabled {
-			// Widen the retrieval window by ±1 year; exact year is handled as a
-			// scoring tiebreaker inside fuzzyFindBestMatch via the yearPenalty func.
-			options = append(
-				options,
-				query.Where(search.ContentReleaseDateCriteria(model.NewDateRangeFromYearWindow(year, 1))),
-			)
-		} else {
-			options = append(
-				options,
-				query.Where(search.ContentReleaseDateCriteria(model.NewDateRangeFromYear(year))),
-			)
+			delta = 1
 		}
+		options = append(options, query.Where(search.ContentReleaseYearWindowCriteria(year, delta)))
 	}
 
 	return l.Content(ctx, options...)

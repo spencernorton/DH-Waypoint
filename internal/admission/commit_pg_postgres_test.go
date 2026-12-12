@@ -175,6 +175,31 @@ func TestPGCommitterDirectAudioGUCAndRollbackPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, matched.Ref(), byID.Ref())
 
+	// A catalog can have a release year without a complete premiere date.
+	// Keep the same exact and fuzzy windows, with a known date taking priority.
+	fuzzy := classifier.NewAdmissionSearch(backend, classifier.Config{FuzzyMatchEnabled: true})
+	lookup := func(s classifier.LocalSearch, year model.Year, want bool) {
+		t.Helper()
+		got, lookupErr := s.ContentBySearch(ctx, matched.Type, matched.Title, year)
+		if !want {
+			require.ErrorIs(t, lookupErr, classification.ErrUnmatched)
+			return
+		}
+		require.NoError(t, lookupErr)
+		require.Equal(t, matched.Ref(), got.Ref())
+	}
+	lookup(local, 1999, true)
+	lookup(local, 2000, false)
+	lookup(fuzzy, 1998, true)
+	lookup(fuzzy, 2000, true)
+	lookup(fuzzy, 2001, false)
+	require.NoError(t, gdb.Exec(`UPDATE content SET release_date='2003-12-31', release_year=NULL WHERE id='603'`).Error)
+	lookup(local, 1999, false)
+	lookup(local, 2003, true)
+	require.NoError(t, gdb.Exec(`UPDATE content SET release_date=NULL WHERE id='603'`).Error)
+	lookup(local, 1999, false)
+	require.NoError(t, gdb.Exec(`UPDATE content SET release_year=1999 WHERE id='603'`).Error)
+
 	var indexed bool
 	require.NoError(t, gdb.Raw(`SELECT tsv @@ to_tsquery('simple','catalogtitle & transliteration & hiddenfiletoken & tt0000603')
 		FROM torrent_contents WHERE info_hash=?`, goodHash.Bytes()).Scan(&indexed).Error)
