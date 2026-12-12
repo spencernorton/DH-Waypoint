@@ -1,11 +1,13 @@
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use crc32fast::Hasher as Crc32;
 use dh_tms_core::MetaRow;
 use dh_tms_grammar::{fold_accents_lowercase, parse_release_name, tokenize_alnum, EpisodeSpec};
 use parking_lot::RwLock;
+use roaring::RoaringBitmap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 const L0_WAL_MAGIC: [u8; 4] = *b"L0WL";
@@ -41,10 +43,19 @@ pub struct L0Doc {
     pub tracker_checked_at: u32,
 }
 
+impl L0Doc {
+    pub fn matches_tv(&self, season: u16, episode: Option<u16>) -> bool {
+        matches!(
+            self.content_type,
+            dh_tms_grammar::CT_TV_SHOW | dh_tms_grammar::CT_UNKNOWN
+        ) && doc_matches_episode(&self.episodes, season, episode)
+    }
+}
+
 struct L0Inner {
-    docs: AHashMap<u32, L0Doc>,
+    docs: AHashMap<u32, Arc<L0Doc>>,
     /// Superseded or deleted base-segment doc_ids (masked out during query merge).
-    superseded_base: AHashSet<u32>,
+    superseded_base: RoaringBitmap,
     inv: AHashMap<u64, Vec<(u32, u16)>>,
     entity_idx: AHashMap<u32, Vec<u32>>,
     strict_title_idx: AHashMap<u64, Vec<u32>>,
@@ -70,7 +81,7 @@ impl L0Overlay {
     pub fn open(wal_path: &Path, generation_id: u64, term_seed: u64) -> io::Result<Self> {
         let mut inner = L0Inner {
             docs: AHashMap::new(),
-            superseded_base: AHashSet::new(),
+            superseded_base: RoaringBitmap::new(),
             inv: AHashMap::new(),
             entity_idx: AHashMap::new(),
             strict_title_idx: AHashMap::new(),
@@ -242,12 +253,13 @@ impl L0Overlay {
     }
 
     /// Durable WAL-before-mutate upsert / insert / reclassification for live writes.
-    pub fn upsert_batch(&self, docs: &[L0Doc], sync_wal: bool) -> io::Result<usize> {
+    pub fn upsert_batch(&self, docs: impl Into<Vec<L0Doc>>, sync_wal: bool) -> io::Result<usize> {
+        let docs = docs.into();
         if docs.is_empty() {
             return Ok(0);
         }
         let mut g = self.inner.write();
-        for doc in docs {
+        for doc in &docs {
             let payload = encode_l0_payload(doc);
             let seq = g.next_seq;
             let mut crc = Crc32::new();
@@ -272,18 +284,23 @@ impl L0Overlay {
         if sync_wal {
             g.wal_file.sync_data()?;
         }
+        let count = docs.len();
         for doc in docs {
             if doc.doc_id >= g.next_dynamic_doc_id {
                 g.next_dynamic_doc_id = doc.doc_id.saturating_add(1);
             }
-            apply_upsert_mem(&mut g, doc.clone());
+            apply_upsert_mem(&mut g, doc);
         }
-        Ok(docs.len())
+        Ok(count)
     }
 
     pub fn is_superseded(&self, doc_id: u32) -> bool {
         let g = self.inner.read();
-        !g.superseded_base.is_empty() && g.superseded_base.contains(&doc_id)
+        g.superseded_base.contains(doc_id)
+    }
+
+    pub(crate) fn exclude_superseded(&self, mask: &mut RoaringBitmap) {
+        *mask -= &self.inner.read().superseded_base;
     }
 
     pub fn has_entries(&self) -> bool {
@@ -318,6 +335,11 @@ impl L0Overlay {
     }
 
     pub fn get_doc(&self, doc_id: u32) -> Option<L0Doc> {
+        self.shared_doc(doc_id).map(|d| (*d).clone())
+    }
+
+    /// Keep a consistent record after unlocking without copying terms or file trees.
+    pub fn shared_doc(&self, doc_id: u32) -> Option<Arc<L0Doc>> {
         self.inner.read().docs.get(&doc_id).cloned()
     }
 
@@ -343,6 +365,41 @@ impl L0Overlay {
             .filter(|&(_, (_, cnt))| !and_mode || cnt == need)
             .map(|(d, (sc, _))| (d, sc))
             .collect()
+    }
+
+    /// Read only index keys for linked search. Large file lists and term vectors
+    /// are needed only when hydrating hits on the final page.
+    pub(crate) fn entity_hits(
+        &self,
+        entity_id: u32,
+        filter: Option<(u16, Option<u16>)>,
+        base: &mut RoaringBitmap,
+    ) -> Vec<(u32, u32)> {
+        // Exclude old links and read replacements from one snapshot.
+        let g = self.inner.read();
+        *base -= &g.superseded_base;
+        let Some(ids) = g.entity_idx.get(&entity_id) else {
+            return Vec::new();
+        };
+        ids.iter()
+            .filter_map(|&id| {
+                let doc = g.docs.get(&id)?;
+                if let Some((season, episode)) = filter {
+                    if !doc_matches_episode(&doc.episodes, season, episode) {
+                        return None;
+                    }
+                }
+                Some((id, doc.published_epoch))
+            })
+            .collect()
+    }
+
+    pub fn has_v1_hash(&self, doc_id: u32) -> bool {
+        self.inner
+            .read()
+            .docs
+            .get(&doc_id)
+            .is_some_and(|doc| doc.info_hash_v1.is_some())
     }
 
     pub fn lookup_entity(&self, entity_id: u32) -> Vec<u32> {
@@ -442,6 +499,7 @@ impl L0Overlay {
         let Some(doc) = g.docs.get_mut(&doc_id) else {
             return;
         };
+        let doc = Arc::make_mut(doc);
         let mut existing: AHashMap<u64, usize> = AHashMap::with_capacity(doc.terms.len());
         for (idx, &(th, _)) in doc.terms.iter().enumerate() {
             existing.insert(th, idx);
@@ -557,7 +615,7 @@ fn apply_upsert_mem(inner: &mut L0Inner, doc: L0Doc) {
     if let Some(h2) = doc.info_hash_v2 {
         inner.v2_to_doc.insert(h2, doc_id);
     }
-    inner.docs.insert(doc_id, doc);
+    inner.docs.insert(doc_id, Arc::new(doc));
 }
 
 fn encode_l0_payload(doc: &L0Doc) -> Vec<u8> {

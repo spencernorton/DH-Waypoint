@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Live DH-TMS replacements no longer crowd other releases off a search page or return an outdated file list when new files are supplied. Episode counts use the same filter as the page.
+- Admission checks the year on the final TMDB movie record even if the search summary reported a matching year. Local and remote matching share title scoring and use fewer temporary allocations.
+- Local title matching uses the catalog release year when the full release date is missing, with the same exact or one-year fuzzy window.
+- DH-TMS now waits for incoming connections on Unix and ranks only the requested page of linked releases. Mapped-only Torznab ID searches skip unlinked title matches, including when paired with an older daemon. Repeated identical catalog updates skip the extra WAL write.
+- New mapped releases include catalog titles, aliases, alternate IDs and saved file terms in the PostgreSQL search vector on the first commit. Admission fetches only the catalog associations needed for matching and checks episode feasibility and ambiguity before attaching a TMDB series. Movie searches reject known release years more than one year apart.
+- Admission retries individual failed and deferred processor results without adding them to the negative cache. A truncated file list now carries the full file count and an incomplete flag.
+- The crawler skips duplicate metadata peers and flushes partial mapped-only discovery and scrape batches sooner. DHT estimates update search counts in the same transaction, with tracker observations taking precedence. DH-TMS replaces stale tracker counts on explicit fallback to DHT estimates or unknown counts.
+
 ## 7.3.0 — 2026-12-11
 
 ### Removed

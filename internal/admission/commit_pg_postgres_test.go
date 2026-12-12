@@ -9,13 +9,16 @@ import (
 	"testing"
 	"time"
 
+	mi "github.com/anacrolix/torrent/metainfo"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/spencernorton/DH-Waypoint/internal/classifier"
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/classification"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dhtms"
 	"github.com/spencernorton/DH-Waypoint/internal/database/migrations"
+	"github.com/spencernorton/DH-Waypoint/internal/database/search"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
 	"github.com/spencernorton/DH-Waypoint/internal/serving"
@@ -104,7 +107,10 @@ func TestPGCommitterDirectAudioGUCAndRollbackPostgres(t *testing.T) {
 	committer := NewPGCommitter(lazy.New(func() (*dao.Query, error) { return q, nil }), waker, true, true)
 
 	// 1. Admitted mapped English movie: commits atomically with ZERO processor_applications rows and release_audio_v1='english_main'!
-	goodVal := makeValidatedTorrent(701, "The.Matrix.1999.1080p.BluRay.mkv", false, nil, 2_000_000_000)
+	goodVal := makeValidatedTorrent(701, "Synthetic.Orbit.1999.1080p.BluRay", false, []mi.FileInfo{
+		{Path: []string{"Orbit.Hiddenfiletoken.mkv"}, Length: 2_000_000_000},
+		{Path: []string{"Orbit.srt"}, Length: 1234},
+	}, 0)
 	goodHash := goodVal.Identities.Canonical()
 	goodTor := model.TorrentFromMetadata(goodVal, "dht", false, 256)
 	goodJobID := strings.Repeat("1", 64)
@@ -139,8 +145,10 @@ func TestPGCommitterDirectAudioGUCAndRollbackPostgres(t *testing.T) {
 				Type:        model.ContentTypeMovie,
 				Source:      "tmdb",
 				ID:          "603",
-				Title:       "The Matrix",
+				Title:       "Synthetic Catalogtitle",
 				ReleaseYear: 1999,
+				Attributes: []model.ContentAttribute{{Source: "imdb", Key: "id", Value: "tt0000603"},
+					{Source: "tmdb", Key: model.AltTitleAttributePrefix + "xx:test", Value: "Synthetic Transliteration"}},
 			},
 			Attributes: classification.ContentAttributes{
 				ContentType: model.NewNullContentType(model.ContentTypeMovie),
@@ -154,6 +162,48 @@ func TestPGCommitterDirectAudioGUCAndRollbackPostgres(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	backend, err := search.New(search.Params{Query: lazy.New(func() (*dao.Query, error) { return q, nil })}).Search.Get()
+	require.NoError(t, err)
+	local := classifier.NewAdmissionSearch(backend, classifier.Config{})
+	matched, err := local.ContentBySearch(ctx, model.ContentTypeMovie, "Synthetic Catalogtitle", 0)
+	require.NoError(t, err)
+	require.Equal(t, "603", matched.ID)
+	alt, ok := matched.Identifier("imdb")
+	require.True(t, ok)
+	require.Equal(t, "tt0000603", alt)
+	byID, err := local.ContentByID(ctx, model.ContentRef{Type: model.ContentTypeMovie, Source: "imdb", ID: alt})
+	require.NoError(t, err)
+	require.Equal(t, matched.Ref(), byID.Ref())
+
+	// A catalog can have a release year without a complete premiere date.
+	// Keep the same exact and fuzzy windows, with a known date taking priority.
+	fuzzy := classifier.NewAdmissionSearch(backend, classifier.Config{FuzzyMatchEnabled: true})
+	lookup := func(s classifier.LocalSearch, year model.Year, want bool) {
+		t.Helper()
+		got, lookupErr := s.ContentBySearch(ctx, matched.Type, matched.Title, year)
+		if !want {
+			require.ErrorIs(t, lookupErr, classification.ErrUnmatched)
+			return
+		}
+		require.NoError(t, lookupErr)
+		require.Equal(t, matched.Ref(), got.Ref())
+	}
+	lookup(local, 1999, true)
+	lookup(local, 2000, false)
+	lookup(fuzzy, 1998, true)
+	lookup(fuzzy, 2000, true)
+	lookup(fuzzy, 2001, false)
+	require.NoError(t, gdb.Exec(`UPDATE content SET release_date='2003-12-31', release_year=NULL WHERE id='603'`).Error)
+	lookup(local, 1999, false)
+	lookup(local, 2003, true)
+	require.NoError(t, gdb.Exec(`UPDATE content SET release_date=NULL WHERE id='603'`).Error)
+	lookup(local, 1999, false)
+	require.NoError(t, gdb.Exec(`UPDATE content SET release_year=1999 WHERE id='603'`).Error)
+
+	var indexed bool
+	require.NoError(t, gdb.Raw(`SELECT tsv @@ to_tsquery('simple','catalogtitle & transliteration & hiddenfiletoken & tt0000603')
+		FROM torrent_contents WHERE info_hash=?`, goodHash.Bytes()).Scan(&indexed).Error)
+	require.True(t, indexed, "the first mapped commit must index catalog, alternate ID, alias and file terms")
 	var ra string
 	require.NoError(t, gdb.Raw(`SELECT release_audio_v1 FROM processor_publication_reviews WHERE info_hash=? AND processor_id=?`, goodHash.Bytes(), id.ID).Scan(&ra).Error)
 	require.Equal(t, "english_main", ra)

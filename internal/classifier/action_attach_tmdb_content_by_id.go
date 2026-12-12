@@ -52,24 +52,15 @@ func (attachTMDBContentByIDAction) compileAction(ctx compilerContext) (action, e
 				}
 				tmdbID = id
 			}
-			var content *model.Content
-			switch ref.Type {
-			case model.ContentTypeMovie, model.ContentTypeXxx:
-				c, err := ctx.tmdbGetMovieByTMDBID(tmdbID)
-				if err != nil {
-					return cl, err
-				}
-				content = &c
-			case model.ContentTypeTvShow:
-				c, err := ctx.tmdbGetTVShowByTMDBID(tmdbID)
-				if err != nil {
-					return cl, err
-				}
-				content = &c
-			default:
+			tv := ref.Type == model.ContentTypeTvShow
+			if !tv && ref.Type != model.ContentTypeMovie && ref.Type != model.ContentTypeXxx {
 				return cl, classification.ErrUnmatched
 			}
-			cl.AttachContent(content)
+			content, err := tmdbContentByID(ctx.Context, ctx.tmdbClient, tv, tmdbID)
+			if err != nil {
+				return cl, err
+			}
+			cl.AttachContent(&content)
 			return cl, nil
 		},
 	}, nil

@@ -1610,6 +1610,7 @@ mod tests {
         // 3. Lookup reports entity_found=true for known catalog ID and false for unknown.
         let lu_known = eng
             .handle_lookup(LookupRequest {
+                linked_only: false,
                 entity_id: 0,
                 content_type: 1,
                 content_source: "tmdb".into(),
@@ -1630,6 +1631,7 @@ mod tests {
 
         let lu_unknown = eng
             .handle_lookup(LookupRequest {
+                linked_only: false,
                 entity_id: 0,
                 content_type: 1,
                 content_source: "tmdb".into(),

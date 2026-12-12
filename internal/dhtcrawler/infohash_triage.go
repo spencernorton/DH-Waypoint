@@ -154,12 +154,9 @@ func (c *crawler) runInfoHashTriage(ctx context.Context) {
 				}
 			}
 
-			filteredHashMap := make(map[protocol.InfoHash]struct{}, len(filteredHashes))
 			valuers := make([]driver.Valuer, 0, len(filteredHashes))
 
 			for _, h := range filteredHashes {
-				filteredHashMap[h] = struct{}{}
-
 				valuers = append(valuers, h)
 			}
 
@@ -183,21 +180,23 @@ func (c *crawler) runInfoHashTriage(ctx context.Context) {
 				break
 			}
 
-			foundTorrents := make(map[protocol.InfoHash]triageResult)
+			foundTorrents := make(map[protocol.InfoHash]*triageResult, len(result))
 			for _, t := range result {
-				foundTorrents[t.InfoHash] = *t
+				foundTorrents[t.InfoHash] = t
 			}
 
-			for h := range filteredHashMap {
+			staleBefore := time.Now().Add(-c.rescrapeThreshold)
+			for _, h := range filteredHashes {
 				r := reqMap[h]
-				if t, ok := foundTorrents[h]; ok && t.Name != "" {
+				t := foundTorrents[h]
+				if t != nil && t.Name != "" {
 					d := c.namePolicy.Evaluate(h, t.Name)
 					if !d.Eligible {
 						c.namePolicy.Observe("crawler_existing", d)
 						continue
 					}
 				}
-				if t, ok := foundTorrents[protocol.InfoHashV1(r.infoHash)]; !ok ||
+				if t == nil ||
 					t.FilesStatus == model.FilesStatusNoInfo ||
 					(t.FilesStatus != model.FilesStatusSingle && !t.FilesCount.Valid) ||
 					(t.FilesStatus == model.FilesStatusOverThreshold && t.FilesCount.Uint <= c.saveFilesThreshold) {
@@ -219,7 +218,7 @@ func (c *crawler) runInfoHashTriage(ctx context.Context) {
 						continue
 					}
 				} else if (!t.Seeders.Valid || !t.Leechers.Valid) ||
-					t.UpdatedAt.Before(time.Now().Add(-c.rescrapeThreshold)) {
+					t.UpdatedAt.Before(staleBefore) {
 					select {
 					case <-ctx.Done():
 						return

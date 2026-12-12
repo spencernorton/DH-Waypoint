@@ -82,6 +82,11 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 	}
 
 	content := rel.Mapped.Content
+	// Newly fetched catalog records have no stored vector yet. Build it
+	// before the release copies it, including external IDs and alternate titles.
+	if content.CreatedAt.IsZero() {
+		content.UpdateTsv()
+	}
 	attrs := rel.Mapped.Attributes
 	langs := make(model.Languages, len(attrs.Languages)+2)
 	for lang := range attrs.Languages {
@@ -115,7 +120,7 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 		ReleaseDate:     attrs.Date,
 		Seeders:         srcRow.Seeders,
 		Leechers:        srcRow.Leechers,
-		Torrent:         tor,
+		Torrent:         rel.Torrent, // retain bounded file paths for UpdateTsv
 		Content:         content,
 	}
 	if rel.ProcessorResult.Proposal != nil && rel.ProcessorResult.Proposal.Language != nil {
@@ -174,7 +179,6 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 		// 3. Upsert canonical content row & attributes (if newly fetched from TMDB).
 		if content.CreatedAt.IsZero() {
 			contentCopy := content
-			contentCopy.UpdateTsv()
 			if err := newDB().Clauses(clause.OnConflict{
 				Columns:   []clause.Column{{Name: "type"}, {Name: "source"}, {Name: "id"}},
 				DoNothing: true,

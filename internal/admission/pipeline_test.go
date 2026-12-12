@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	mi "github.com/anacrolix/torrent/metainfo"
@@ -60,7 +62,7 @@ var _ classifier.LocalSearch = stubLocalSearch{}
 type stubProcessor struct {
 	target    ProcessorTarget
 	failBatch error
-	calls     int
+	calls     atomic.Int32
 	fn        func(v1.Job) (v1.Result, error)
 }
 
@@ -68,7 +70,7 @@ func (s *stubProcessor) ActiveProcessor(context.Context) (ProcessorTarget, error
 	return s.target, nil
 }
 func (s *stubProcessor) ProcessBatch(_ context.Context, _ ProcessorTarget, jobs []v1.Job) ([]processors.BatchOutcome, error) {
-	s.calls++
+	s.calls.Add(1)
 	if s.failBatch != nil {
 		return nil, s.failBatch
 	}
@@ -243,7 +245,7 @@ func TestAdmissionPipelineEndToEndMappedOnlyInvariants(t *testing.T) {
 	require.Len(t, outs, 9)
 
 	// Stage 0 drops never reached Stage 1 processor!
-	require.Equal(t, 1, proc.calls, "Stage 1 must batch all 4 Stage-0 survivors into ONE single /v1/process_batch call")
+	require.Equal(t, 1, int(proc.calls.Load()), "Stage 1 must batch all 4 Stage-0 survivors into ONE single /v1/process_batch call")
 	require.Equal(t, negcache.ReasonCSAM, outs[0].Reason)
 	require.Equal(t, negcache.ReasonPrivate, outs[1].Reason)
 	require.Equal(t, negcache.ReasonNamePolicy, outs[2].Reason)
@@ -321,4 +323,94 @@ func TestAdmissionTransientProcessorFailureNeverNegCaches(t *testing.T) {
 	// Crucial invariant: transient outage MUST NOT poison negcache!
 	_, hit := nc.Contains(item.Identities.Canonical(), time.Now().Add(time.Second))
 	require.False(t, hit, "transient processor failure must never write to negcache")
+}
+
+func TestProcessorTransientOutcomesRetryWithoutRejection(t *testing.T) {
+	for _, o := range []v1.Outcome{v1.Deferred, v1.Failed} {
+		t.Run(string(o), func(t *testing.T) {
+			nc, err := negcache.Open(negcache.Config{Enabled: true, MaxEntries: 16384}, nil)
+			require.NoError(t, err)
+			defer nc.Close()
+			v := makeValidatedTorrent(111, "Synthetic.Orbit.2025.1080p.mkv", false, nil, 900000000)
+			r := v1.Result{Outcome: o}
+			if o == v1.Deferred {
+				r.RetryAfterSeconds = 90
+			}
+			p := NewPipeline(PipelineParams{Config: Config{Mode: ModeMappedOnly, AllowedMediaFamilies: []string{"video"}, MaxRetries: 1}, NegCache: nc, Processor: curationStubProcCaller{res: r}, Metrics: NewMetrics()})
+			start := time.Now()
+			got := p.ProcessBatchImmediate(t.Context(), []IngestItem{{Validated: v}})
+			require.True(t, got[0].Deferred)
+			require.Len(t, p.retries, 1)
+			require.False(t, p.retries[0].nextTryAt.Before(start.Add(time.Duration(max(5, r.RetryAfterSeconds))*time.Second)))
+			retry := p.retries
+			p.retries = nil
+			p.ProcessBatchImmediate(t.Context(), retry)
+			require.Empty(t, p.retries)
+			_, hit := nc.Contains(v.Identities.Canonical(), time.Now())
+			require.False(t, hit)
+		})
+	}
+}
+
+func TestStage1ReportsTruncatedPacks(t *testing.T) {
+	v := makeValidatedTorrent(44, "Synthetic.Orbit.S01", false, []mi.FileInfo{
+		{Path: []string{"S01E01.mkv"}, Length: 800000000},
+		{Path: []string{"S01E02.mkv"}, Length: 800000000},
+	}, 0)
+	for _, limit := range []uint{1, 2} {
+		tor := model.TorrentFromMetadata(v, "dht", false, limit)
+		j := buildStage1Job(tor.InfoHash, tor, ProcessorTarget{}, "")
+		require.Equal(t, int64(2), *j.Input.FileCount)
+		require.Len(t, j.Input.Files, int(limit))
+		require.Equal(t, limit == 2, j.Input.FilesComplete)
+	}
+}
+
+func TestRetryBackpressureDoesNotExhaustAttempts(t *testing.T) {
+	p := NewPipeline(PipelineParams{Config: Config{QueueCapacity: 1, MaxRetries: 1}, Metrics: NewMetrics()})
+	p.inCh <- IngestItem{}
+	start := time.Now()
+	p.enqueueRetry(IngestItem{Source: "ready"}, 0)
+	p.enqueueRetry(IngestItem{Source: "later"}, time.Minute)
+	for range 3 {
+		p.dispatchDueRetries(start.Add(10 * time.Second))
+		require.Len(t, p.retries, 2)
+		require.Equal(t, 1, p.retries[0].retries)
+	}
+	<-p.inCh
+	p.dispatchDueRetries(start.Add(10 * time.Second))
+	require.Len(t, p.inCh, 1)
+	require.Equal(t, "ready", (<-p.inCh).Source)
+	require.Len(t, p.retries, 1)
+	require.Equal(t, "later", p.retries[0].Source)
+}
+
+func TestWorkerFlushesFullTimedAndFinalBatches(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		proc := &stubProcessor{failBatch: errors.New("synthetic outage")}
+		cfg := NewDefaultConfig()
+		cfg.Mode, cfg.Workers, cfg.BatchSize, cfg.BatchLinger = ModeMappedOnly, 1, 3, 100*time.Millisecond
+		p := NewPipeline(PipelineParams{Config: cfg, Processor: proc, Metrics: NewMetrics()})
+		p.Start(t.Context())
+		submit := func(n uint64) {
+			v := makeValidatedTorrent(n, "Synthetic.Orbit.2025.1080p.mkv", false, nil, 900000000)
+			require.True(t, p.Submit(t.Context(), IngestItem{Validated: v}))
+			synctest.Wait()
+		}
+		submit(1)
+		time.Sleep(75 * time.Millisecond)
+		submit(2)
+		require.Zero(t, int(proc.calls.Load()))
+		time.Sleep(26 * time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, 1, int(proc.calls.Load()))
+		submit(3)
+		submit(4)
+		submit(5)
+		require.Equal(t, 2, int(proc.calls.Load()))
+		submit(6)
+		p.Stop()
+		require.Equal(t, 3, int(proc.calls.Load()))
+		require.Len(t, p.retries, 6)
+	})
 }

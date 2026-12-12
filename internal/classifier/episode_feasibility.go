@@ -77,51 +77,31 @@ func contentEpisodeFeasibility(content model.Content, episodes model.Episodes) (
 		return true, true
 	}
 
-	maxSeason := 0
-	maxEpBySeason := make(map[int]int, len(episodes))
-	for season, epMap := range episodes {
-		if season > maxSeason {
-			maxSeason = season
-		}
-		maxEp := 0
-		for ep := range epMap {
-			if ep > maxEp {
-				maxEp = ep
-			}
-		}
-		if season > 0 && maxEp > 0 {
-			maxEpBySeason[season] = maxEp
-		}
-	}
-
 	strictOK = true
-	localGraceOK = true
-
-	if numSeasons > 0 {
-		if maxSeason > numSeasons {
+	for season, claims := range episodes {
+		if numSeasons > 0 && season > numSeasons {
+			if season > numSeasons+1 {
+				return false, false
+			}
 			strictOK = false
 		}
-		if maxSeason > numSeasons+1 {
-			localGraceOK = false
-		}
-	}
-
-	for season, maxEp := range maxEpBySeason {
-		epCnt, ok := seasonEpCounts[season]
-		if !ok || epCnt <= 0 {
+		count, known := seasonEpCounts[season]
+		if !known {
 			continue
 		}
-		if maxEp > epCnt {
-			strictOK = false
-			// Prior seasons (and single-season shows where maxEp far exceeds
-			// the season run) have fixed episode counts.
-			if (numSeasons > 0 && season < numSeasons) || maxEp > epCnt+2 {
-				localGraceOK = false
+		for ep := range claims {
+			if ep <= count {
+				continue
 			}
+			// Completed seasons have fixed counts. Allow up to two new
+			// episodes while the current season's catalog catches up.
+			if (numSeasons > 0 && season < numSeasons) || ep > count+2 {
+				return false, false
+			}
+			strictOK = false
 		}
 	}
-
-	return strictOK, localGraceOK
+	return strictOK, true
 }
 
 const minPrimaryEpisodeFileBytes = 20 * 1024 * 1024 // 20 MiB
