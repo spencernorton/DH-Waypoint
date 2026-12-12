@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 7.3.1 — 2026-12-12
+
 - Live DH-TMS replacements no longer crowd other releases off a search page or return an outdated file list when new files are supplied. Episode counts use the same filter as the page.
 - Admission checks the year on the final TMDB movie record even if the search summary reported a matching year. Local and remote matching share title scoring and use fewer temporary allocations.
 - Local title matching uses the catalog release year when the full release date is missing, with the same exact or one-year fuzzy window.
