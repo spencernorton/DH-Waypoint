@@ -35,17 +35,28 @@ type localSearch struct {
 	// fuzzyMatchEnabled mirrors Config.FuzzyMatchEnabled; activates ±1 year
 	// retrieval window and the fuzzy scoring path.
 	fuzzyMatchEnabled bool
+	attributesOnly    bool
 }
 
 // NewLocalSearch wraps a database search with the classifier's local candidate
 // and alias policy. The shared semaphore bounds its database work; no metadata
 // API or model client is constructed.
 func NewLocalSearch(backend search.Search, cfg Config) LocalSearch {
+	return newLocalSearch(backend, cfg, false)
+}
+
+// NewAdmissionSearch keeps all attributes used for identification, episode
+// feasibility and curation, without fetching collections or source descriptions.
+func NewAdmissionSearch(backend search.Search, cfg Config) LocalSearch {
+	return newLocalSearch(backend, cfg, true)
+}
+
+func newLocalSearch(backend search.Search, cfg Config, attributesOnly bool) LocalSearch {
 	if backend == nil {
 		return nil
 	}
 	return localSearchSemaphore{
-		search:    localSearch{Search: backend, altTitleMatch: cfg.AltTitleMatch, fuzzyMatchEnabled: cfg.FuzzyMatchEnabled},
+		search:    localSearch{Search: backend, attributesOnly: attributesOnly, altTitleMatch: cfg.AltTitleMatch, fuzzyMatchEnabled: cfg.FuzzyMatchEnabled},
 		semaphore: make(chan struct{}, 1),
 	}
 }
@@ -70,13 +81,19 @@ func contentMatchCandidates(item search.ContentResultItem, altTitleMatch bool) [
 	return candidates
 }
 
+func (l localSearch) hydration() query.Option {
+	if l.attributesOnly {
+		return search.ContentAttributesOnly()
+	}
+	return query.Options(search.ContentDefaultPreload(), search.ContentDefaultHydrate())
+}
+
 func (l localSearch) ContentByID(ctx context.Context, ref model.ContentRef) (model.Content, error) {
 	options := []query.Option{
 		query.Where(
 			search.ContentTypeCriteria(ref.Type),
 		),
-		search.ContentDefaultPreload(),
-		search.ContentDefaultHydrate(),
+		l.hydration(),
 		query.Limit(1),
 	}
 	if ref.Source == "tmdb" {
@@ -120,15 +137,18 @@ func (l localSearch) ContentBySearch(
 
 	episodes := searchEpisodesFromContext(ctx)
 	filtered := items
-	strictMap := make(map[model.ContentRef]bool, len(items))
+	var graceOnly map[model.ContentRef]bool
 	if ct == model.ContentTypeTvShow && hasPositiveSeasonOrEpisode(episodes) {
-		filtered = make([]search.ContentResultItem, 0, len(items))
+		filtered = items[:0]
+		graceOnly = make(map[model.ContentRef]bool)
 		for _, item := range items {
 			strictOK, graceOK := contentEpisodeFeasibility(item.Content, episodes)
 			if !graceOK {
 				continue
 			}
-			strictMap[item.Content.Ref()] = strictOK
+			if !strictOK {
+				graceOnly[item.Content.Ref()] = true
+			}
 			filtered = append(filtered, item)
 		}
 	}
@@ -147,7 +167,7 @@ func (l localSearch) ContentBySearch(
 			if baseYearPenalty != nil {
 				p += baseYearPenalty(item)
 			}
-			if strictOK, exists := strictMap[item.Content.Ref()]; exists && !strictOK {
+			if graceOnly[item.Content.Ref()] {
 				p += 50
 			}
 			return p
@@ -169,11 +189,8 @@ func (l localSearch) ContentBySearch(
 	if len(ranked) == 0 {
 		return model.Content{}, classification.ErrUnmatched
 	}
-	if abstainAmbig && year.IsNil() && len(scored) >= 2 {
-		a, b := scored[0], scored[1]
-		if a.levDist == b.levDist && a.penalty == b.penalty && a.preferLang == b.preferLang {
-			return model.Content{}, classification.ErrUnmatched
-		}
+	if abstainAmbig && year.IsNil() && ambiguousTop(scored) {
+		return model.Content{}, classification.ErrUnmatched
 	}
 
 	return ranked[0].Content, nil
@@ -247,23 +264,14 @@ func (l localSearch) contentSearchPass(
 		query.SearchString(pass.query),
 		query.OrderByQueryStringRank(),
 		query.Limit(uint(pass.limit)),
-		search.ContentDefaultPreload(),
-		search.ContentDefaultHydrate(),
+		l.hydration(),
 	}
 	if pass.useYear && !year.IsNil() {
+		delta := 0
 		if l.fuzzyMatchEnabled {
-			// Widen the retrieval window by ±1 year; exact year is handled as a
-			// scoring tiebreaker inside fuzzyFindBestMatch via the yearPenalty func.
-			options = append(
-				options,
-				query.Where(search.ContentReleaseDateCriteria(model.NewDateRangeFromYearWindow(year, 1))),
-			)
-		} else {
-			options = append(
-				options,
-				query.Where(search.ContentReleaseDateCriteria(model.NewDateRangeFromYear(year))),
-			)
+			delta = 1
 		}
+		options = append(options, query.Where(search.ContentReleaseYearWindowCriteria(year, delta)))
 	}
 
 	return l.Content(ctx, options...)
@@ -322,31 +330,17 @@ func localContentSearchQueries(title string, fuzzyMatchEnabled bool) []string {
 
 	queries := []string{fmt.Sprintf("\"%s\"", title)}
 	if fuzzyMatchEnabled {
-		if q := tokenAndSearchQuery(title); q != "" {
-			queries = append(queries, q)
+		tokens := dedupeStrings(fts.TokenizeFlat(title))
+		if len(tokens) > 0 {
+			queries = append(queries, strings.Join(tokens, " "))
 		}
-		if q := tokenOrSearchQuery(title); q != "" && q != title {
-			queries = append(queries, q)
+		if significant := significantSearchTokens(tokens); len(significant) >= 2 {
+			if q := strings.Join(significant, " | "); q != title {
+				queries = append(queries, q)
+			}
 		}
 	}
-
 	return dedupeStrings(queries)
-}
-
-func tokenAndSearchQuery(title string) string {
-	tokens := dedupeStrings(fts.TokenizeFlat(title))
-	if len(tokens) == 0 {
-		return ""
-	}
-	return strings.Join(tokens, " ")
-}
-
-func tokenOrSearchQuery(title string) string {
-	tokens := significantSearchTokens(fts.TokenizeFlat(title))
-	if len(tokens) < 2 {
-		return ""
-	}
-	return strings.Join(tokens, " | ")
 }
 
 var weakSearchTokens = map[string]struct{}{
@@ -357,22 +351,13 @@ var weakSearchTokens = map[string]struct{}{
 
 func significantSearchTokens(tokens []string) []string {
 	out := make([]string, 0, len(tokens))
-	seen := make(map[string]struct{}, len(tokens))
 	for _, tok := range tokens {
-		if len(tok) < 2 {
-			continue
+		if _, weak := weakSearchTokens[tok]; !weak && len(tok) >= 2 {
+			out = append(out, tok)
 		}
-		if _, weak := weakSearchTokens[tok]; weak {
-			continue
-		}
-		if _, ok := seen[tok]; ok {
-			continue
-		}
-		seen[tok] = struct{}{}
-		out = append(out, tok)
 	}
 	if len(out) == 0 {
-		return dedupeStrings(tokens)
+		return tokens
 	}
 	return out
 }

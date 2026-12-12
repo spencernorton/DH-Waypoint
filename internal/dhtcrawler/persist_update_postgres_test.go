@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"fmt"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
+	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo"
 	"github.com/spencernorton/DH-Waypoint/internal/telemetry/dualemit"
 	migrationssql "github.com/spencernorton/DH-Waypoint/migrations"
@@ -121,4 +123,47 @@ func TestCrawlerUpdatesSizeAndPrivateOfStoredHash(t *testing.T) {
 		require.Equal(t, "multi", status, tc.name)
 		require.Equal(t, 2, files, tc.name)
 	}
+
+	t.Run("DHT observations reach the search index with tracker precedence", func(t *testing.T) {
+		h := batch[2].validated.Identities.Canonical()
+		_, err := pool.Exec(ctx, `INSERT INTO torrent_contents(info_hash,content_type,published_at,size,created_at,updated_at)
+			VALUES($1,'movie',now(),1050,now(),now())`, h.Bytes())
+		require.NoError(t, err)
+		_, err = pool.Exec(ctx, `INSERT INTO torrent_sources(key,name,created_at,updated_at) VALUES ('tracker','Tracker',now(),now()) ON CONFLICT DO NOTHING`)
+		require.NoError(t, err)
+		reply := func(id protocol.InfoHash, peers ...byte) infoHashWithScrape {
+			var seeds, leeches dht.ScrapeBloomFilter
+			for _, n := range peers {
+				seeds.AddIP(net.IPv4(192, 0, 2, n).To4())
+			}
+			leeches.AddIP(net.IPv4(192, 0, 2, 99).To4())
+			return infoHashWithScrape{nodeHasPeersForHash: nodeHasPeersForHash{infoHash: id.WireID(), identity: &id}, bfsd: *seeds.ToBloomFilter(), bfpe: *leeches.ToBloomFilter()}
+		}
+		check := func(wantSeeds, wantLeeches, wantEvents int) {
+			t.Helper()
+			var seeds, leeches, events int
+			require.NoError(t, pool.QueryRow(ctx, `SELECT seeders,leechers FROM torrent_contents WHERE info_hash=$1`, h.Bytes()).Scan(&seeds, &leeches))
+			require.Equal(t, wantSeeds, seeds)
+			require.Equal(t, wantLeeches, leeches)
+			require.NoError(t, pool.QueryRow(ctx, `SELECT COUNT(*) FROM dhtms_outbox WHERE info_hash=$1 AND op='swarm'`, h.Bytes()).Scan(&events))
+			require.Equal(t, wantEvents, events)
+		}
+		count, err := c.persistScrapes(ctx, []infoHashWithScrape{reply(h, 1, 2), reply(h, 2, 3), reply(protocol.RandomV1InfoHash(), 9)})
+		require.NoError(t, err)
+		require.Equal(t, int64(1), count)
+		check(3, 1, 1)
+		_, err = c.persistScrapes(ctx, []infoHashWithScrape{reply(h, 1, 2, 3)})
+		require.NoError(t, err)
+		check(3, 1, 1)
+		_, err = pool.Exec(ctx, `INSERT INTO torrents_torrent_sources(source,info_hash,seeders,leechers,created_at,updated_at) VALUES('tracker',$1,0,0,now(),now())`, h.Bytes())
+		require.NoError(t, err)
+		_, err = c.persistScrapes(ctx, []infoHashWithScrape{reply(h, 2)})
+		require.NoError(t, err)
+		check(0, 0, 3)
+		_, err = pool.Exec(ctx, `DELETE FROM torrents_torrent_sources WHERE source='tracker' AND info_hash=$1`, h.Bytes())
+		require.NoError(t, err)
+		_, err = c.persistScrapes(ctx, []infoHashWithScrape{reply(h, 4, 5)})
+		require.NoError(t, err)
+		check(2, 1, 5)
+	})
 }

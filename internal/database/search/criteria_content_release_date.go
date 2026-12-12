@@ -14,6 +14,20 @@ func ContentReleaseDateCriteria(dateRange model.DateRange) query.Criteria {
 	}
 }
 
+// ContentReleaseYearWindowCriteria matches full dates first. Catalog entries
+// with only a year can participate without inventing a month or day.
+func ContentReleaseYearWindowCriteria(year model.Year, delta int) query.Criteria {
+	window := model.NewDateRangeFromYearWindow(year, delta)
+	return query.DaoCriteria{
+		Conditions: func(ctx query.DBContext) ([]field.Expr, error) {
+			c := ctx.Query().Content
+			byDate := field.And(dateRangeConditions(c.ReleaseDate, window)...)
+			byYear := c.ReleaseYear.Between(uint16(window.Start().Year), uint16(window.End().Year))
+			return []field.Expr{field.Or(byDate, field.And(c.ReleaseDate.IsNull(), byYear))}, nil
+		},
+	}
+}
+
 func ContentReleaseDateCriteriaString(dateRange string) query.Criteria {
 	return query.DaoCriteria{
 		Conditions: func(ctx query.DBContext) ([]field.Expr, error) {

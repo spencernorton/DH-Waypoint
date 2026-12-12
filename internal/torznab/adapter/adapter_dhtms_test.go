@@ -33,7 +33,8 @@ func (s *spyPGSearch) TorrentContent(_ context.Context, _ ...query.Option) (sear
 }
 
 func TestTorznabDirectServeAndFailClosedPGFallback(t *testing.T) {
-	var expired atomic.Bool
+	var expired, linkedOnly atomic.Bool
+	t.Setenv("ADMISSION_MODE", "legacy")
 	pubHash := strings.Repeat("a1", 20)
 	unlinkedHash := strings.Repeat("a2", 20)
 	pgHash := strings.Repeat("b1", 20)
@@ -58,6 +59,12 @@ func TestTorznabDirectServeAndFailClosedPGFallback(t *testing.T) {
 				}},
 			})
 		case "/v1/lookup":
+			var req dhtms.LookupRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+				return
+			}
+			linkedOnly.Store(req.LinkedOnly)
 			_ = json.NewEncoder(w).Encode(dhtms.LookupResponse{
 				Linked: []dhtms.DocHit{{
 					DocID: 1, InfoHashV1: pubHash, Name: "The.Usual.Suspects.1995.1080p.BluRay",
@@ -132,6 +139,16 @@ func TestTorznabDirectServeAndFailClosedPGFallback(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int32(0), spy.calls.Load())
 	require.Len(t, luRes.Channel.Items, 2)
+	require.False(t, linkedOnly.Load())
+	t.Run("mapped only with a legacy daemon", func(t *testing.T) {
+		t.Setenv("ADMISSION_MODE", "mapped_only")
+		got, err := adp.Search(t.Context(), torznab.SearchRequest{Type: torznab.FunctionMovie, IMDBID: model.NewNullString("tt0114814")})
+		require.NoError(t, err)
+		require.True(t, linkedOnly.Load())
+		require.Len(t, got.Channel.Items, 1)
+		require.Equal(t, luRes.Channel.Items[0].Title, got.Channel.Items[0].Title)
+		require.Zero(t, spy.calls.Load())
+	})
 
 	// 3. RSS browse serves directly from DH-TMS (0 PG queries).
 	rssRes, err := adp.Search(context.Background(), torznab.SearchRequest{

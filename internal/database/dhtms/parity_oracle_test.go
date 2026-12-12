@@ -102,7 +102,7 @@ func TestConfigFromEnvAutoDefaultsToServeWhenEndpointPresent(t *testing.T) {
 
 // startTestDaemon boots an isolated empty-volume dh-tmsd process when DH_TMSD_BIN
 // is set, or connects to an externally managed daemon when DH_TMSD_URL is set.
-func startTestDaemon(t *testing.T) (*Client, string) {
+func startTestDaemon(t testing.TB) (*Client, string) {
 	t.Helper()
 	if url := strings.TrimSpace(os.Getenv("DH_TMSD_URL")); url != "" {
 		cli, err := NewClient(Config{
@@ -122,7 +122,12 @@ func startTestDaemon(t *testing.T) (*Client, string) {
 	if bin == "" {
 		t.Skip("neither DH_TMSD_BIN nor DH_TMSD_URL is set; skipping live dh-tmsd test")
 	}
-	tmpDir := t.TempDir()
+	// Keep the Unix socket path short even under long test names.
+	tmpDir, err := os.MkdirTemp("", "tms-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
 	dbRoot := filepath.Join(tmpDir, "db")
 	walDir := filepath.Join(tmpDir, "wal")
 	sockPath := filepath.Join(tmpDir, "dh-tmsd.sock")
@@ -418,6 +423,14 @@ func TestGoRustGoldenCorpusParityOracle(t *testing.T) {
 	})
 	if err != nil || len(amelie.Linked) != 1 || len(amelie.Unlinked) != 1 {
 		t.Fatalf("expected 1 linked + 1 unlinked for Amelie IMDB tt0211915, got err=%v resp=%+v", err, amelie)
+	}
+
+	exact, err := cli.Lookup(ctx, LookupRequest{
+		ContentType: 1, ContentSource: "imdb", ContentID: "tt0211915", Tier: TierBase, Limit: 10, NowEpoch: &nowEpoch,
+		LinkedOnly: true, Titles: []string{"Amelie"},
+	})
+	if err != nil || len(exact.Linked) != 1 || len(exact.Unlinked) != 0 || exact.Linked[0].InfoHashV1 != amelie.Linked[0].InfoHashV1 {
+		t.Fatalf("linked-only lookup included an unlinked namesake or lost its linked hit: err=%v resp=%+v", err, exact)
 	}
 
 	// Verify zero adult / non-Latin / private / quarantined leaks on search.

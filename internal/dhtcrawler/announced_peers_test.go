@@ -214,3 +214,17 @@ func TestRunRequestMetaInfo_DirectPeersFailureFallsBackToGetPeers(t *testing.T) 
 	case <-time.After(150 * time.Millisecond):
 	}
 }
+
+func TestDuplicatePeersDoNotConsumeMetadataBudget(t *testing.T) {
+	peers := makeTestPeers(2)
+	repeated := make([]netip.AddrPort, maxMetaInfoPeerAttempts+1)
+	for i := range repeated {
+		repeated[i] = peers[0]
+	}
+	repeated[len(repeated)-1] = peers[1]
+	req := &failingPeerRequester{succeedAt: 2}
+	c := crawler{metainfoRequester: req, csamBlocklist: policyCsam{}, banningChecker: &policyBanning{}}
+	_, err := c.doRequestMetaInfo(t.Context(), protocol.ID{7}, repeated)
+	require.NoError(t, err)
+	require.Equal(t, peers, req.attemptedIPs)
+}

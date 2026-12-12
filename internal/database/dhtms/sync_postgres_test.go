@@ -693,7 +693,7 @@ ON CONFLICT (key) DO NOTHING`)
 	require.NoError(t, err)
 	_, err = pool.Exec(ctx, `
 INSERT INTO torrents_torrent_sources (source, info_hash, seeders, leechers, created_at, updated_at)
-VALUES ('tracker', decode($1, 'hex'), 0, 0, now(), now())`, hC)
+VALUES ('tracker', decode($1, 'hex'), 45, 6, now(), now())`, hC)
 	require.NoError(t, err)
 	require.NoError(t, syncer.SyncOnce(ctx))
 	luAuth, err := cli.Lookup(ctx, LookupRequest{ContentType: 2, ContentSource: "tmdb", ContentID: "702", Tier: TierBase, Limit: 10})
@@ -701,6 +701,7 @@ VALUES ('tracker', decode($1, 'hex'), 0, 0, now(), now())`, hC)
 	require.Len(t, luAuth.Linked, 1)
 	require.True(t, luAuth.Linked[0].SeedersAuthoritative, "00105 tracker source insert must propagate seeders_authoritative=true")
 	require.Greater(t, luAuth.Linked[0].TrackerCheckedAt, uint32(0))
+	require.Equal(t, uint32(45), *luAuth.Linked[0].Seeders)
 
 	_, err = pool.Exec(ctx, `
 DELETE FROM torrents_torrent_sources
@@ -712,6 +713,7 @@ WHERE source = 'tracker' AND info_hash = decode($1, 'hex')`, hC)
 	require.Len(t, luCleared.Linked, 1)
 	require.False(t, luCleared.Linked[0].SeedersAuthoritative, "00105 tracker source delete must clear seeders_authoritative")
 	require.Zero(t, luCleared.Linked[0].TrackerCheckedAt)
+	require.Equal(t, uint32(0), *luCleared.Linked[0].Seeders, "removing a tracker must restore DHT counts")
 
 	//    (c) content_attributes DELETE emits 'catalog_delete' -> rebuild clears deleted alt ID!
 	_, err = pool.Exec(ctx, `

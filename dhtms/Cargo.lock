@@ -311,6 +311,7 @@ dependencies = [
  "parking_lot",
  "proptest",
  "roaring",
+ "serde",
  "xxhash-rust",
 ]
 
@@ -339,6 +340,8 @@ dependencies = [
  "dh-tms-search",
  "dh-tms-swarm",
  "parking_lot",
+ "roaring",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/spencernorton/DH-Waypoint/internal/database/swarm"
 	"github.com/spencernorton/DH-Waypoint/internal/evidence/liveness"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
@@ -165,7 +166,7 @@ func (r *Runner) RunBatch(ctx context.Context, write bool) (Stats, error) {
 			if e != nil {
 				return e
 			}
-			ct, e := tx.Exec(ctx, denormSyncSQL, allowed)
+			ct, e := tx.Exec(ctx, swarm.SyncCountsSQL, allowed)
 			if e != nil {
 				return e
 			}

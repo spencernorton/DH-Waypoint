@@ -589,6 +589,29 @@ pub fn handle_connection<S: Read + Write + StreamTimeoutControl>(
     let _ = write_json_response(reader.into_inner(), status, reason, &resp_body);
 }
 
+// Each request uses a fresh connection. Wake on arrival, with a bounded
+// timeout so an idle listener can still notice the shutdown flag.
+#[cfg(unix)]
+fn wait_readable(listener: &impl std::os::fd::AsFd) -> io::Result<()> {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
+    let timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 50_000_000,
+    };
+    let mut fds = [PollFd::new(listener, PollFlags::IN)];
+    match poll(&mut fds, Some(&timeout)) {
+        Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_readable(_: &TcpListener) -> io::Result<()> {
+    std::thread::sleep(Duration::from_millis(5));
+    Ok(())
+}
+
 #[cfg(unix)]
 pub fn serve_unix(
     host: Arc<EngineHost>,
@@ -628,9 +651,8 @@ pub fn serve_unix(
                     handle_connection(&h, tok.as_deref().map(String::as_str), stream);
                 });
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait_readable(&listener)?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
@@ -670,9 +692,8 @@ pub fn serve_tcp(
                     handle_connection(&h, tok.as_deref().map(String::as_str), stream);
                 });
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait_readable(&listener)?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }

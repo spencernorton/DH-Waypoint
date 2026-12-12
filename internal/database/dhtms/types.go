@@ -153,6 +153,7 @@ type SearchResponse struct {
 
 // LookupRequest mirrors POST /v1/lookup (entity ID + unlinked fallback).
 type LookupRequest struct {
+	LinkedOnly    bool       `json:"linked_only,omitempty"`
 	EntityID      uint32     `json:"entity_id,omitempty"`
 	ContentType   uint8      `json:"content_type,omitempty"`
 	ContentSource string     `json:"content_source,omitempty"`

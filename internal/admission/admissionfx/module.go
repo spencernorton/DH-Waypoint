@@ -32,16 +32,16 @@ type pipelineParams struct {
 	ServingConfig    serving.Config
 	ClassifierConfig classifier.Config
 	CsamBlocklist    csamblocklist.Manager
-	BanningChecker   banning.Checker `name:"metainfo_banning_checker"`
+	BanningChecker   banning.Checker    `name:"metainfo_banning_checker"`
 	NamePolicy       *namepolicy.Policy `optional:"true"`
 	Curation         *curation.Store    `optional:"true"`
 	NegCache         *negcache.Store    `optional:"true"`
 	ProcessorStore   *processors.Store  `optional:"true"`
 	Search           lazy.Lazy[search.Search]
 	Dao              lazy.Lazy[*dao.Query]
-	AnimeResolver    *animedb.Resolver  `optional:"true"`
+	AnimeResolver    *animedb.Resolver      `optional:"true"`
 	TMDBClient       lazy.Lazy[tmdb.Client] `optional:"true"`
-	SyncWaker        *dhtms.SyncWaker   `optional:"true"`
+	SyncWaker        *dhtms.SyncWaker       `optional:"true"`
 	Metrics          *admission.Metrics
 	Logger           *zap.SugaredLogger
 }
@@ -58,7 +58,7 @@ func New() fx.Option {
 				}
 				var localSearch classifier.LocalSearch
 				if s, err := p.Search.Get(); err == nil && s != nil {
-					localSearch = classifier.NewLocalSearch(s, p.ClassifierConfig)
+					localSearch = classifier.NewAdmissionSearch(s, p.ClassifierConfig)
 				}
 				var tmdbClient tmdb.Client
 				allowLiveTMDB := false

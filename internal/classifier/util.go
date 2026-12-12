@@ -66,18 +66,6 @@ func betterScoredCandidate(a, b scoredMatchCandidate) bool {
 	return a.idx < b.idx
 }
 
-func rankMatchCandidates[T any](
-	target string,
-	items []T,
-	getCandidates func(T) []string,
-	getPenalty func(T) int,
-	getTieBreak func(T) candidateTieBreak,
-	fuzzyMatchEnabled bool,
-) []T {
-	ranked, _ := rankMatchCandidatesScored(target, items, getCandidates, getPenalty, getTieBreak, fuzzyMatchEnabled)
-	return ranked
-}
-
 func rankMatchCandidatesScored[T any](
 	target string,
 	items []T,
@@ -96,12 +84,11 @@ func rankMatchCandidatesScored[T any](
 		targetNative = nativeMatchKey(target)
 	}
 
-	var normTarget string
+	normalize := levenshteinNormalizeString
 	if fuzzyMatchEnabled {
-		normTarget = normalizeTitleForMatch(foldTitlePunct(target))
-	} else {
-		normTarget = levenshteinNormalizeString(foldTitlePunct(target))
+		normalize = normalizeTitleForMatch
 	}
+	normTarget := normalize(foldTitlePunct(target))
 	threshold := fuzzyLevThreshold(normTarget)
 	targetFirstTok := firstToken(normTarget)
 
@@ -117,75 +104,50 @@ func rankMatchCandidatesScored[T any](
 			tb = getTieBreak(item)
 		}
 
-		var itemBest *scoredMatchCandidate
-		consider := func(c scoredMatchCandidate) {
-			if itemBest == nil || betterScoredCandidate(c, *itemBest) {
-				copyCand := c
-				itemBest = &copyCand
-			}
-		}
-
+		// All aliases of a title have the same penalty and tie breakers.
+		best := scoredMatchCandidate{idx: i, penalty: penalty, preferLang: tb.PreferLang, popularity: tb.Popularity, voteCount: tb.VoteCount, levDist: -1}
 		for _, raw := range candidates {
-			if targetNative != "" && nativeMatchKey(raw) == targetNative {
-				consider(scoredMatchCandidate{
-					idx: i, levDist: 0, tsr: 1.0, penalty: penalty,
-					preferLang: tb.PreferLang, popularity: tb.Popularity, voteCount: tb.VoteCount,
-				})
+			if (raw == target && normTarget != "") || (targetNative != "" && nativeMatchKey(raw) == targetNative) {
+				best.levDist, best.tsr = 0, 1
+				break
+			}
+			normCand := normalize(foldTitlePunct(raw))
+			if normCand == "" || (!targetIsJP && firstToken(normCand) != targetFirstTok) {
 				continue
 			}
-
-			var normCand string
-			if fuzzyMatchEnabled {
-				normCand = normalizeTitleForMatch(foldTitlePunct(raw))
-			} else {
-				normCand = levenshteinNormalizeString(foldTitlePunct(raw))
+			if normCand == normTarget {
+				best.levDist, best.tsr = 0, 1
+				break
 			}
-			if normCand == "" {
+			dist := levenshtein.ComputeDistance(normTarget, normCand)
+			if best.levDist >= 0 && dist > best.levDist {
 				continue
 			}
-
-			if !targetIsJP && firstToken(normCand) != targetFirstTok {
+			ratio := tokenSetRatio(normTarget, normCand)
+			if dist > threshold && (!fuzzyMatchEnabled || ratio < 0.90) {
 				continue
 			}
-
-			levDist := levenshtein.ComputeDistance(normTarget, normCand)
-			tsr := tokenSetRatio(normTarget, normCand)
-			accepted := levDist <= threshold || (fuzzyMatchEnabled && tsr >= 0.90)
-			if !accepted {
+			if fuzzyMatchEnabled && !targetIsJP && !isAcceptableFuzzyWordDiff(normTarget, normCand) {
 				continue
 			}
-			if fuzzyMatchEnabled && !targetIsJP && levDist > 0 && !isAcceptableFuzzyWordDiff(normTarget, normCand) {
-				continue
+			if dist != best.levDist || ratio > best.tsr {
+				best.levDist, best.tsr = dist, ratio
 			}
-
-			consider(scoredMatchCandidate{
-				idx: i, levDist: levDist, tsr: tsr, penalty: penalty,
-				preferLang: tb.PreferLang, popularity: tb.Popularity, voteCount: tb.VoteCount,
-			})
 		}
-
-		if itemBest != nil {
-			scored = append(scored, *itemBest)
+		if best.levDist >= 0 {
+			scored = append(scored, best)
 		}
 	}
 
-	sort.Slice(scored, func(i, j int) bool {
-		return betterScoredCandidate(scored[i], scored[j])
-	})
+	if len(scored) > 1 {
+		sort.Slice(scored, func(i, j int) bool { return betterScoredCandidate(scored[i], scored[j]) })
+	}
 
 	out := make([]T, len(scored))
 	for i, s := range scored {
 		out[i] = items[s.idx]
 	}
 	return out, scored
-}
-
-func levenshteinFindBestMatch[T any](target string, items []T, getCandidates func(T) []string) (t T, ok bool) {
-	ranked := rankMatchCandidates(target, items, getCandidates, nil, nil, false)
-	if len(ranked) == 0 {
-		return t, false
-	}
-	return ranked[0], true
 }
 
 func fuzzyFindBestMatch[T any](
@@ -195,52 +157,11 @@ func fuzzyFindBestMatch[T any](
 	getYearPenalty func(T) int,
 	fuzzyMatchEnabled bool,
 ) (t T, ok bool) {
-	ranked := rankMatchCandidates(target, items, getCandidates, getYearPenalty, nil, fuzzyMatchEnabled)
+	ranked, _ := rankMatchCandidatesScored(target, items, getCandidates, getYearPenalty, nil, fuzzyMatchEnabled)
 	if len(ranked) == 0 {
 		return t, false
 	}
 	return ranked[0], true
-}
-
-func levenshteinFindMinDistance(target string, candidates []string) int {
-	targetIsJP := titlenorm.ContainsJapaneseScript(target)
-	targetNative := ""
-	if targetIsJP {
-		targetNative = nativeMatchKey(target)
-	}
-	normTarget := levenshteinNormalizeString(foldTitlePunct(target))
-	threshold := fuzzyLevThreshold(normTarget)
-	targetFirstTok := firstToken(normTarget)
-	triedCandidates := make(map[string]struct{}, len(candidates))
-	minDistance := -1
-
-	for _, candidate := range candidates {
-		if targetNative != "" && nativeMatchKey(candidate) == targetNative {
-			return 0
-		}
-		normCandidate := levenshteinNormalizeString(foldTitlePunct(candidate))
-		if normCandidate == "" {
-			continue
-		}
-		if _, ok := triedCandidates[normCandidate]; ok {
-			continue
-		}
-		triedCandidates[normCandidate] = struct{}{}
-
-		if !targetIsJP && firstToken(normCandidate) != targetFirstTok {
-			continue
-		}
-
-		distance := levenshtein.ComputeDistance(normTarget, normCandidate)
-		if distance > threshold {
-			continue
-		}
-		if minDistance == -1 || distance < minDistance {
-			minDistance = distance
-		}
-	}
-
-	return minDistance
 }
 
 func levenshteinNormalizeString(str string) string {

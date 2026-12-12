@@ -265,6 +265,12 @@ func buildCrawler(
 	if params.Logger != nil {
 		logger = params.Logger.Named("dht_crawler")
 	}
+	triageWait, scrapeWait := 3*time.Second, 5*time.Second
+	if params.Admission.Enabled() {
+		// Bound low-volume queue latency without raising concurrency or
+		// shrinking the full-batch threshold during discovery bursts.
+		triageWait, scrapeWait = 250*time.Millisecond, time.Second
+	}
 	return crawler{
 		kTable:                       kTable,
 		client:                       cl,
@@ -287,7 +293,7 @@ func buildCrawler(
 			10*scalingFactor,
 		),
 		infoHashTriage: concurrency.NewBatchingChannel[nodeHasPeersForHash](
-			10*scalingFactor, 1000, 3*time.Second),
+			10*scalingFactor, 1000, triageWait),
 		getPeers: concurrency.NewBufferedConcurrentChannel[nodeHasPeersForHash](
 			10*scalingFactor, 20*scalingFactor),
 		scrape: concurrency.NewBufferedConcurrentChannel[nodeHasPeersForHash](
@@ -304,7 +310,7 @@ func buildCrawler(
 		persistSources: concurrency.NewBatchingChannel[infoHashWithScrape](
 			1000,
 			1000,
-			5*time.Second,
+			scrapeWait,
 		),
 		saveFilesThreshold: params.Config.SaveFilesThreshold,
 		savePieces:         params.Config.SavePieces,

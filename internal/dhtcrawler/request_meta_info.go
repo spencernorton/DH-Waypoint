@@ -5,8 +5,8 @@ import (
 	"errors"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"strings"
-	"sync"
 
 	anacrolixmetainfo "github.com/anacrolix/torrent/metainfo"
 
@@ -213,22 +213,26 @@ func (c *crawler) doRequestMetaInfo(
 
 	var errs []error
 
-	errsMutex := sync.Mutex{}
-	addErr := func(err error) {
-		errsMutex.Lock()
-		errs = append(errs, err)
-		errsMutex.Unlock()
-	}
-
-	limit := min(len(peers), maxMetaInfoPeerAttempts)
-	for _, p := range peers[:limit] {
-		if ctx.Err() != nil {
-			addErr(ctx.Err())
+	// Duplicate addresses in a compact peer list must not consume the
+	// serial attempt budget. Keep first-seen order and bounded storage.
+	var tried [maxMetaInfoPeerAttempts]netip.AddrPort
+	n := 0
+	for _, p := range peers {
+		if n == len(tried) {
 			break
 		}
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			break
+		}
+		if slices.Contains(tried[:n], p) {
+			continue
+		}
+		tried[n] = p
+		n++
 		res, err := c.metainfoRequester.Request(ctx, hash, p)
 		if err != nil {
-			addErr(err)
+			errs = append(errs, err)
 			continue
 		}
 

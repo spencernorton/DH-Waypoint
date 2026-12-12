@@ -706,27 +706,55 @@ fn test_swarm_auth_wal_catalog_wal_truncation_and_l0_title_term_replay() {
         let eng = host.load();
 
         // 1. NIT1: content_type=0 upsert for existing mmap TV entity (ct=2) reuses entity_id=1.
-        let upd = eng
-            .handle_catalog_upsert(CatalogUpsertRequest {
-                content_type: 0,
-                source: "tmdb".into(),
-                id: "1399".into(),
-                title: "Fictional Thrones".into(),
-                original_title: String::new(),
-                release_year: 2011,
-                adult: false,
-                alt_identifiers: vec![
-                    CatalogAltIdentifier {
-                        source: "imdb".into(),
-                        id: "tt0944947".into(),
-                    },
-                    CatalogAltIdentifier {
-                        source: "tvdb".into(),
-                        id: "121361".into(),
-                    },
-                ],
-            })
-            .expect("catalog upsert ct=0");
+        let input = || CatalogUpsertRequest {
+            content_type: 0,
+            source: "tmdb".into(),
+            id: "1399".into(),
+            title: "Fictional Thrones".into(),
+            original_title: String::new(),
+            release_year: 2011,
+            adult: false,
+            alt_identifiers: vec![
+                CatalogAltIdentifier {
+                    source: "imdb".into(),
+                    id: "tt0944947".into(),
+                },
+                CatalogAltIdentifier {
+                    source: "tvdb".into(),
+                    id: "121361".into(),
+                },
+            ],
+        };
+        let upd = eng.handle_catalog_upsert(input()).unwrap();
+        let size = || {
+            std::fs::metadata(gen_wal_dir.join("catalog_l0.wal"))
+                .unwrap()
+                .len()
+        };
+        let written = size();
+        let mut repeated = input();
+        repeated.alt_identifiers.reverse();
+        assert_eq!(
+            eng.handle_catalog_upsert(repeated).unwrap().entity_id,
+            upd.entity_id
+        );
+        assert_eq!(
+            size(),
+            written,
+            "overlapping deltas should not append the same catalog row"
+        );
+        let mut revised = input();
+        revised.alt_identifiers[1].id = "121362".into();
+        assert_eq!(
+            eng.handle_catalog_upsert(revised).unwrap().entity_id,
+            upd.entity_id
+        );
+        assert!(size() > written);
+        assert!(eng.find_by_alt_id(2, "tvdb", "121361").unwrap().is_empty());
+        assert_eq!(
+            eng.find_by_alt_id(2, "tvdb", "121362").unwrap()[0].entity_id,
+            upd.entity_id
+        );
         assert_eq!(
             upd.entity_id, 1,
             "ct=0 must probe mmap 1u8/2u8 and reuse entity_id=1"
@@ -840,6 +868,7 @@ fn test_swarm_auth_wal_catalog_wal_truncation_and_l0_title_term_replay() {
     // Verify B4: seeders_authoritative=true and tracker_checked_at survived restart AND partial update!
     let lu = reopened
         .handle_lookup(LookupRequest {
+            linked_only: false,
             entity_id: 0,
             content_type: 2,
             content_source: "tmdb".into(),
@@ -939,6 +968,7 @@ fn test_swarm_auth_wal_catalog_wal_truncation_and_l0_title_term_replay() {
     );
     let lu2 = reopened2
         .handle_lookup(LookupRequest {
+            linked_only: false,
             entity_id: 0,
             content_type: 2,
             content_source: "tmdb".into(),
@@ -955,6 +985,47 @@ fn test_swarm_auth_wal_catalog_wal_truncation_and_l0_title_term_replay() {
         })
         .expect("lookup after second restart");
     assert_eq!(lu2.linked[0].tracker_checked_at, now_s);
+
+    // An explicit DHT fallback replaces an authoritative reading. A late
+    // tracker update must not reinstate stale counts or their authority.
+    let applied = reopened2
+        .handle_swarm_update(SwarmUpdateRequest {
+            sync: true,
+            updates: vec![
+                SwarmUpdateItem {
+                    doc_id: Some(0),
+                    info_hash: None,
+                    seeders: Some(7),
+                    leechers: Some(1),
+                    checked_epoch_min: 0,
+                    tracker_id: 0,
+                    seeders_authoritative: Some(false),
+                    tracker_checked_at: Some(0),
+                },
+                SwarmUpdateItem {
+                    doc_id: Some(0),
+                    info_hash: None,
+                    seeders: Some(88),
+                    leechers: Some(2),
+                    checked_epoch_min: now_s / 60 - 1,
+                    tracker_id: 1,
+                    seeders_authoritative: Some(true),
+                    tracker_checked_at: Some(now_s - 60),
+                },
+            ],
+        })
+        .unwrap();
+    assert_eq!(applied.applied, 1);
+    drop(reopened2);
+    let replay = DaemonEngine::open(&db_root, &wal_dir, 14, 60_000).unwrap();
+    let req: LookupRequest = serde_json::from_value(serde_json::json!({
+        "content_type":2, "content_source":"tvdb", "content_id":"121362", "tier":"pub", "linked_only":true
+    })).unwrap();
+    let hit = &replay.handle_lookup(req).unwrap().linked[0];
+    assert_eq!(hit.seeders, Some(7));
+    assert_eq!(hit.leechers, Some(1));
+    assert_eq!(hit.tracker_checked_at, 0);
+    assert!(!hit.seeders_authoritative);
 
     let _ = std::fs::remove_dir_all(&base);
 }
