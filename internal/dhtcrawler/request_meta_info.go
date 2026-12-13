@@ -5,8 +5,8 @@ import (
 	"errors"
 	"net/netip"
 	"path/filepath"
-	"slices"
 	"strings"
+	"sync"
 
 	anacrolixmetainfo "github.com/anacrolix/torrent/metainfo"
 
@@ -99,11 +99,13 @@ func (c *crawler) runRequestMetaInfo(ctx context.Context) {
 		}
 
 		if c.admission != nil && c.admission.Enabled() {
+			c.discovery.observe("admission", "submitted", 1)
 			scrapeReq := req.nodeHasPeersForHash
 			_ = c.admission.Submit(ctx, admission.IngestItem{
 				Validated: mi.Validated,
 				Source:    "dht",
 				OnAdmit: func(id protocol.InfoHash) {
+					c.discovery.observe("admission", "admitted", 1)
 					scrapeCopy := scrapeReq
 					idCopy := id
 					scrapeCopy.identity = &idCopy
@@ -211,95 +213,179 @@ func (c *crawler) doRequestMetaInfo(
 		return metainforequester.Response{}, errCsamBlocklistBlocked
 	}
 
-	var errs []error
+	// Deduplicate, rank by peer reliability score (preserving input order on
+	// ties), and cap at maxMetaInfoPeerAttempts.
+	orderedPeers := c.discovery.OrderPeers(peers, maxMetaInfoPeerAttempts)
+	if len(orderedPeers) == 0 {
+		return metainforequester.Response{}, errMetaInfoPeersExhausted
+	}
 
-	// Duplicate addresses in a compact peer list must not consume the
-	// serial attempt budget. Keep first-seen order and bounded storage.
-	var tried [maxMetaInfoPeerAttempts]netip.AddrPort
-	n := 0
-	for _, p := range peers {
-		if n == len(tried) {
-			break
+	parallel := c.metaInfoParallel
+	if parallel <= 1 || len(orderedPeers) == 1 {
+		var errs []error
+		for _, p := range orderedPeers {
+			if ctx.Err() != nil {
+				errs = append(errs, ctx.Err())
+				break
+			}
+			res, reqErr := c.metainfoRequester.Request(ctx, hash, p)
+			if reqErr != nil {
+				c.discovery.RecordMetaOutcome(p, false)
+				errs = append(errs, reqErr)
+				continue
+			}
+			c.discovery.RecordMetaOutcome(p, true)
+			if vErr := c.validateFetchedMetaInfo(ctx, hash, res); vErr != nil {
+				c.discovery.observe("metainfo", "policy_drop", 1)
+				return metainforequester.Response{}, vErr
+			}
+			c.discovery.observe("metainfo", "ok", 1)
+			return res, nil
 		}
 		if ctx.Err() != nil {
-			errs = append(errs, ctx.Err())
-			break
+			return metainforequester.Response{}, errors.Join(errs...)
 		}
-		if slices.Contains(tried[:n], p) {
-			continue
-		}
-		tried[n] = p
-		n++
-		res, err := c.metainfoRequester.Request(ctx, hash, p)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-
-		identity := res.Validated.Identities.Canonical()
-		if res.Validated.Identities.V1 == nil && res.Validated.Identities.V2 == nil {
-			return metainforequester.Response{}, errors.New("requester returned no verified torrent identity")
-		}
-		var identities []protocol.InfoHash
-		for _, h := range []*protocol.InfoHash{res.Validated.Identities.V1, res.Validated.Identities.V2} {
-			if h != nil && (c.namePolicy.ExcludesHash(*h) || c.csamBlocklist.IsBlocked(*h)) {
-				return metainforequester.Response{}, namepolicy.ErrExcluded
-			}
-			if h != nil {
-				identities = append(identities, *h)
-			}
-		}
-		decision := c.namePolicy.Evaluate(identity, res.Info.BestName())
-		if !decision.Eligible {
-			c.namePolicy.Observe("crawler_acquisition", decision)
-			return metainforequester.Response{}, namepolicy.ErrExcluded
-		}
-		// The built-in banned-keyword list applies in every processing mode,
-		// before anything is stored. The check covers every file path, not
-		// only those under the save threshold. Triage tests the 160-bit wire
-		// key, so that is remembered with the verified identities and this
-		// swarm is not contacted again.
-		banned := csamblocklist.MatchesBannedKeyword(model.TorrentFromMetadata(res.Validated, "dht", false, metainfo.MaxFilesCount))
-		if !banned && uint(len(res.Validated.Files)) > c.saveFilesThreshold {
-			// Only the first files are stored. The processor's rule sees
-			// that shorter list, where other paths sit side by side.
-			banned = csamblocklist.MatchesBannedKeyword(model.TorrentFromMetadata(res.Validated, "dht", false, c.saveFilesThreshold))
-		}
-		if banned {
-			c.csamBlocklist.Observe(ctx, "crawler", append(identities, protocol.InfoHashV1(hash))...)
-			return metainforequester.Response{}, errBannedKeyword
-		}
-		// Discovery triage knows only the 160-bit wire key. Recheck complete
-		// verified identities so a pure-v2 block or either hybrid side cannot
-		// be bypassed by entering through the other wire key.
-		if c.blockingManager != nil {
-			kept, err := c.blockingManager.Filter(ctx, identities)
-			if err != nil {
-				return metainforequester.Response{}, err
-			}
-			if len(kept) != len(identities) {
-				return metainforequester.Response{}, namepolicy.ErrExcluded
-			}
-		}
-		if banErr := c.banningChecker.Check(res.Info); banErr != nil {
-			// Remember the rejection so triage stops fetching this torrent again.
-			// Triage tests the 160-bit wire key, so that goes in with the verified
-			// identities. Nothing was stored yet and nothing is removed: Block,
-			// the removal path, stays held while catalogue removal is disabled.
-			if c.blockingManager != nil {
-				c.blockingManager.Ignore(append(identities, protocol.InfoHashV1(hash)))
-			}
-			// Phase-C: dual-write a blocking verdict for the ban-driven
-			// block. Recording-only, after the block (never rolls it back).
-			c.recordBlockingVerdict(ctx, identity)
-			return metainforequester.Response{}, banErr
-		}
-
-		return res, nil
+		c.discovery.observe("metainfo", "peers_exhausted", 1)
+		return metainforequester.Response{}, errors.Join(append([]error{errMetaInfoPeersExhausted}, errs...)...)
 	}
 
+	// Bounded parallel hedged metadata fetch: race up to parallel peers at a
+	// time so dead/firewalled peers cannot stall a metadata worker serially.
+	raceCtx, raceCancel := context.WithCancel(ctx)
+	defer raceCancel()
+
+	type fetchAttempt struct {
+		res metainforequester.Response
+		err error
+	}
+	peerCh := make(chan netip.AddrPort, len(orderedPeers))
+	for _, p := range orderedPeers {
+		peerCh <- p
+	}
+	close(peerCh)
+
+	workers := min(parallel, len(orderedPeers))
+	resCh := make(chan fetchAttempt, workers)
+	var errMu sync.Mutex
+	var errs []error
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for p := range peerCh {
+				if raceCtx.Err() != nil {
+					return
+				}
+				res, reqErr := c.metainfoRequester.Request(raceCtx, hash, p)
+				if reqErr != nil {
+					if raceCtx.Err() == nil {
+						c.discovery.RecordMetaOutcome(p, false)
+						errMu.Lock()
+						errs = append(errs, reqErr)
+						errMu.Unlock()
+					}
+					continue
+				}
+				c.discovery.RecordMetaOutcome(p, true)
+				select {
+				case resCh <- fetchAttempt{res: res}:
+					raceCancel()
+				default:
+				}
+				return
+			}
+		}()
+	}
+
+	go func() {
+		wg.Wait()
+		close(resCh)
+	}()
+
+	if win, ok := <-resCh; ok {
+		if vErr := c.validateFetchedMetaInfo(ctx, hash, win.res); vErr != nil {
+			c.discovery.observe("metainfo", "policy_drop", 1)
+			return metainforequester.Response{}, vErr
+		}
+		c.discovery.observe("metainfo", "ok", 1)
+		return win.res, nil
+	}
 	if ctx.Err() != nil {
-		return metainforequester.Response{}, errors.Join(errs...)
+		errMu.Lock()
+		all := append([]error(nil), errs...)
+		errMu.Unlock()
+		return metainforequester.Response{}, errors.Join(append(all, ctx.Err())...)
 	}
-	return metainforequester.Response{}, errors.Join(append([]error{errMetaInfoPeersExhausted}, errs...)...)
+	c.discovery.observe("metainfo", "peers_exhausted", 1)
+	errMu.Lock()
+	all := append([]error{errMetaInfoPeersExhausted}, errs...)
+	errMu.Unlock()
+	return metainforequester.Response{}, errors.Join(all...)
+}
+
+func (c *crawler) validateFetchedMetaInfo(
+	ctx context.Context,
+	hash protocol.ID,
+	res metainforequester.Response,
+) error {
+	identity := res.Validated.Identities.Canonical()
+	if res.Validated.Identities.V1 == nil && res.Validated.Identities.V2 == nil {
+		return errors.New("requester returned no verified torrent identity")
+	}
+	var identities []protocol.InfoHash
+	for _, h := range []*protocol.InfoHash{res.Validated.Identities.V1, res.Validated.Identities.V2} {
+		if h != nil && (c.namePolicy.ExcludesHash(*h) || c.csamBlocklist.IsBlocked(*h)) {
+			return namepolicy.ErrExcluded
+		}
+		if h != nil {
+			identities = append(identities, *h)
+		}
+	}
+	decision := c.namePolicy.Evaluate(identity, res.Info.BestName())
+	if !decision.Eligible {
+		c.namePolicy.Observe("crawler_acquisition", decision)
+		return namepolicy.ErrExcluded
+	}
+	// The built-in banned-keyword list applies in every processing mode,
+	// before anything is stored. The check covers every file path, not
+	// only those under the save threshold. Triage tests the 160-bit wire
+	// key, so that is remembered with the verified identities and this
+	// swarm is not contacted again.
+	banned := csamblocklist.MatchesBannedKeyword(model.TorrentFromMetadata(res.Validated, "dht", false, metainfo.MaxFilesCount))
+	if !banned && uint(len(res.Validated.Files)) > c.saveFilesThreshold {
+		// Only the first files are stored. The processor's rule sees
+		// that shorter list, where other paths sit side by side.
+		banned = csamblocklist.MatchesBannedKeyword(model.TorrentFromMetadata(res.Validated, "dht", false, c.saveFilesThreshold))
+	}
+	if banned {
+		c.csamBlocklist.Observe(ctx, "crawler", append(identities, protocol.InfoHashV1(hash))...)
+		return errBannedKeyword
+	}
+	// Discovery triage knows only the 160-bit wire key. Recheck complete
+	// verified identities so a pure-v2 block or either hybrid side cannot
+	// be bypassed by entering through the other wire key.
+	if c.blockingManager != nil {
+		kept, err := c.blockingManager.Filter(ctx, identities)
+		if err != nil {
+			return err
+		}
+		if len(kept) != len(identities) {
+			return namepolicy.ErrExcluded
+		}
+	}
+	if banErr := c.banningChecker.Check(res.Info); banErr != nil {
+		// Remember the rejection so triage stops fetching this torrent again.
+		// Triage tests the 160-bit wire key, so that goes in with the verified
+		// identities. Nothing was stored yet and nothing is removed: Block,
+		// the removal path, stays held while catalogue removal is disabled.
+		if c.blockingManager != nil {
+			c.blockingManager.Ignore(append(identities, protocol.InfoHashV1(hash)))
+		}
+		// Phase-C: dual-write a blocking verdict for the ban-driven
+		// block. Recording-only, after the block (never rolls it back).
+		c.recordBlockingVerdict(ctx, identity)
+		return banErr
+	}
+	return nil
 }

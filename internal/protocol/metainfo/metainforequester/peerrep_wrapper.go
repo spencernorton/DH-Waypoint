@@ -59,6 +59,11 @@ func (p peerRepWrapper) Request(ctx context.Context, infoHash protocol.ID, addr 
 		p.metrics.observedTotal.With(prometheusLabelsFor("success")).Inc()
 		return resp, nil
 	}
+	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		// Caller-initiated cancellation (e.g., hedged parallel peer race lost or
+		// shutdown) is not evidence of a broken peer and must not suppress it.
+		return resp, err
+	}
 
 	class := classifyForPeerRep(err)
 	p.store.RecordFailure(addr, class)

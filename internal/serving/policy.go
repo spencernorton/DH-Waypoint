@@ -2,6 +2,8 @@
 package serving
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"github.com/spencernorton/DH-Waypoint/internal/catalogueguard"
 	"regexp"
@@ -35,19 +37,19 @@ type Config struct {
 // Policy retains source-complete quarantine exclusion and optionally excludes
 // known adult releases. Legacy incomplete snapshots need separate review.
 type Policy struct {
-	excludeAdult            bool
-	processorExclusions     bool
-	requireEnglishMainAudio bool
+	excludeAdult              bool
+	processorExclusions       bool
+	requireEnglishMainAudio   bool
 	requiredProcessor         string
 	requiredArtifact          string
 	previousProcessorArtifact string
 	allowCapabilityContinuity bool
 	requiredPayloadArtifact   string
-	previousPayloadArtifact string
-	strongPattern           string
-	candidateNeedles        []string
-	mediaExtensions         []string
-	names                   *namepolicy.Policy
+	previousPayloadArtifact   string
+	strongPattern             string
+	candidateNeedles          []string
+	mediaExtensions           []string
+	names                     *namepolicy.Policy
 }
 
 // NewPolicy uses only the core classifier's precision-vetted strong keywords.
@@ -550,4 +552,45 @@ func (p *Policy) ContentCondition() clause.Expr {
 		return clause.Expr{SQL: "TRUE"}
 	}
 	return clause.Expr{SQL: "content.type <> 'xxx' AND content.adult IS NOT TRUE"}
+}
+
+// Fingerprint returns a stable SHA-256 digest of every visibility, publication,
+// payload, audio, adult-keyword, and name-policy setting enforced by p. Any
+// change to any serving restriction produces a different digest.
+func (p *Policy) Fingerprint() string {
+	h := sha256.New()
+	if p == nil {
+		_, _ = h.Write([]byte("nil"))
+		return hex.EncodeToString(h.Sum(nil))
+	}
+	writeField := func(k, v string) {
+		_, _ = h.Write([]byte(k))
+		_, _ = h.Write([]byte{'='})
+		_, _ = h.Write([]byte(v))
+		_, _ = h.Write([]byte{0})
+	}
+	writeBool := func(k string, v bool) {
+		if v {
+			writeField(k, "1")
+		} else {
+			writeField(k, "0")
+		}
+	}
+	writeBool("exclude_adult", p.excludeAdult)
+	writeBool("processor_exclusions", p.processorExclusions)
+	writeBool("require_english_main_audio", p.requireEnglishMainAudio)
+	writeField("required_processor", p.requiredProcessor)
+	writeField("required_artifact", p.requiredArtifact)
+	writeField("previous_processor_artifact", p.previousProcessorArtifact)
+	writeBool("allow_capability_continuity", p.allowCapabilityContinuity)
+	writeField("required_payload_artifact", p.requiredPayloadArtifact)
+	writeField("previous_payload_artifact", p.previousPayloadArtifact)
+	writeField("strong_pattern", p.strongPattern)
+	writeField("media_extensions", strings.Join(p.mediaExtensions, ","))
+	if p.names != nil {
+		writeField("name_policy_fingerprint", p.names.Fingerprint())
+	} else {
+		writeField("name_policy_fingerprint", "nil")
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }

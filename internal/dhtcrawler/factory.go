@@ -78,7 +78,8 @@ type Result struct {
 
 	DhtCrawlerActive *concurrency.AtomicValue[bool] `name:"dht_crawler_active"`
 
-	PersistedTotal prometheus.Collector `group:"prometheus_collectors"`
+	PersistedTotal      prometheus.Collector `group:"prometheus_collectors"`
+	DiscoveryYieldTotal prometheus.Collector `group:"prometheus_collectors"`
 	// ContentFilterMetrics removed: contentfilterfx now flattens its
 	// collectors into the prometheus_collectors group directly.
 }
@@ -94,6 +95,7 @@ func New(params Params) Result {
 		Name:      "persisted_total",
 		Help:      "A counter of persisted database entities.",
 	}, []string{"entity"})
+	discoveryYieldTotal := newDiscoveryYieldMetric()
 
 	// Content filter (shared instance, provided by contentfilterfx).
 	// The PRE-classifier deterministic pass fires from the BEP-9
@@ -183,6 +185,7 @@ func New(params Params) Result {
 						bootstrapNodes,
 						scalingFactor,
 						persistedTotal,
+						discoveryYieldTotal,
 						cf,
 						cfMetrics,
 					)
@@ -224,8 +227,9 @@ func New(params Params) Result {
 				},
 			},
 		),
-		PersistedTotal:   persistedTotal,
-		DhtCrawlerActive: active,
+		PersistedTotal:      persistedTotal,
+		DiscoveryYieldTotal: discoveryYieldTotal,
+		DhtCrawlerActive:    active,
 	}
 }
 
@@ -255,6 +259,7 @@ func buildCrawler(
 	bootstrapNodes []string,
 	scalingFactor int,
 	persistedTotal *dualemit.CounterVec,
+	discoveryYieldTotal *dualemit.CounterVec,
 	cf *contentfilter.Filter,
 	cfMetrics *contentfilter.Metrics,
 ) crawler {
@@ -334,6 +339,8 @@ func buildCrawler(
 		leanMetrics:          params.LeanMetrics,
 		negCache:             params.NegCache,
 		admission:            params.Admission,
+		discovery:            newDiscoveryController(discoveryYieldTotal),
+		metaInfoParallel:     defaultMetaInfoParallel,
 		namePolicy:           params.NamePolicy,
 		logger:               logger,
 	}

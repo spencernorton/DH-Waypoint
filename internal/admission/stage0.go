@@ -4,12 +4,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"unicode"
 
 	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/curation"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
 	"github.com/spencernorton/DH-Waypoint/internal/negcache"
+	"github.com/spencernorton/DH-Waypoint/internal/processors"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo/banning"
@@ -27,18 +27,6 @@ var (
 	}
 	stage0BookExts = map[string]bool{
 		"epub": true, "pdf": true, "mobi": true, "azw3": true, "cbz": true, "cbr": true,
-	}
-	stage0DangerousExts = map[string]bool{
-		"exe": true, "scr": true, "com": true, "pif": true, "bat": true, "cmd": true,
-		"ps1": true, "vbs": true, "vbe": true, "js": true, "jse": true, "lnk": true,
-		"hta": true, "msi": true, "msix": true, "dll": true, "cpl": true, "jar": true,
-		"zip": true, "zipx": true, "rar": true, "7z": true, "gz": true, "bz2": true,
-		"xz": true, "iso": true, "dmg": true,
-	}
-	stage0AllowedSidecars = map[string]bool{
-		"srt": true, "ass": true, "ssa": true, "vtt": true, "sub": true, "idx": true,
-		"nfo": true, "txt": true, "sfv": true, "md": true, "jpg": true, "jpeg": true,
-		"png": true, "webp": true,
 	}
 )
 
@@ -161,26 +149,11 @@ func EvaluateStage0WithCuration(
 		if unsafeAttr {
 			return negcache.ReasonUnsafePayload, "unsafe_file_attributes"
 		}
-		for _, r := range path {
-			if unicode.IsControl(r) || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
-				return negcache.ReasonUnsafePayload, "unsafe_media_path"
-			}
+		_, ext, safe := processors.ValidateMediaPath(path)
+		if !safe {
+			return negcache.ReasonUnsafePayload, "unsafe_media_path"
 		}
-		for _, part := range strings.Split(strings.ReplaceAll(path, "\\", "/"), "/") {
-			if part == "" || part == "." || part == ".." || strings.Contains(part, ":") {
-				return negcache.ReasonUnsafePayload, "unsafe_media_path"
-			}
-		}
-		base := path
-		if idx := strings.LastIndexAny(base, "/\\"); idx >= 0 {
-			base = base[idx+1:]
-		}
-		base = strings.ToLower(strings.TrimRight(strings.TrimSpace(base), ". "))
-		ext := ""
-		if dot := strings.LastIndexByte(base, '.'); dot >= 0 && dot+1 < len(base) {
-			ext = base[dot+1:]
-		}
-		if stage0DangerousExts[ext] {
+		if processors.IsDangerousMediaExt(ext) {
 			return negcache.ReasonUnsafePayload, "unsafe_media_payload"
 		}
 		if size > primaryBytes {
@@ -191,7 +164,7 @@ func EvaluateStage0WithCuration(
 			mediaBytes += size
 			return negcache.ReasonNone, ""
 		}
-		if !stage0AllowedSidecars[ext] {
+		if !processors.IsAllowedMediaSidecarExt(ext) {
 			return negcache.ReasonNoAllowedMedia, "unsupported_media_sidecar"
 		}
 		return negcache.ReasonNone, ""

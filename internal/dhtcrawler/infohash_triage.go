@@ -91,7 +91,11 @@ func (c *crawler) runInfoHashTriage(ctx context.Context) {
 			// Pre-DB compact negative hash cache: drop known-rejected/unmapped
 			// hashes in O(1) mmap lookup before PostgreSQL triage or BEP-9 fetch.
 			if c.negCache != nil {
+				before := len(filteredHashes)
 				filteredHashes, _ = c.negCache.Filter(filteredHashes, time.Now())
+				if dropped := before - len(filteredHashes); dropped > 0 {
+					c.discovery.observe("triage", "negcache_drop", dropped)
+				}
 				if len(filteredHashes) == 0 {
 					break
 				}
@@ -201,6 +205,7 @@ func (c *crawler) runInfoHashTriage(ctx context.Context) {
 					(t.FilesStatus != model.FilesStatusSingle && !t.FilesCount.Valid) ||
 					(t.FilesStatus == model.FilesStatusOverThreshold && t.FilesCount.Uint <= c.saveFilesThreshold) {
 					if len(r.directPeers) > 0 {
+						c.discovery.observe("triage", "fetch_direct", 1)
 						select {
 						case <-ctx.Done():
 							return
@@ -211,6 +216,7 @@ func (c *crawler) runInfoHashTriage(ctx context.Context) {
 							continue
 						}
 					}
+					c.discovery.observe("triage", "get_peers", 1)
 					select {
 					case <-ctx.Done():
 						return
@@ -219,12 +225,15 @@ func (c *crawler) runInfoHashTriage(ctx context.Context) {
 					}
 				} else if (!t.Seeders.Valid || !t.Leechers.Valid) ||
 					t.UpdatedAt.Before(staleBefore) {
+					c.discovery.observe("triage", "scrape", 1)
 					select {
 					case <-ctx.Done():
 						return
 					case c.scrape.In() <- r:
 						continue
 					}
+				} else {
+					c.discovery.observe("triage", "existing_fresh", 1)
 				}
 			}
 		}

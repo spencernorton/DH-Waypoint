@@ -137,6 +137,7 @@ func TestFactoryBuildCrawlerWiresNamePolicy(t *testing.T) {
 			nil,
 			nil,
 			nil,
+			nil,
 		)
 		require.Same(t, p, c.namePolicy)
 		_, err := c.doRequestMetaInfo(context.Background(), protocol.ID{1}, []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:1")})

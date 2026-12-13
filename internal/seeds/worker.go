@@ -30,6 +30,7 @@ type Params struct {
 type Result struct {
 	fx.Out
 	Worker worker.Worker `group:"workers"`
+	Runner *Runner
 }
 
 func New(p Params) Result {
@@ -39,16 +40,20 @@ func New(p Params) Result {
 	if p.Liveness != nil {
 		livenessRec = p.Liveness
 	}
+	runner := NewRunner(p.Config, p.Pool, p.Metrics, livenessRec, p.Logger.Named("seeds"), p.Names)
 	w := &seedsWorker{
 		cfg:     p.Config,
-		runner:  NewRunner(p.Config, p.Pool, p.Metrics, livenessRec, p.Logger.Named("seeds"), p.Names),
+		runner:  runner,
 		metrics: p.Metrics,
 		logger:  p.Logger.Named("seeds"),
 	}
-	return Result{Worker: worker.NewWorker(workerKey, fx.Hook{
-		OnStart: w.start,
-		OnStop:  w.stop,
-	})}
+	return Result{
+		Worker: worker.NewWorker(workerKey, fx.Hook{
+			OnStart: w.start,
+			OnStop:  w.stop,
+		}),
+		Runner: runner,
+	}
 }
 
 type seedsWorker struct {
@@ -136,7 +141,10 @@ func (w *seedsWorker) runCycle(ctx context.Context) {
 		"mode", writeMode(w.cfg.EnableWrite),
 		"selected", st.Selected,
 		"responded_trackers", st.RespondedTrackers,
+		"waves_persisted", st.WavesPersisted,
 		"positive", st.Positive,
+		"seeded", st.Seeded,
+		"leecher_only", st.LeecherOnly,
 		"known_zero", st.KnownZero,
 		"unknown", st.Unknown,
 		"sources_upserted", st.SourcesUpserted,
@@ -144,6 +152,7 @@ func (w *seedsWorker) runCycle(ctx context.Context) {
 		"denorm_synced", st.DenormSynced,
 		"liveness_revived", st.LivenessRevived,
 		"liveness_suspect", st.LivenessSuspect,
+		"mean_confidence", st.MeanConfidence,
 		"duration", time.Since(start).String(),
 	)
 }

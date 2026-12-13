@@ -705,7 +705,7 @@ pub(crate) fn build_generation_from_ndjson_with_limits<R: BufRead>(
         total_seen
     };
     let final_lsn_text = if pg_lsn_text.is_empty() {
-        format!("0/{pg_lsn:X}")
+        format!("{:X}/{:X}", pg_lsn >> 32, pg_lsn & 0xFFFF_FFFF)
     } else {
         pg_lsn_text
     };
@@ -1788,6 +1788,8 @@ mod tests {
         eng.handle_policy_lease(PolicyLeaseRequest {
             pg_lsn: 22,
             ttl_ms: 0,
+            expected_generation_id: None,
+            expected_min_wal_lsn: None,
         })
         .unwrap();
         assert!(!eng.health().lease_active);

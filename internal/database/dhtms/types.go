@@ -35,18 +35,33 @@ const (
 
 // HealthResponse mirrors GET /v1/health.
 type HealthResponse struct {
-	Status           string `json:"status"`
-	Engine           string `json:"engine"`
-	GenerationID     uint64 `json:"generation_id"`
-	NumDocs          int    `json:"num_docs"`
-	PGLSN            uint64 `json:"pg_lsn"`
-	LeaseActive      bool   `json:"lease_active"`
-	LeaseRemainingMS uint64 `json:"lease_remaining_ms"`
-	L0Count          int    `json:"l0_count"`
-	L0WALBytes       uint64 `json:"l0_wal_bytes"`
-	BaseEligible     uint64 `json:"base_eligible"`
-	PubEligible      uint64 `json:"pub_eligible"`
-	PayloadEligible  uint64 `json:"payload_eligible"`
+	Status           string  `json:"status"`
+	Engine           string  `json:"engine"`
+	GenerationID     uint64  `json:"generation_id"`
+	NumDocs          int     `json:"num_docs"`
+	PGLSN            uint64  `json:"pg_lsn"`
+	PolicyWALLSN     *uint64 `json:"policy_wal_lsn,omitempty"`
+	LeaseActive      bool    `json:"lease_active"`
+	LeaseRemainingMS uint64  `json:"lease_remaining_ms"`
+	L0Count          int     `json:"l0_count"`
+	L0WALBytes       uint64  `json:"l0_wal_bytes"`
+	BaseEligible     uint64  `json:"base_eligible"`
+	PubEligible      uint64  `json:"pub_eligible"`
+	PayloadEligible  uint64  `json:"payload_eligible"`
+}
+
+// EffectivePolicyWALLSN returns the daemon's durable policy WAL LSN (which is
+// immune to lease renewal/expiry inflation and advances immediately on every
+// committed synced policy batch). An explicit 0 is preserved without falling
+// back; only an omitted field (nil, legacy daemon) falls back to PGLSN.
+func (h *HealthResponse) EffectivePolicyWALLSN() uint64 {
+	if h == nil {
+		return 0
+	}
+	if h.PolicyWALLSN != nil {
+		return *h.PolicyWALLSN
+	}
+	return h.PGLSN
 }
 
 // FileEntry is a hydrated file entry within a torrent's file tree.
@@ -283,11 +298,13 @@ type PolicyBatchOp struct {
 
 // PolicyBatchRequest mirrors POST /v1/policy/batch.
 type PolicyBatchRequest struct {
-	Ops             []PolicyBatchOp `json:"ops"`
-	PGLSN           uint64          `json:"pg_lsn"`
-	Sync            bool            `json:"sync"`
-	RebuildSnapshot bool            `json:"rebuild_snapshot"`
-	NowEpoch        *uint32         `json:"now_epoch,omitempty"`
+	Ops                  []PolicyBatchOp `json:"ops"`
+	PGLSN                uint64          `json:"pg_lsn"`
+	ExpectedGenerationID uint64          `json:"expected_generation_id,omitempty"`
+	ExpectedMinWALLSN    uint64          `json:"expected_min_wal_lsn,omitempty"`
+	Sync                 bool            `json:"sync"`
+	RebuildSnapshot      bool            `json:"rebuild_snapshot"`
+	NowEpoch             *uint32         `json:"now_epoch,omitempty"`
 }
 
 // PolicyBatchResponse mirrors POST /v1/policy/batch.
@@ -299,8 +316,10 @@ type PolicyBatchResponse struct {
 
 // PolicyLeaseRequest mirrors POST /v1/policy/lease.
 type PolicyLeaseRequest struct {
-	PGLSN uint64 `json:"pg_lsn"`
-	TTLMS uint64 `json:"ttl_ms"`
+	PGLSN                uint64 `json:"pg_lsn"`
+	TTLMS                uint64 `json:"ttl_ms"`
+	ExpectedGenerationID uint64 `json:"expected_generation_id,omitempty"`
+	ExpectedMinWALLSN    uint64 `json:"expected_min_wal_lsn,omitempty"`
 }
 
 // PolicyLeaseResponse mirrors POST /v1/policy/lease.

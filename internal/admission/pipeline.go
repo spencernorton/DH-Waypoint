@@ -13,6 +13,7 @@ import (
 
 	"github.com/spencernorton/DH-Waypoint/internal/classifier"
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/classification"
+	"github.com/spencernorton/DH-Waypoint/internal/classifier/parsers"
 	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/curation"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
@@ -34,13 +35,14 @@ var ErrReleaseAudioRejected = errors.New("admission: release_audio_v1 rejected")
 
 // IngestItem is a BEP-9 fetched torrent submitted by the crawler or offline replay.
 type IngestItem struct {
-	Validated metainfo.ValidatedInfo
-	Source    string // default "dht"
-	Seeders   *uint
-	Leechers  *uint
-	OnAdmit   func(protocol.InfoHash) // optional callback (e.g. trigger scrape)
-	retries   int
-	nextTryAt time.Time
+	Validated        metainfo.ValidatedInfo
+	Source           string // default "dht"
+	Seeders          *uint
+	Leechers         *uint
+	OnAdmit          func(protocol.InfoHash) // optional callback (e.g. trigger scrape)
+	retries          int
+	unmatchedRetries int
+	nextTryAt        time.Time
 }
 
 // ProcessorTarget describes the active pinned external processor step.
@@ -113,13 +115,14 @@ type Pipeline struct {
 	savePieces          bool
 	saveFilesThreshold  uint
 
-	inCh    chan IngestItem
-	retryMu sync.Mutex
-	retries []IngestItem
-	stopCh  chan struct{}
-	wg      sync.WaitGroup
-	started bool
-	mu      sync.Mutex
+	inCh                chan IngestItem
+	retryMu             sync.Mutex
+	retries             []IngestItem
+	unmatchedRetryDelay time.Duration // optional override for tests; default 15m -> 2h
+	stopCh              chan struct{}
+	wg                  sync.WaitGroup
+	started             bool
+	mu                  sync.Mutex
 }
 
 type PipelineParams struct {
@@ -304,6 +307,83 @@ func (p *Pipeline) runWorker(ctx context.Context) {
 			flush()
 		}
 	}
+}
+
+const (
+	maxUnmatchedRetries      = 2
+	defaultUnmatchedDelay1   = 15 * time.Minute
+	defaultUnmatchedDelay2   = 2 * time.Hour
+	promisingExhaustedNegTTL = 24 * time.Hour
+)
+
+func (p *Pipeline) unmatchedBackoff(attempt int) time.Duration {
+	if p.unmatchedRetryDelay > 0 {
+		return p.unmatchedRetryDelay * time.Duration(max(1, attempt))
+	}
+	if attempt <= 1 {
+		return defaultUnmatchedDelay1
+	}
+	return defaultUnmatchedDelay2
+}
+
+// isPromisingUnmatched identifies well-formed movie/TV candidates that failed
+// mapping (e.g. brand-new releases or freshly aired episodes not yet synced to
+// local/TMDB catalogs) so they receive bounded retries instead of a 14-day
+// negative-cache lockout.
+func isPromisingUnmatched(tor model.Torrent, ct model.ContentType, res v1.Result) bool {
+	if ct != model.ContentTypeMovie && ct != model.ContentTypeTvShow {
+		return false
+	}
+	lowerName := strings.ToLower(tor.Name)
+	for _, nonCatalog := range []string{"ufc.", "ufc ", "wwe.", "wwe ", "formula.1", "formula 1", "f1.20", "nba.", "nfl.", "nhl.", "mlb."} {
+		if strings.Contains(lowerName, nonCatalog) {
+			return false
+		}
+	}
+	if len(ExtractExternalIDs(tor, ct)) > 0 {
+		return true
+	}
+	if res.Proposal != nil && res.Proposal.Extraction != nil {
+		if clean, y := CleanProcessorExtractedTitle(res.Proposal.Extraction.Title); len(clean) >= 3 && (res.Proposal.Extraction.Year >= 1920 || !y.IsNil() || res.Proposal.Extraction.Season != nil) {
+			return true
+		}
+	}
+	seed := classification.Result{
+		ContentAttributes: classification.ContentAttributes{
+			ContentType: model.NewNullContentType(ct),
+		},
+	}
+	attrs, _ := parsers.ParseVideoContentWithOptions(tor, seed, parsers.ParseOptions{NoiseV2: true})
+	if attrs.BaseTitle.Valid {
+		clean, _ := CleanProcessorExtractedTitle(attrs.BaseTitle.String)
+		if len(clean) >= 3 && (!attrs.Date.Year.IsNil() || len(attrs.Episodes) > 0) {
+			return true
+		}
+	}
+	return false
+}
+
+// enqueueUnmatchedRetry schedules a promising unmatched candidate for delayed
+// re-evaluation while keeping at least half of the retry buffer reserved for
+// transient processor errors. Returns true if queued.
+func (p *Pipeline) enqueueUnmatchedRetry(item IngestItem, delay time.Duration) bool {
+	if item.unmatchedRetries >= maxUnmatchedRetries {
+		return false
+	}
+	item.unmatchedRetries++
+	item.nextTryAt = time.Now().Add(delay)
+
+	p.retryMu.Lock()
+	capLimit := max(2, p.cfg.EffectiveRetryCapacity())
+	unmatchedCap := max(1, capLimit/2)
+	queued := false
+	if len(p.retries) < unmatchedCap {
+		p.retries = append(p.retries, item)
+		queued = true
+	}
+	p.metrics.SetRetryDepth(len(p.retries))
+	p.retryMu.Unlock()
+	return queued
 }
 
 func (p *Pipeline) enqueueRetry(item IngestItem, retryAfter time.Duration) {
@@ -510,12 +590,26 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 		p.metrics.ObserveLatency("stage2", time.Since(t2))
 		if merr != nil {
 			if errors.Is(merr, classification.ErrUnmatched) {
-				p.metrics.ObserveStage("stage2", "drop", "unmapped")
-				p.negCache.Put(c.identity, negcache.ReasonUnmapped, 0, time.Now())
+				promising := isPromisingUnmatched(c.torrent, ct, res)
+				negTTL := time.Duration(0)
+				detail := "unmapped"
+				if promising {
+					negTTL = promisingExhaustedNegTTL
+					if c.item.unmatchedRetries < maxUnmatchedRetries {
+						delay := p.unmatchedBackoff(c.item.unmatchedRetries + 1)
+						if p.enqueueUnmatchedRetry(c.item, delay) {
+							negTTL = delay
+							detail = "unmapped_retry_queued"
+							p.metrics.ObserveStage("stage2", "retry_unmapped", "promising_unmapped")
+						}
+					}
+				}
+				p.metrics.ObserveStage("stage2", "drop", detail)
+				p.negCache.Put(c.identity, negcache.ReasonUnmapped, negTTL, time.Now())
 				p.tap.Emit(TelemetryRecord{
 					Stage:       "stage2",
 					Outcome:     "drop",
-					Reason:      "unmapped",
+					Reason:      detail,
 					InfoHash:    c.identity.String(),
 					Name:        c.torrent.Name,
 					Size:        c.s0.TotalSize,
@@ -523,7 +617,7 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 					PrimaryExt:  c.s0.PrimaryExt,
 					ContentType: string(ct),
 				})
-				outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage2", Reason: negcache.ReasonUnmapped, Detail: "unmapped"}
+				outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage2", Reason: negcache.ReasonUnmapped, Detail: detail}
 			} else {
 				p.metrics.ObserveStage("stage2", "defer", "mapper_error")
 				p.enqueueRetry(c.item, 0)

@@ -110,3 +110,24 @@ func TestAdmissionMovieRejectsDistantYearBeforeFetchingDetails(t *testing.T) {
 	_, err = LookupTMDBBySearch(t.Context(), m, model.ContentTypeMovie, "Synthetic Orbit", 2002, nil, false, true)
 	require.ErrorIs(t, err, classification.ErrUnmatched)
 }
+
+func TestAmbiguousTopConfidenceDisambiguation(t *testing.T) {
+	dominant := []scoredMatchCandidate{
+		{levDist: 0, penalty: 0, preferLang: true, voteCount: 2400, popularity: 80},
+		{levDist: 0, penalty: 0, preferLang: true, voteCount: 2, popularity: 0.6},
+	}
+	require.False(t, ambiguousTop(dominant), "dominant established title must beat obscure 2-vote namesake")
+
+	genuineTie := []scoredMatchCandidate{
+		{levDist: 0, penalty: 0, preferLang: true, voteCount: 450, popularity: 40},
+		{levDist: 0, penalty: 0, preferLang: true, voteCount: 180, popularity: 25},
+	}
+	require.True(t, ambiguousTop(genuineTie), "two established namesakes must still abstain without year")
+
+	maskedThirdRival := []scoredMatchCandidate{
+		{levDist: 0, penalty: 0, preferLang: true, voteCount: 2400, popularity: 80},
+		{levDist: 0, penalty: 0, preferLang: true, voteCount: 2, popularity: 50},
+		{levDist: 0, penalty: 0, preferLang: true, voteCount: 450, popularity: 20},
+	}
+	require.True(t, ambiguousTop(maskedThirdRival), "an established 3rd rival masked by a high-popularity low-vote 2nd candidate must still abstain")
+}

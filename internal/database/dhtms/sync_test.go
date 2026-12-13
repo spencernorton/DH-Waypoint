@@ -134,19 +134,22 @@ type fakeOutboxEntry struct {
 }
 
 type fakeSyncDB struct {
-	mu             sync.Mutex
-	lsnCounter     uint64
-	registrySig    string
-	catalog        []fakeCatalogEntry
-	torrents       []fakeTorrentEntry
-	outbox         []fakeOutboxEntry
-	revokeCheckErr error
+	mu                sync.Mutex
+	lsnCounter        uint64
+	registrySig       string
+	catalog           []fakeCatalogEntry
+	torrents          []fakeTorrentEntry
+	outbox            []fakeOutboxEntry
+	kv                map[string]string
+	revokeCheckErr    error
+	checkpointExecErr error
 }
 
 func newFakeSyncDB() *fakeSyncDB {
 	return &fakeSyncDB{
 		lsnCounter:  10,
 		registrySig: "1:shadow:active:digest-v1",
+		kv:          make(map[string]string),
 	}
 }
 
@@ -319,6 +322,16 @@ func (db *fakeSyncDB) QueryRow(_ context.Context, sql string, args ...any) pgx.R
 		}
 		return fakeRow{vals: []any{maxSeq}}
 
+	case strings.Contains(sql, "FROM key_values WHERE key = $1"):
+		if len(args) == 1 {
+			if k, ok := args[0].(string); ok {
+				if v, exists := db.kv[k]; exists {
+					return fakeRow{vals: []any{v}}
+				}
+			}
+		}
+		return fakeRow{err: pgx.ErrNoRows}
+
 	case strings.Contains(sql, "WHERE c.type = $1 AND c.source = $2 AND c.id = $3"):
 		ct, src, id := args[0].(string), args[1].(string), args[2].(string)
 		for _, c := range db.catalog {
@@ -338,6 +351,16 @@ func (db *fakeSyncDB) QueryRow(_ context.Context, sql string, args ...any) pgx.R
 func (db *fakeSyncDB) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	if strings.Contains(sql, "INSERT INTO key_values") && len(args) == 2 {
+		if db.checkpointExecErr != nil {
+			return pgconn.NewCommandTag(""), db.checkpointExecErr
+		}
+		if db.kv == nil {
+			db.kv = make(map[string]string)
+		}
+		db.kv[args[0].(string)] = args[1].(string)
+		return pgconn.NewCommandTag("INSERT 0 1"), nil
+	}
 	if strings.Contains(sql, "DELETE FROM dhtms_outbox") && len(args) == 1 {
 		del := make(map[int64]struct{})
 		for _, s := range args[0].([]int64) {

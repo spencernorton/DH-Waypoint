@@ -35,6 +35,12 @@ var openAPISpec []byte
 //go:embed openapi-v2.yaml
 var openAPIV2Spec []byte
 
+// SeedDemandRecorder receives recently searched v1 info-hashes so the seeds
+// worker can prioritize refreshing stale swarm counts.
+type SeedDemandRecorder interface {
+	RecordSearchDemand(hashes [][]byte)
+}
+
 type API struct {
 	search        lazy.Lazy[search.ServingSearch]
 	logger        *zap.SugaredLogger
@@ -42,10 +48,32 @@ type API struct {
 	servingPolicy *serving.Policy
 	dhtmsMetrics  *dhtms.Metrics
 	leanStore     *leanmode.Store
+	seedDemand    SeedDemandRecorder
 }
 
 func New(s lazy.Lazy[search.ServingSearch], logger *zap.SugaredLogger) *API {
 	return &API{search: s, logger: logger}
+}
+
+func (a *API) WithSeedDemand(rec SeedDemandRecorder) *API {
+	a.seedDemand = rec
+	return a
+}
+
+func (a *API) recordSearchDemandTC(items []model.TorrentContent) {
+	if a.seedDemand == nil || len(items) == 0 {
+		return
+	}
+	limit := min(len(items), 64)
+	hashes := make([][]byte, 0, limit)
+	for i := 0; i < limit; i++ {
+		if raw := items[i].InfoHash.Bytes(); len(raw) == 20 {
+			hashes = append(hashes, raw)
+		}
+	}
+	if len(hashes) > 0 {
+		a.seedDemand.RecordSearchDemand(hashes)
+	}
 }
 
 // Key identifies this HTTP option (see httpserver.Options config).
@@ -398,6 +426,18 @@ func (a *API) runSearch(c *gin.Context, extra ...query.Option) (search.TorrentCo
 	if err != nil {
 		a.fail(c, err)
 		return search.TorrentContentResult{}, searchMeta{}, false
+	}
+	if a.seedDemand != nil && len(result.Items) > 0 {
+		limit := min(len(result.Items), 64)
+		hashes := make([][]byte, 0, limit)
+		for i := 0; i < limit; i++ {
+			if raw := result.Items[i].InfoHash.Bytes(); len(raw) == 20 {
+				hashes = append(hashes, raw)
+			}
+		}
+		if len(hashes) > 0 {
+			a.seedDemand.RecordSearchDemand(hashes)
+		}
 	}
 	return result, searchMeta{
 		orderName:    orderName,

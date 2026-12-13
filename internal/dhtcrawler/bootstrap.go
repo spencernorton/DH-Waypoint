@@ -53,18 +53,25 @@ func resolveBootstrapAddrs(ctx context.Context, strAddr string, includeIPv6 bool
 
 func (c *crawler) reseedBootstrapNodes(ctx context.Context) {
 	interval := time.Duration(0)
+	failedUntil := make(map[string]time.Time, len(c.bootstrapNodes))
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(interval):
+			now := time.Now()
 			for _, strAddr := range c.bootstrapNodes {
-				addrs, err := resolveBootstrapAddrs(ctx, strAddr, c.enableIPv6)
-				if err != nil {
-					c.logger.Warnf("failed to resolve bootstrap node address %s: %s", strAddr, err)
+				if until, ok := failedUntil[strAddr]; ok && now.Before(until) {
 					continue
 				}
+				addrs, err := resolveBootstrapAddrs(ctx, strAddr, c.enableIPv6)
+				if err != nil {
+					failedUntil[strAddr] = now.Add(15 * time.Minute)
+					c.logger.Warnf("failed to resolve bootstrap node address %s (backing off 15m): %s", strAddr, err)
+					continue
+				}
+				delete(failedUntil, strAddr)
 				for _, addr := range addrs {
 					select {
 					case <-ctx.Done():

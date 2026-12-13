@@ -76,19 +76,25 @@ type Syncer struct {
 	metrics *Metrics
 	logger  *zap.SugaredLogger
 
-	mu                    sync.Mutex
-	bootstrapped          bool
-	lastLSN               uint64
-	lastGenerationID      uint64
-	lastBuildAt           time.Time
-	lastCatalogSyncAt     time.Time
-	catalogEntity         map[catalogDigest]uint32
-	pendingRebuild        bool
-	firstNewHashAt        time.Time
-	hasLegacyTorrentFiles bool
-	lastRegistrySig       string
-	audioCatchupThrough   int64
-	lastSeenSeq           int64
+	mu                        sync.Mutex
+	bootstrapped              bool
+	lastLSN                   uint64
+	lastDurablePolicyLSN      uint64
+	persistedGenerationID     uint64
+	persistedDurablePolicyLSN uint64
+	lastGenerationID          uint64
+	lastNumDocs               int
+	lastBuildAt               time.Time
+	lastCatalogSyncAt         time.Time
+	persistedCatalogSyncAt    time.Time
+	catalogEntity             map[catalogDigest]uint32
+	pendingRebuild            bool
+	persistedPendingRebuild   bool
+	firstNewHashAt            time.Time
+	hasLegacyTorrentFiles     bool
+	lastRegistrySig           string
+	audioCatchupThrough       int64
+	lastSeenSeq               int64
 }
 
 // NewSyncer creates a Syncer bound to a PostgreSQL pool, DH-TMS client, and serving policy.
@@ -125,13 +131,14 @@ func newSyncerWithDB(
 		logger = zap.NewNop().Sugar()
 	}
 	return &Syncer{
-		pool:          db,
-		client:        client,
-		policy:        policy,
-		cfg:           cfg,
-		metrics:       metrics,
-		logger:        logger.Named(syncWorkerKey),
-		catalogEntity: make(map[catalogDigest]uint32),
+		pool:                db,
+		client:              client,
+		policy:              policy,
+		cfg:                 cfg,
+		metrics:             metrics,
+		logger:              logger.Named(syncWorkerKey),
+		catalogEntity:       make(map[catalogDigest]uint32),
+		audioCatchupThrough: -1,
 	}
 }
 
@@ -239,6 +246,8 @@ func (s *Syncer) fullBuildLocked(ctx context.Context, policyChanged bool) (*Buil
 	// delete/policy revocation arrives (or the outbox check fails), in which
 	// case immediately expire the active lease fail-closed.
 	if s.bootstrapped && !policyChanged {
+		expectedGen := s.lastGenerationID
+		expectedDurableLSN := s.lastDurablePolicyLSN
 		renewCtx, cancel := context.WithCancel(ctx)
 		renewCancel = cancel
 		renewDone = make(chan struct{})
@@ -256,6 +265,22 @@ func (s *Syncer) fullBuildLocked(ctx context.Context, policyChanged bool) (*Buil
 					return
 				case <-ticker.C:
 					reqCtx, reqCancel := context.WithTimeout(renewCtx, 5*time.Second)
+					h, herr := s.client.Health(reqCtx)
+					if herr != nil || h.GenerationID != expectedGen || (expectedDurableLSN > 0 && h.EffectivePolicyWALLSN() < expectedDurableLSN) {
+						keepaliveRevoked.Store(true)
+						expireLSN := uint64(0)
+						if herr == nil && h != nil {
+							expireLSN = h.PGLSN
+						}
+						expireCtx, expireCancel := context.WithTimeout(ctx, 5*time.Second)
+						_, _ = s.client.PolicyLease(expireCtx, PolicyLeaseRequest{
+							PGLSN: expireLSN,
+							TTLMS: 0,
+						})
+						expireCancel()
+						reqCancel()
+						return
+					}
 					var pendingRevoke bool
 					cutoff := keepaliveCutoffSeq.Load()
 					chkErr := s.pool.QueryRow(
@@ -274,10 +299,16 @@ func (s *Syncer) fullBuildLocked(ctx context.Context, policyChanged bool) (*Buil
 						reqCancel()
 						return
 					}
-					_, _ = s.client.PolicyLease(reqCtx, PolicyLeaseRequest{
-						PGLSN: keepaliveLSN,
-						TTLMS: leaseMS,
-					})
+					if _, lerr := s.client.PolicyLease(reqCtx, PolicyLeaseRequest{
+						PGLSN:                keepaliveLSN,
+						TTLMS:                leaseMS,
+						ExpectedGenerationID: expectedGen,
+						ExpectedMinWALLSN:    expectedDurableLSN,
+					}); lerr != nil {
+						keepaliveRevoked.Store(true)
+						reqCancel()
+						return
+					}
 					reqCancel()
 				}
 			}
@@ -352,9 +383,11 @@ func (s *Syncer) fullBuildLocked(ctx context.Context, policyChanged bool) (*Buil
 	lsnU64, err := ParsePGLSN(lsnText)
 	if err != nil {
 		lsnU64 = s.lastLSN + 1
+		lsnText = fmt.Sprintf("%X/%X", lsnU64>>32, lsnU64&0xFFFFFFFF)
 	}
 	if lsnU64 <= s.lastLSN {
 		lsnU64 = s.lastLSN + 1
+		lsnText = fmt.Sprintf("%X/%X", lsnU64>>32, lsnU64&0xFFFFFFFF)
 	}
 
 	// Load content catalog + alternate identifiers first so docs resolve entity_id.
@@ -576,6 +609,12 @@ ORDER BY type, source, id`)
 		s.lastSeenSeq = snapMaxSeq
 	}
 	s.lastGenerationID = resp.GenerationID
+	s.lastNumDocs = resp.NumDocs
+	buildDurableLSN := resp.PGLSN
+	if buildDurableLSN == 0 {
+		buildDurableLSN = lsnU64
+	}
+	s.lastDurablePolicyLSN = buildDurableLSN
 	s.lastBuildAt = time.Now()
 	s.lastCatalogSyncAt = snapshotCatalogAt
 	s.catalogEntity = entityMap
@@ -584,8 +623,8 @@ ORDER BY type, source, id`)
 	s.lastRegistrySig = regSig
 
 	// If a revocation arrived mid-build after the snapshot began, immediately
-	// expire the newly swapped generation's lease so reads stay fail-closed
-	// until the post-swap incremental drain applies the pending revocation.
+	// expire the newly swapped generation's lease BEFORE writing checkpoint or
+	// pruning outbox so reads stay fail-closed with zero added DB latency.
 	postLeaseExpired := false
 	if keepaliveRevoked.Load() {
 		expireLSN := resp.PGLSN
@@ -599,6 +638,11 @@ ORDER BY type, source, id`)
 		})
 		expireCancel()
 		postLeaseExpired = true
+	}
+
+	if err := s.saveCheckpointLocked(ctx, resp.NumDocs); err != nil {
+		s.metrics.RecordSync("full_build", "error")
+		return nil, postLeaseExpired, fmt.Errorf("dhtms sync: save checkpoint after full build: %w", err)
 	}
 
 	const deleteChunk = 5000
@@ -972,10 +1016,57 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		s.metrics.RecordSync("incremental", "error")
 		return fmt.Errorf("dhtms sync: health check: %w", err)
 	}
-	if !s.bootstrapped || health.GenerationID == 0 || health.GenerationID != s.lastGenerationID {
-		policyChanged := !s.bootstrapped || health.GenerationID == 0 || s.policy.RequiresEnglishMainAudio() || health.GenerationID != s.lastGenerationID
-		_, _, err := s.fullBuildLocked(ctx, policyChanged)
-		return err
+	recovered := false
+	daemonWALLSN := health.EffectivePolicyWALLSN()
+	walRolledBack := s.bootstrapped && s.lastDurablePolicyLSN > 0 && daemonWALLSN < s.lastDurablePolicyLSN
+	if !s.bootstrapped || health.GenerationID == 0 || health.GenerationID != s.lastGenerationID || walRolledBack {
+		if walRolledBack {
+			s.logger.Warnw("dh-tmsd policy WAL LSN regressed below durable watermark; expiring lease and rebuilding generation",
+				"expected_durable_lsn", s.lastDurablePolicyLSN,
+				"health_wal_lsn", daemonWALLSN,
+				"health_lsn", health.PGLSN,
+				"generation_id", health.GenerationID,
+			)
+			// Immediately expire any active default lease on the rolled-back daemon
+			// using health.PGLSN (never inflating its LSN) so reads fail closed
+			// immediately even during a slow or failed rebuild. Abort if expiry fails.
+			expireCtx, expireCancel := context.WithTimeout(ctx, 5*time.Second)
+			_, expErr := s.client.PolicyLease(expireCtx, PolicyLeaseRequest{
+				PGLSN: health.PGLSN,
+				TTLMS: 0,
+			})
+			expireCancel()
+			if expErr != nil {
+				s.client.AwaitPolicyBuild()
+				s.metrics.RecordSync("incremental", "error")
+				return fmt.Errorf("dhtms sync: expire rolled-back daemon lease before rebuild: %w", expErr)
+			}
+		}
+		if !s.bootstrapped && s.tryRecoverFromCheckpointLocked(ctx, health) {
+			recovered = true
+		} else {
+			// Whenever a cold boot or mismatch fails closed to FullBuild against
+			// an existing non-zero generation that still has an active default
+			// lease, immediately expire that lease using health.PGLSN (without
+			// inflating it) so revoked/unreviewed docs cannot be served during a
+			// slow or failed rebuild. Abort if expiry fails.
+			if !walRolledBack && health.GenerationID != 0 && health.LeaseActive {
+				expireCtx, expireCancel := context.WithTimeout(ctx, 5*time.Second)
+				_, expErr := s.client.PolicyLease(expireCtx, PolicyLeaseRequest{
+					PGLSN: health.PGLSN,
+					TTLMS: 0,
+				})
+				expireCancel()
+				if expErr != nil {
+					s.client.AwaitPolicyBuild()
+					s.metrics.RecordSync("incremental", "error")
+					return fmt.Errorf("dhtms sync: expire stale daemon lease before rebuild: %w", expErr)
+				}
+			}
+			policyChanged := !s.bootstrapped || health.GenerationID == 0 || s.policy.RequiresEnglishMainAudio() || health.GenerationID != s.lastGenerationID || walRolledBack
+			_, _, err := s.fullBuildLocked(ctx, policyChanged)
+			return err
+		}
 	}
 	s.metrics.SetGeneration(health.GenerationID)
 
@@ -1024,6 +1115,9 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	if nextLSN <= health.PGLSN {
 		nextLSN = health.PGLSN + 1
 	}
+	if nextLSN <= daemonWALLSN {
+		nextLSN = daemonWALLSN + 1
+	}
 	if nextLSN <= s.lastLSN {
 		nextLSN = s.lastLSN + 1
 	}
@@ -1043,10 +1137,10 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		markRebuild()
 	}
 
-	// When the governance lease is currently closed, drain all queued outbox
-	// batches before renewing the lease so pending revocations are guaranteed
-	// to apply before dh-tmsd resumes serving.
-	morePending, err := s.drainOutboxLocked(ctx, &nextLSN, !health.LeaseActive || catchingUp, catchingUp, markRebuild)
+	// When the governance lease is currently closed or we just recovered from a
+	// persisted checkpoint, drain all queued outbox batches before renewing the
+	// lease so every pending revocation and mutation applies before serving.
+	morePending, err := s.drainOutboxLocked(ctx, &nextLSN, !health.LeaseActive || catchingUp || recovered, catchingUp, markRebuild)
 	if err != nil {
 		return err
 	}
@@ -1091,13 +1185,25 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		}
 	}
 
+	if s.lastGenerationID != s.persistedGenerationID ||
+		s.lastDurablePolicyLSN > s.persistedDurablePolicyLSN ||
+		s.pendingRebuild != s.persistedPendingRebuild ||
+		!s.lastCatalogSyncAt.Equal(s.persistedCatalogSyncAt) {
+		if err := s.saveCheckpointLocked(ctx, s.lastNumDocs); err != nil {
+			s.metrics.RecordSync("incremental", "error")
+			return fmt.Errorf("dhtms sync: persist checkpoint before lease renewal: %w", err)
+		}
+	}
+
 	leaseMS := uint64(s.cfg.LeaseTTL / time.Millisecond)
 	if leaseMS == 0 {
 		leaseMS = uint64(defaultLeaseTTL / time.Millisecond)
 	}
 	leaseResp, err := s.client.PolicyLease(ctx, PolicyLeaseRequest{
-		PGLSN: nextLSN,
-		TTLMS: leaseMS,
+		PGLSN:                nextLSN,
+		TTLMS:                leaseMS,
+		ExpectedGenerationID: s.lastGenerationID,
+		ExpectedMinWALLSN:    s.lastDurablePolicyLSN,
 	})
 	if err != nil {
 		s.metrics.RecordSync("lease", "error")
@@ -1218,6 +1324,18 @@ func (s *Syncer) drainOutboxLocked(
 		for _, seq := range seqs {
 			if seq > s.lastSeenSeq {
 				s.lastSeenSeq = seq
+			}
+		}
+		// Persist updated checkpoint BEFORE deleting outbox rows whenever durable
+		// policy WAL LSN, catalog sync watermark, or pendingRebuild differs from
+		// what is durably stored in key_values. A checkpoint write failure aborts
+		// BEFORE deleting outbox rows so no revocation or pending rebuild is lost.
+		if s.lastDurablePolicyLSN > s.persistedDurablePolicyLSN ||
+			s.pendingRebuild != s.persistedPendingRebuild ||
+			!s.lastCatalogSyncAt.Equal(s.persistedCatalogSyncAt) {
+			if err := s.saveCheckpointLocked(ctx, s.lastNumDocs); err != nil {
+				s.metrics.RecordSync("incremental", "error")
+				return false, fmt.Errorf("dhtms sync: save checkpoint before pruning outbox: %w", err)
 			}
 		}
 		if _, delErr := s.pool.Exec(ctx, `DELETE FROM dhtms_outbox WHERE seq = ANY($1::bigint[])`, seqs); delErr != nil {
@@ -1729,13 +1847,23 @@ func (s *Syncer) applyOutboxBatchLocked(
 	}
 
 	if len(policyOps) > 0 {
-		if _, err := s.client.PolicyBatch(ctx, PolicyBatchRequest{
-			Ops:             policyOps,
-			PGLSN:           pgLSN,
-			Sync:            true,
-			RebuildSnapshot: true,
-		}); err != nil {
+		pbResp, err := s.client.PolicyBatch(ctx, PolicyBatchRequest{
+			Ops:                  policyOps,
+			PGLSN:                pgLSN,
+			ExpectedGenerationID: s.lastGenerationID,
+			ExpectedMinWALLSN:    s.lastDurablePolicyLSN,
+			Sync:                 true,
+			RebuildSnapshot:      true,
+		})
+		if err != nil {
 			return fmt.Errorf("dhtms sync: apply policy batch (%d ops): %w", len(policyOps), err)
+		}
+		appliedLSN := pgLSN
+		if pbResp != nil && pbResp.PGLSN > appliedLSN {
+			appliedLSN = pbResp.PGLSN
+		}
+		if appliedLSN > s.lastDurablePolicyLSN {
+			s.lastDurablePolicyLSN = appliedLSN
 		}
 	}
 	if len(l0Items) > 0 {

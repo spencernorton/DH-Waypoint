@@ -28,13 +28,17 @@ type Stats struct {
 	Denied            int // selected public hashes withheld by a later source check
 	RespondedTrackers int // distinct trackers that returned >=1 valid scrape response
 	Positive          int // live swarm found (seeders/leechers > 0)
-	KnownZero         int // a tracker knows the hash but the swarm is dead
+	Seeded            int // healthy seeded swarm found (seeders > 0)
+	LeecherOnly       int // active leechers with zero seeders (seeders == 0 && leechers > 0)
+	KnownZero         int // a tracker knows the hash but the swarm is dead (inactive)
 	Unknown           int // no tracker in the pool knows the hash
+	WavesPersisted    int // incremental waves committed during this cycle
 	SourcesUpserted   int // authoritative 'tracker' source rows written
 	SourcesCleared    int // stale 'tracker' source rows removed
 	DenormSynced      int // torrent_contents rows whose seeders/leechers were refreshed
 	LivenessRevived   int // suspect/dead liveness rows flipped alive by a positive scrape
 	LivenessSuspect   int // suspect observations recorded from authoritative zeros
+	MeanConfidence    float64
 }
 
 // quorumMet reports whether enough distinct trackers responded this cycle to
@@ -61,6 +65,9 @@ type Runner struct {
 	// holds the admission SHARE lock on label_evidence, which stalls every
 	// evidence writer until it commits.
 	persistChunk int
+	// waveSize caps how many hashes are scraped before incrementally
+	// persisting results to PostgreSQL. Zero uses max(3*MaxHashesPerPacket, 140).
+	waveSize int
 }
 
 // NewRunner builds a Runner. metrics may be nil (metric updates are guarded);
@@ -83,10 +90,35 @@ func NewRunner(cfg Config, pool lazy.Lazy[*pgxpool.Pool], metrics *Metrics, live
 	}
 }
 
+// RecordSearchDemand enqueues recently searched hashes for priority refresh on
+// the next cycle so user-facing results keep fresh, high-confidence counts.
+func (r *Runner) RecordSearchDemand(hashes [][]byte) {
+	if r == nil || r.store == nil {
+		return
+	}
+	r.store.RecordSearchDemand(hashes)
+}
+
+func (r *Runner) effectiveWaveSize(total int) int {
+	ws := r.waveSize
+	if ws <= 0 {
+		pkt := r.cfg.MaxHashesPerPacket
+		if pkt <= 0 {
+			pkt = 70
+		}
+		ws = max(pkt*3, 140)
+	}
+	if total > 0 && ws > total {
+		ws = total
+	}
+	return max(1, ws)
+}
+
 // RunBatch runs one select→scrape→(persist) cycle over up to BatchSize stale
-// hashes. When write is false it scrapes and classifies but persists nothing
-// (dry-run) — the coverage counts still tell an operator how much of the
-// catalog trackers know about before any row is written.
+// hashes. Results are scraped and persisted incrementally in waves so fresh
+// seed/leech counts reach PostgreSQL and DH-TMS within seconds instead of
+// waiting for the entire batch across the slowest tracker. When write is false
+// it scrapes and classifies but persists nothing (dry-run).
 func (r *Runner) RunBatch(ctx context.Context, write bool) (Stats, error) {
 	var st Stats
 
@@ -103,106 +135,132 @@ func (r *Runner) RunBatch(ctx context.Context, write bool) (Stats, error) {
 		r.metrics.hashesSelected.Add(float64(len(hashes)))
 	}
 
-	res, err := r.scraper.ScrapeBatchDetailed(ctx, hashes)
+	configuredTrackers := len(r.cfg.TrackerUrls)
+	persistErr := false
+	var confSum float64
+	var confCount int
+	onWave := func(waveHashes [][]byte, waveRes BatchResult) error {
+		outcomes := waveRes.Outcomes
+		admitted := make([][]byte, 0, len(waveHashes))
+		var wPos, wSeeded, wLeechOnly, wZero, wUnk int
+		for _, h := range waveHashes {
+			o := outcomes[string(h)]
+			if o == nil {
+				st.Denied++
+				continue
+			}
+			admitted = append(admitted, h)
+			confSum += o.Confidence(0, configuredTrackers)
+			confCount++
+			switch o.State() {
+			case StateSeeded:
+				wPos++
+				wSeeded++
+			case StateLeecherOnly:
+				wPos++
+				wLeechOnly++
+			case StateInactive:
+				wZero++
+			default:
+				wUnk++
+			}
+		}
+		// Offline circuit breaker: never persist or clear when zero trackers
+		// answered an attempted wave.
+		if len(admitted) > 0 && configuredTrackers > 0 && waveRes.RespondedTrackers == 0 {
+			return ErrAllTrackersUnreachable
+		}
+		st.Positive += wPos
+		st.Seeded += wSeeded
+		st.LeecherOnly += wLeechOnly
+		st.KnownZero += wZero
+		st.Unknown += wUnk
+		if r.metrics != nil {
+			r.metrics.positiveTotal.Add(float64(wPos))
+			r.metrics.seededTotal.Add(float64(wSeeded))
+			r.metrics.leecherOnlyTotal.Add(float64(wLeechOnly))
+			r.metrics.knownZeroTotal.Add(float64(wZero))
+			r.metrics.unknownTotal.Add(float64(wUnk))
+		}
+		if !write || len(admitted) == 0 {
+			return nil
+		}
+
+		// Recheck and commit each chunk's seed ledger, source projection, derived
+		// counts and existing liveness observations together.
+		now := time.Now()
+		for start := 0; start < len(admitted); start += r.persistChunk {
+			chunk := admitted[start:min(start+r.persistChunk, len(admitted))]
+			var c Stats
+			err := r.store.withAdmission(ctx, chunk, true, func(tx pgx.Tx, allowed [][]byte) error {
+				c.Denied = len(chunk) - len(allowed)
+				var e error
+				c.SourcesUpserted, c.SourcesCleared, e = persist(ctx, tx, allowed, outcomes, configuredTrackers)
+				if e != nil {
+					return e
+				}
+				ct, e := tx.Exec(ctx, swarm.SyncCountsSQL, allowed)
+				if e != nil {
+					return e
+				}
+				c.DenormSynced = int(ct.RowsAffected())
+				if r.liveness != nil {
+					positives, zeros := partitionLivenessEvidence(allowed, outcomes)
+					revived, e := r.liveness.MarkAliveBatchTx(ctx, tx, positives, now, liveness.AliveSourceTrackerScrape)
+					if e != nil {
+						return e
+					}
+					c.LivenessRevived = int(revived)
+					suspects, e := r.liveness.RecordSuspectBatchTx(ctx, tx, zeros, now)
+					if e != nil {
+						return e
+					}
+					c.LivenessSuspect = int(suspects)
+				}
+				return nil
+			})
+			if err != nil {
+				persistErr = true
+				return err
+			}
+			st.Denied += c.Denied
+			st.SourcesUpserted += c.SourcesUpserted
+			st.SourcesCleared += c.SourcesCleared
+			st.DenormSynced += c.DenormSynced
+			st.LivenessRevived += c.LivenessRevived
+			st.LivenessSuspect += c.LivenessSuspect
+			if r.metrics != nil {
+				r.metrics.sourcesUpserted.Add(float64(c.SourcesUpserted))
+				r.metrics.sourcesCleared.Add(float64(c.SourcesCleared))
+				r.metrics.denormSynced.Add(float64(c.DenormSynced))
+				r.metrics.livenessRevived.Add(float64(c.LivenessRevived))
+				r.metrics.livenessSuspect.Add(float64(c.LivenessSuspect))
+			}
+		}
+		st.WavesPersisted++
+		if r.metrics != nil {
+			r.metrics.wavesPersisted.Inc()
+		}
+		return nil
+	}
+
+	res, err := r.scraper.ScrapeBatchIncremental(ctx, hashes, r.effectiveWaveSize(len(hashes)), onWave)
+	st.RespondedTrackers = res.RespondedTrackers
+	if confCount > 0 {
+		st.MeanConfidence = confSum / float64(confCount)
+		if r.metrics != nil {
+			r.metrics.batchConfidence.Set(st.MeanConfidence)
+		}
+	}
 	if err != nil {
-		if errors.Is(err, ErrAllTrackersUnreachable) {
+		if persistErr {
+			r.incErr("persist")
+		} else if errors.Is(err, ErrAllTrackersUnreachable) {
 			r.incErr("scrape")
 		} else {
 			r.incErr("admission")
 		}
 		return st, err
-	}
-	outcomes := res.Outcomes
-	st.RespondedTrackers = res.RespondedTrackers
-	admitted := make([][]byte, 0, len(hashes))
-	for _, h := range hashes {
-		o := outcomes[string(h)]
-		if o == nil {
-			st.Denied++
-			continue
-		}
-		admitted = append(admitted, h)
-		switch o.Class() {
-		case "positive":
-			st.Positive++
-		case "known_zero":
-			st.KnownZero++
-		default:
-			st.Unknown++
-		}
-	}
-	// Offline circuit breaker: never persist or clear when zero trackers
-	// answered an attempted batch.
-	if len(admitted) > 0 && len(r.cfg.TrackerUrls) > 0 && res.RespondedTrackers == 0 {
-		r.incErr("scrape")
-		return st, ErrAllTrackersUnreachable
-	}
-	if r.metrics != nil {
-		r.metrics.positiveTotal.Add(float64(st.Positive))
-		r.metrics.knownZeroTotal.Add(float64(st.KnownZero))
-		r.metrics.unknownTotal.Add(float64(st.Unknown))
-	}
-
-	if !write {
-		return st, nil
-	}
-
-	// Only clear stale tracker source rows on unknown outcomes when enough
-	// distinct trackers responded FOR THAT HASH to establish pool quorum.
-	configuredTrackers := len(r.cfg.TrackerUrls)
-
-	// Recheck and commit each chunk's seed ledger, source projection, derived
-	// counts and existing liveness observations together. A late denial or any
-	// error leaves no partial new facts for a chunk; earlier chunks stay
-	// committed. No transition here promotes anything to dead.
-	now := time.Now()
-	for start := 0; start < len(admitted); start += r.persistChunk {
-		chunk := admitted[start:min(start+r.persistChunk, len(admitted))]
-		var c Stats
-		err = r.store.withAdmission(ctx, chunk, true, func(tx pgx.Tx, allowed [][]byte) error {
-			c.Denied = len(chunk) - len(allowed)
-			var e error
-			c.SourcesUpserted, c.SourcesCleared, e = persist(ctx, tx, allowed, outcomes, configuredTrackers)
-			if e != nil {
-				return e
-			}
-			ct, e := tx.Exec(ctx, swarm.SyncCountsSQL, allowed)
-			if e != nil {
-				return e
-			}
-			c.DenormSynced = int(ct.RowsAffected())
-			if r.liveness != nil {
-				positives, zeros := partitionLivenessEvidence(allowed, outcomes)
-				revived, e := r.liveness.MarkAliveBatchTx(ctx, tx, positives, now, liveness.AliveSourceTrackerScrape)
-				if e != nil {
-					return e
-				}
-				c.LivenessRevived = int(revived)
-				suspects, e := r.liveness.RecordSuspectBatchTx(ctx, tx, zeros, now)
-				if e != nil {
-					return e
-				}
-				c.LivenessSuspect = int(suspects)
-			}
-			return nil
-		})
-		if err != nil {
-			r.incErr("persist")
-			return st, err
-		}
-		st.Denied += c.Denied
-		st.SourcesUpserted += c.SourcesUpserted
-		st.SourcesCleared += c.SourcesCleared
-		st.DenormSynced += c.DenormSynced
-		st.LivenessRevived += c.LivenessRevived
-		st.LivenessSuspect += c.LivenessSuspect
-		if r.metrics != nil {
-			r.metrics.sourcesUpserted.Add(float64(c.SourcesUpserted))
-			r.metrics.sourcesCleared.Add(float64(c.SourcesCleared))
-			r.metrics.denormSynced.Add(float64(c.DenormSynced))
-			r.metrics.livenessRevived.Add(float64(c.LivenessRevived))
-			r.metrics.livenessSuspect.Add(float64(c.LivenessSuspect))
-		}
 	}
 	return st, nil
 }

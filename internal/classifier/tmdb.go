@@ -112,12 +112,16 @@ func yearFromDateString(s string) int {
 }
 
 func (c executionContext) tmdbGetTMDBIDByExternalID(ref model.ContentRef) (int64, error) {
+	return findTMDBIDByExternalID(c.Context, c.tmdbClient, ref)
+}
+
+func findTMDBIDByExternalID(ctx context.Context, client tmdb.Client, ref model.ContentRef) (int64, error) {
 	externalSource, externalID, externalSourceErr := tmdb.ExternalSource(ref)
 	if externalSourceErr != nil {
 		return 0, externalSourceErr
 	}
 
-	byIDResult, byIDErr := c.tmdbClient.FindByID(c.Context, tmdb.FindByIDRequest{
+	byIDResult, byIDErr := client.FindByID(ctx, tmdb.FindByIDRequest{
 		ExternalSource: externalSource,
 		ExternalID:     externalID,
 	})

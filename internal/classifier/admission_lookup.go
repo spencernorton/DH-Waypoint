@@ -17,6 +17,19 @@ func LookupTMDBByID(ctx context.Context, client tmdb.Client, ct model.ContentTyp
 	return tmdbContentByID(ctx, client, ct == model.ContentTypeTvShow, id)
 }
 
+// LookupTMDBByExternalID resolves an IMDb or TVDB external identifier via TMDB
+// /find and fetches the canonical TMDB movie or TV record.
+func LookupTMDBByExternalID(ctx context.Context, client tmdb.Client, ref model.ContentRef) (model.Content, error) {
+	if client == nil || ref.ID == "" {
+		return model.Content{}, classification.ErrUnmatched
+	}
+	id, err := findTMDBIDByExternalID(ctx, client, ref)
+	if err != nil {
+		return model.Content{}, err
+	}
+	return tmdbContentByID(ctx, client, ref.Type == model.ContentTypeTvShow, id)
+}
+
 type searchIncludeAdultKey struct{}
 
 // WithSearchIncludeAdult controls whether live TMDB searches include adult
@@ -105,7 +118,24 @@ func matchSeries(ctx context.Context, client tmdb.Client, episodes model.Episode
 }
 
 func ambiguousTop(scores []scoredMatchCandidate) bool {
-	return len(scores) > 1 && sameAdmissionScore(scores[0], scores[1])
+	if len(scores) <= 1 || !sameAdmissionScore(scores[0], scores[1]) {
+		return false
+	}
+	// Confidence-based disambiguation: an established title with overwhelming
+	// vote volume beats obscure unvoted namesakes ONLY when every equally
+	// ranked rival (not merely index 1, since popularity sorts ahead of votes)
+	// has negligible vote volume.
+	topVotes := scores[0].voteCount
+	var maxRivalVotes int64
+	for i := 1; i < len(scores) && sameAdmissionScore(scores[0], scores[i]); i++ {
+		if scores[i].voteCount > maxRivalVotes {
+			maxRivalVotes = scores[i].voteCount
+		}
+	}
+	if topVotes >= 100 && maxRivalVotes <= 10 && topVotes >= maxRivalVotes*10 {
+		return false
+	}
+	return true
 }
 
 func sameAdmissionScore(a, b scoredMatchCandidate) bool {

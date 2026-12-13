@@ -105,14 +105,16 @@ type crawler struct {
 	// interface: an interface here would turn a (hypothetical) typed-nil
 	// Store into a non-nil interface value that passes the nil gate and
 	// panics inside BlockedSet.
-	verdicts        *verdicts.Store
-	verdictsLive    bool
-	verdictsMetrics *verdicts.Metrics
-	leanStore       *leanmode.Store
-	leanMetrics     *leanmode.Metrics
-	negCache        *negcache.Store
-	admission       *admission.Pipeline
-	logger          *zap.SugaredLogger
+	verdicts         *verdicts.Store
+	verdictsLive     bool
+	verdictsMetrics  *verdicts.Metrics
+	leanStore        *leanmode.Store
+	leanMetrics      *leanmode.Metrics
+	negCache         *negcache.Store
+	admission        *admission.Pipeline
+	discovery        *discoveryController
+	metaInfoParallel int
+	logger           *zap.SugaredLogger
 }
 
 func (c *crawler) start() {
@@ -175,6 +177,26 @@ func (i *ignoreHashes) testAndAdd(id protocol.ID) bool {
 	defer i.mutex.Unlock()
 
 	return i.bloom.TestAndAdd(id[:])
+}
+
+func (c *crawler) acceptDiscoveredHash(hash protocol.ID, now time.Time) bool {
+	if c.ignoreHashes != nil && c.ignoreHashes.testAndAdd(hash) {
+		c.discovery.observe("hash_discover", "dup_bloom", 1)
+		return false
+	}
+	v1Hash := protocol.InfoHashV1(hash)
+	if c.csamBlocklist != nil && c.csamBlocklist.IsBlocked(v1Hash) {
+		c.discovery.observe("hash_discover", "csam_blocked", 1)
+		return false
+	}
+	if c.negCache != nil {
+		if _, hit := c.negCache.Contains(v1Hash, now); hit {
+			c.discovery.observe("hash_discover", "dup_negcache", 1)
+			return false
+		}
+	}
+	c.discovery.observe("hash_discover", "new", 1)
+	return true
 }
 
 func (c *crawler) rotateSoughtNodeID(ctx context.Context) {
