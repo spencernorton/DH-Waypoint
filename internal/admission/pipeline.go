@@ -593,15 +593,16 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 				promising := isPromisingUnmatched(c.torrent, ct, res)
 				negTTL := time.Duration(0)
 				detail := "unmapped"
-				if promising && c.item.unmatchedRetries < maxUnmatchedRetries {
-					delay := p.unmatchedBackoff(c.item.unmatchedRetries + 1)
-					if p.enqueueUnmatchedRetry(c.item, delay) {
-						negTTL = delay
-						detail = "unmapped_retry_queued"
-						p.metrics.ObserveStage("stage2", "retry_unmapped", "promising_unmapped")
-					}
-				} else if promising {
+				if promising {
 					negTTL = promisingExhaustedNegTTL
+					if c.item.unmatchedRetries < maxUnmatchedRetries {
+						delay := p.unmatchedBackoff(c.item.unmatchedRetries + 1)
+						if p.enqueueUnmatchedRetry(c.item, delay) {
+							negTTL = delay
+							detail = "unmapped_retry_queued"
+							p.metrics.ObserveStage("stage2", "retry_unmapped", "promising_unmapped")
+						}
+					}
 				}
 				p.metrics.ObserveStage("stage2", "drop", detail)
 				p.negCache.Put(c.identity, negcache.ReasonUnmapped, negTTL, time.Now())

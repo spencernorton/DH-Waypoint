@@ -38,6 +38,7 @@ type Stats struct {
 	DenormSynced      int // torrent_contents rows whose seeders/leechers were refreshed
 	LivenessRevived   int // suspect/dead liveness rows flipped alive by a positive scrape
 	LivenessSuspect   int // suspect observations recorded from authoritative zeros
+	MeanConfidence    float64
 }
 
 // quorumMet reports whether enough distinct trackers responded this cycle to
@@ -136,6 +137,8 @@ func (r *Runner) RunBatch(ctx context.Context, write bool) (Stats, error) {
 
 	configuredTrackers := len(r.cfg.TrackerUrls)
 	persistErr := false
+	var confSum float64
+	var confCount int
 	onWave := func(waveHashes [][]byte, waveRes BatchResult) error {
 		outcomes := waveRes.Outcomes
 		admitted := make([][]byte, 0, len(waveHashes))
@@ -147,6 +150,8 @@ func (r *Runner) RunBatch(ctx context.Context, write bool) (Stats, error) {
 				continue
 			}
 			admitted = append(admitted, h)
+			confSum += o.Confidence(0, configuredTrackers)
+			confCount++
 			switch o.State() {
 			case StateSeeded:
 				wPos++
@@ -241,6 +246,12 @@ func (r *Runner) RunBatch(ctx context.Context, write bool) (Stats, error) {
 
 	res, err := r.scraper.ScrapeBatchIncremental(ctx, hashes, r.effectiveWaveSize(len(hashes)), onWave)
 	st.RespondedTrackers = res.RespondedTrackers
+	if confCount > 0 {
+		st.MeanConfidence = confSum / float64(confCount)
+		if r.metrics != nil {
+			r.metrics.batchConfidence.Set(st.MeanConfidence)
+		}
+	}
 	if err != nil {
 		if persistErr {
 			r.incErr("persist")

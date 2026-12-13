@@ -47,6 +47,12 @@ func hasPositiveSeasonOrEpisode(episodes model.Episodes) bool {
 // returning show whose TMDB metadata has not yet refreshed for a new season is
 // not unnecessarily discarded, while still rejecting gross homonym mismatches
 // (such as Season 11 against a 1-season show).
+// ContentEpisodeFeasibility exports episode-feasibility verification for
+// external catalog mappers validating TV matches (including external-ID hits).
+func ContentEpisodeFeasibility(content model.Content, episodes model.Episodes) (strictOK bool, localGraceOK bool) {
+	return contentEpisodeFeasibility(content, episodes)
+}
+
 func contentEpisodeFeasibility(content model.Content, episodes model.Episodes) (strictOK bool, localGraceOK bool) {
 	if len(episodes) == 0 {
 		return true, true

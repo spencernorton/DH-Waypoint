@@ -102,6 +102,31 @@ func TestPeerRepWrapper_ShadowModeAlwaysFallsThrough(t *testing.T) {
 		"shadow mode must let every call through to the inner requester")
 }
 
+// TestPeerRepWrapper_CallerCancellationDoesNotSuppressPeer proves that losing
+// a hedged parallel race or cancelling a caller context never penalizes a
+// healthy peer in the reputation cache.
+func TestPeerRepWrapper_CallerCancellationDoesNotSuppressPeer(t *testing.T) {
+	cfg := peerrep.NewDefaultConfig()
+	cfg.Enabled = true
+	cfg.Enforce = true
+	cfg.NetworkErrorBackoff = []time.Duration{30 * time.Minute}
+	store := peerrep.NewStore(cfg, nil)
+	stub := &stubRequester{err: context.Canceled}
+	w := newPeerRepWrapper(stub, store, newPeerRepMetrics())
+
+	peer := mkPeer("198.51.100.9:6881")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := w.Request(ctx, protocol.ID{}, peer)
+	require.ErrorIs(t, err, context.Canceled)
+
+	stub.err = nil
+	_, err = w.Request(context.Background(), protocol.ID{}, peer)
+	require.NoError(t, err, "caller cancellation must not suppress a healthy peer")
+	require.Equal(t, 2, stub.calls)
+}
+
 // TestPeerRepWrapper_SuccessClearsSuppression — the post-success
 // recovery path. A peer that times out then comes back online must
 // not stay blacklisted.

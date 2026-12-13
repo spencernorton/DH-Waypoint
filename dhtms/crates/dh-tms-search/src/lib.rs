@@ -273,6 +273,14 @@ impl RunReader {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct FallbackEntitySpec {
+    pub titles: Vec<String>,
+    pub year: u16,
+    pub content_type: u8,
+}
+
+#[derive(Debug, Clone)]
 pub struct CustomSearchBuildStats {
     pub inverted_bytes: u64,
     pub dense_terms_bytes: u64,
@@ -2191,11 +2199,19 @@ impl CustomSearchPlane {
         } else {
             std::slice::from_ref(&entity_id)
         };
+        let fallback_entities = if titles_and_aliases.is_empty() {
+            Vec::new()
+        } else {
+            vec![FallbackEntitySpec {
+                titles: titles_and_aliases.to_vec(),
+                year: canonical_year,
+                content_type: ct_filter,
+            }]
+        };
         self.lookup_entities_with_fallback_filtered(
             entity_ids,
-            titles_and_aliases,
+            &fallback_entities,
             ct_filter,
-            canonical_year,
             season_ep,
             doc_pred,
             policy,
@@ -2211,9 +2227,8 @@ impl CustomSearchPlane {
     pub fn lookup_entities_with_fallback_filtered(
         &self,
         entity_ids: &[u32],
-        titles_and_aliases: &[String],
+        fallback_entities: &[FallbackEntitySpec],
         ct_filter: u8,
-        canonical_year: u16,
         season_ep: Option<(u16, Option<u16>)>,
         doc_pred: Option<&dyn Fn(u32) -> bool>,
         policy: &PolicyPlane,
@@ -2279,33 +2294,73 @@ impl CustomSearchPlane {
         linked_keys.dedup_by_key(|&mut (_, d)| d);
         let mut linked: Vec<u32> = linked_keys.into_iter().map(|(_, d)| d).collect();
 
-        if linked.len() >= limit || titles_and_aliases.is_empty() {
+        if linked.len() >= limit || fallback_entities.is_empty() {
             policy.filter_egress_docs(&mut linked, tier, now_epoch_sec, now_ms)?;
             return Ok((linked, Vec::new()));
         }
 
-        // 2. Fixed Two-Tier Unlinked Fallback!
+        // 2. Fixed Two-Tier Unlinked Fallback (per-entity title + year pairing so
+        // ambiguous external IDs never cross-match entity A's title with entity B's year).
+        struct CompiledFallbackEntity {
+            year: u16,
+            content_type: u8,
+            strict_hashes: HashSet<u64>,
+            multi_family_hashes: HashSet<u64>,
+            token_sets: Vec<Vec<String>>,
+        }
         let needed = limit - linked.len();
         let mut strict_set: HashSet<u64> = HashSet::new();
         let mut multi_family_set: HashSet<u64> = HashSet::new();
-        let mut query_token_sets: Vec<Vec<String>> = Vec::new();
-        for raw_t in titles_and_aliases {
-            let trimmed = raw_t.trim();
-            if trimmed.is_empty() {
-                continue;
+        let mut compiled_entities: Vec<CompiledFallbackEntity> =
+            Vec::with_capacity(fallback_entities.len());
+        let mut any_entity_has_year = false;
+        let mut any_entity_is_tv = ct_filter == CT_TV_SHOW;
+        for spec in fallback_entities {
+            let ent_ct = if spec.content_type != CT_UNKNOWN {
+                spec.content_type
+            } else {
+                ct_filter
+            };
+            let mut ent = CompiledFallbackEntity {
+                year: spec.year,
+                content_type: ent_ct,
+                strict_hashes: HashSet::new(),
+                multi_family_hashes: HashSet::new(),
+                token_sets: Vec::new(),
+            };
+            for raw_t in &spec.titles {
+                let trimmed = raw_t.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let toks = tokenize_alnum(trimmed);
+                if toks.is_empty() {
+                    continue;
+                }
+                let (sh, fh) = title_hashes_from_str(trimmed);
+                if sh != 0 {
+                    strict_set.insert(sh);
+                    ent.strict_hashes.insert(sh);
+                }
+                if fh != 0 && toks.len() >= 2 {
+                    multi_family_set.insert(fh);
+                    ent.multi_family_hashes.insert(fh);
+                }
+                ent.token_sets.push(toks);
             }
-            let toks = tokenize_alnum(trimmed);
-            if toks.is_empty() {
-                continue;
+            if !ent.token_sets.is_empty() {
+                if ent.year != 0 {
+                    any_entity_has_year = true;
+                }
+                if ent.content_type == CT_TV_SHOW {
+                    any_entity_is_tv = true;
+                }
+                compiled_entities.push(ent);
             }
-            let (sh, fh) = title_hashes_from_str(trimmed);
-            if sh != 0 {
-                strict_set.insert(sh);
-            }
-            if fh != 0 && toks.len() >= 2 {
-                multi_family_set.insert(fh);
-            }
-            query_token_sets.push(toks);
+        }
+        if compiled_entities.is_empty() {
+            policy.filter_egress_docs(&mut linked, tier, now_epoch_sec, now_ms)?;
+            return Ok((linked, Vec::new()));
         }
 
         let global_ep_mask = season_ep
@@ -2338,12 +2393,16 @@ impl CustomSearchPlane {
         let mut ranked = Vec::new();
         let mut consider = |d: u32, ct: u8, year: u16, epoch: u32| {
             if (ct_filter == CT_UNKNOWN || ct == ct_filter || ct == CT_UNKNOWN)
-                && unlinked_year_compatible(ct_filter, canonical_year, year, &[])
+                && compiled_entities.iter().any(|ent| {
+                    (ent.content_type == CT_UNKNOWN || ct == CT_UNKNOWN || ct == ent.content_type)
+                        && unlinked_year_compatible(ent.content_type, ent.year, year, &[])
+                })
             {
                 ranked.push((
                     ct_filter != CT_UNKNOWN && ct != ct_filter,
                     std::cmp::Reverse(epoch),
                     d,
+                    ct,
                     year,
                 ));
             }
@@ -2389,18 +2448,46 @@ impl CustomSearchPlane {
             }
         }
         ranked.sort_unstable();
-        for (_, _, d, year) in ranked {
+        let multi_entity = compiled_entities.len() > 1;
+        for (_, _, d, doc_ct, year) in ranked {
             if unlinked.len() == needed {
                 break;
             }
-            if ct_filter == CT_TV_SHOW && canonical_year > 0 && year > 0 {
+            let need_parse = multi_entity || (any_entity_is_tv && any_entity_has_year && year > 0);
+            if need_parse {
                 let live = self.l0.shared_doc(d);
                 let name = match &live {
                     Some(doc) => doc.name.as_str(),
                     None => core.get_name(d)?,
                 };
                 let pr = parse_release_name(name);
-                if !unlinked_year_compatible(ct_filter, canonical_year, pr.year, &pr.episodes) {
+                // Prefer authoritative stored metadata year when present so films
+                // with years in their title (e.g. "Wonder Woman 1984" from 2020)
+                // are not mis-rejected by filename year parsing.
+                let doc_year = if year != 0 { year } else { pr.year };
+                let matched_same_entity = compiled_entities.iter().any(|ent| {
+                    let ct_ok = ent.content_type == CT_UNKNOWN
+                        || doc_ct == CT_UNKNOWN
+                        || doc_ct == ent.content_type;
+                    let title_ok = !multi_entity
+                        || pr
+                            .strict_title_hashes
+                            .iter()
+                            .any(|h| ent.strict_hashes.contains(h))
+                        || pr
+                            .family_hashes
+                            .iter()
+                            .any(|h| ent.multi_family_hashes.contains(h));
+                    ct_ok
+                        && title_ok
+                        && unlinked_year_compatible(
+                            ent.content_type,
+                            ent.year,
+                            doc_year,
+                            &pr.episodes,
+                        )
+                });
+                if !matched_same_entity {
                     continue;
                 }
             }
@@ -2433,69 +2520,96 @@ impl CustomSearchPlane {
                     continue;
                 }
                 let scan_cap = ((needed - unlinked.len()) * 6).clamp(128, 1000);
-                for toks in &query_token_sets {
+                for ent in &compiled_entities {
                     if unlinked.len() >= needed {
                         break;
                     }
-                    let mut t_entries = Vec::with_capacity(toks.len());
-                    let mut all_found = true;
-                    let mut dedup = toks.clone();
-                    dedup.sort();
-                    dedup.dedup();
-                    for t in &dedup {
-                        if let Some(e) = self.find_term(term_hash(t, self.term_seed)) {
-                            t_entries.push(e);
-                        } else {
-                            all_found = false;
-                            break;
-                        }
-                    }
-                    if !all_found || t_entries.is_empty() {
-                        continue;
-                    }
-                    let cands = self.execute_and_bmw(
-                        &t_entries,
-                        &pass_mask,
-                        None,
-                        policy,
-                        tier,
-                        now_epoch_sec,
-                        scan_cap,
-                    )?;
-                    for sd in cands {
+                    for toks in &ent.token_sets {
                         if unlinked.len() >= needed {
                             break;
                         }
-                        if seen_unlinked.contains(&sd.doc_id)
-                            || (has_l0 && self.l0.is_superseded(sd.doc_id))
-                            || doc_pred.is_some_and(|p| !p(sd.doc_id))
-                        {
+                        let mut t_entries = Vec::with_capacity(toks.len());
+                        let mut all_found = true;
+                        let mut dedup = toks.clone();
+                        dedup.sort();
+                        dedup.dedup();
+                        for t in &dedup {
+                            if let Some(e) = self.find_term(term_hash(t, self.term_seed)) {
+                                t_entries.push(e);
+                            } else {
+                                all_found = false;
+                                break;
+                            }
+                        }
+                        if !all_found || t_entries.is_empty() {
                             continue;
                         }
-                        let name = core.get_name(sd.doc_id)?;
-                        let pr = parse_release_name(name);
-                        let title_match = pr
-                            .strict_title_hashes
-                            .iter()
-                            .any(|h| strict_set.contains(h))
-                            || pr
-                                .family_hashes
+                        let cands = self.execute_and_bmw(
+                            &t_entries,
+                            &pass_mask,
+                            None,
+                            policy,
+                            tier,
+                            now_epoch_sec,
+                            scan_cap,
+                        )?;
+                        for sd in cands {
+                            if unlinked.len() >= needed {
+                                break;
+                            }
+                            if seen_unlinked.contains(&sd.doc_id)
+                                || (has_l0 && self.l0.is_superseded(sd.doc_id))
+                                || doc_pred.is_some_and(|p| !p(sd.doc_id))
+                            {
+                                continue;
+                            }
+                            let name = core.get_name(sd.doc_id)?;
+                            let pr = parse_release_name(name);
+                            let exact_or_family = pr
+                                .strict_title_hashes
                                 .iter()
-                                .any(|h| multi_family_set.contains(h))
-                            || contains_subslice(&pr.raw_tokens, toks);
-                        if !title_match {
-                            continue;
+                                .any(|h| ent.strict_hashes.contains(h))
+                                || pr
+                                    .family_hashes
+                                    .iter()
+                                    .any(|h| ent.multi_family_hashes.contains(h));
+                            let subslice_match = !exact_or_family
+                                && contains_subslice(&pr.raw_tokens, toks)
+                                && (!multi_entity
+                                    || !compiled_entities.iter().any(|other| {
+                                        pr.strict_title_hashes
+                                            .iter()
+                                            .any(|h| other.strict_hashes.contains(h))
+                                            || pr
+                                                .family_hashes
+                                                .iter()
+                                                .any(|h| other.multi_family_hashes.contains(h))
+                                    }));
+                            if !exact_or_family && !subslice_match {
+                                continue;
+                            }
+                            let (meta_ct, meta_year) = metas
+                                .get(sd.doc_id as usize)
+                                .map(|m| (m.content_type, m.year))
+                                .unwrap_or((CT_UNKNOWN, 0));
+                            if ent.content_type != CT_UNKNOWN
+                                && meta_ct != CT_UNKNOWN
+                                && meta_ct != ent.content_type
+                            {
+                                continue;
+                            }
+                            let doc_year = if meta_year != 0 { meta_year } else { pr.year };
+                            if !unlinked_year_compatible(
+                                ent.content_type,
+                                ent.year,
+                                doc_year,
+                                &pr.episodes,
+                            ) {
+                                continue;
+                            }
+                            seen_unlinked.insert(sd.doc_id);
+                            unlinked.push(sd.doc_id);
                         }
-                        if !unlinked_year_compatible(
-                            ct_filter,
-                            canonical_year,
-                            pr.year,
-                            &pr.episodes,
-                        ) {
-                            continue;
-                        }
-                        seen_unlinked.insert(sd.doc_id);
-                        unlinked.push(sd.doc_id);
                     }
                 }
             }

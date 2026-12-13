@@ -66,6 +66,12 @@ type Reranker interface {
 	Rerank(ctx context.Context, items []search.TorrentContentResultItem) []search.TorrentContentResultItem
 }
 
+// SeedDemandRecorder receives info-hashes surfaced to search consumers so the
+// seeds refresh worker can prioritize refreshing stale swarm counts.
+type SeedDemandRecorder interface {
+	RecordSearchDemand(hashes [][]byte)
+}
+
 // FreshnessConfig drives the seeder-confidence filter applied after
 // liveness. Construct via FreshnessConfigFromTorznab(cfg) or build
 // manually for tests.
@@ -180,6 +186,29 @@ func (a Adapter) WithMagnetTrackers(trackers []string) Adapter {
 	return a
 }
 
+// WithSeedDemand wires an optional demand recorder so recently searched items
+// are prioritized for tracker seed refresh.
+func (a Adapter) WithSeedDemand(rec SeedDemandRecorder) Adapter {
+	a.seedDemand = rec
+	return a
+}
+
+func (a Adapter) recordSearchDemand(items []search.TorrentContentResultItem) {
+	if a.seedDemand == nil || len(items) == 0 {
+		return
+	}
+	limit := min(len(items), 64)
+	hashes := make([][]byte, 0, limit)
+	for i := 0; i < limit; i++ {
+		if raw := items[i].InfoHash.Bytes(); len(raw) == 20 {
+			hashes = append(hashes, raw)
+		}
+	}
+	if len(hashes) > 0 {
+		a.seedDemand.RecordSearchDemand(hashes)
+	}
+}
+
 func sanitizePublicMagnetTrackers(raw []string) []string {
 	if len(raw) == 0 {
 		return nil
@@ -223,6 +252,7 @@ type Adapter struct {
 	dhtmsMetrics    *dhtms.Metrics
 	leanStore       *leanmode.Store
 	magnetTrackers  []string
+	seedDemand      SeedDemandRecorder
 	// now is injected for deterministic staleness tests; production
 	// callers use the zero value, which falls back to time.Now.
 	now func() time.Time
@@ -256,6 +286,7 @@ func (a Adapter) Search(ctx context.Context, req torznab.SearchRequest) (torznab
 	limit, baseOffset := requestPagination(req)
 	if a.canServeFromDHTMS(req) {
 		if res, ok := a.trySearchDHTMS(ctx, req, identifiers, limit, baseOffset); ok {
+			a.recordSearchDemand(res.Items)
 			return torrentContentResultToTorznabResult(req, res, a.freshness.AuthoritativeZeroOnly, a.magnetTrackers), nil
 		}
 	}
@@ -363,6 +394,7 @@ func (a Adapter) Search(ctx context.Context, req torznab.SearchRequest) (torznab
 		searchResult.Items = rerankPreservingLinkedFirst(ctx, a.reranker, searchResult.Items, resolveWithUnlinked)
 	}
 
+	a.recordSearchDemand(searchResult.Items)
 	return torrentContentResultToTorznabResult(req, searchResult, a.freshness.AuthoritativeZeroOnly, a.magnetTrackers), nil
 }
 

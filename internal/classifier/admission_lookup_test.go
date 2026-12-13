@@ -123,4 +123,11 @@ func TestAmbiguousTopConfidenceDisambiguation(t *testing.T) {
 		{levDist: 0, penalty: 0, preferLang: true, voteCount: 180, popularity: 25},
 	}
 	require.True(t, ambiguousTop(genuineTie), "two established namesakes must still abstain without year")
+
+	maskedThirdRival := []scoredMatchCandidate{
+		{levDist: 0, penalty: 0, preferLang: true, voteCount: 2400, popularity: 80},
+		{levDist: 0, penalty: 0, preferLang: true, voteCount: 2, popularity: 50},
+		{levDist: 0, penalty: 0, preferLang: true, voteCount: 450, popularity: 20},
+	}
+	require.True(t, ambiguousTop(maskedThirdRival), "an established 3rd rival masked by a high-popularity low-vote 2nd candidate must still abstain")
 }

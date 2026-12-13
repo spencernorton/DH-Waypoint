@@ -4,14 +4,15 @@ use dh_tms_core::{CorePlane, DocExtrasPlane, DocExtrasRow};
 use dh_tms_format::catalog::{ContentRecord, MmapContentCatalog};
 use dh_tms_format::{read_current_manifest, FormatError};
 use dh_tms_grammar::{
-    parse_json_episodes, parse_release_name, resolve_episodes, tokenize_alnum, EpisodeSpec,
-    CT_UNKNOWN, NUM_CONTENT_TYPES,
+    parse_json_episodes, parse_release_name, resolve_episodes, title_hashes_from_str,
+    tokenize_alnum, EpisodeSpec, CT_UNKNOWN, NUM_CONTENT_TYPES,
 };
 use dh_tms_hashdir::{encode_hex, parse_info_hash_hex, HashDir, InfoHash};
 use dh_tms_policy::{PolicyError, PolicyOp, PolicyPlane, PolicyTier, RevokeReason};
 use dh_tms_search::l0::L0Doc;
 use dh_tms_search::{
-    term_hash, CustomSearchPlane, QueryMode, SearchError, MAX_VIDEO_CODEC, MAX_VIDEO_SOURCE,
+    term_hash, CustomSearchPlane, FallbackEntitySpec, QueryMode, SearchError, MAX_VIDEO_CODEC,
+    MAX_VIDEO_SOURCE,
 };
 use dh_tms_swarm::{SwarmError, SwarmPlane, SwarmUpdate};
 use parking_lot::{Mutex, RwLock};
@@ -55,6 +56,7 @@ impl From<PolicyError> for DaemonError {
                 valid_until_ms,
                 pg_lsn,
             },
+            PolicyError::WalRollback { .. } => Self::BadRequest(e.to_string()),
             other => Self::Internal(other.to_string()),
         }
     }
@@ -137,6 +139,7 @@ pub struct HealthResponse {
     pub generation_id: u64,
     pub num_docs: usize,
     pub pg_lsn: u64,
+    pub policy_wal_lsn: u64,
     pub lease_active: bool,
     pub lease_remaining_ms: u64,
     pub l0_count: usize,
@@ -457,6 +460,10 @@ pub struct PolicyRevokeResponse {
 pub struct PolicyLeaseRequest {
     pub pg_lsn: u64,
     pub ttl_ms: u64,
+    #[serde(default)]
+    pub expected_generation_id: Option<u64>,
+    #[serde(default)]
+    pub expected_min_wal_lsn: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1070,6 +1077,19 @@ impl ReadFilters<'_> {
     }
 }
 
+fn parse_pg_lsn_text(raw: &str) -> u64 {
+    let Some((hi_s, lo_s)) = raw.trim().split_once('/') else {
+        return 0;
+    };
+    let Ok(hi) = u64::from_str_radix(hi_s.trim(), 16) else {
+        return 0;
+    };
+    let Ok(lo) = u64::from_str_radix(lo_s.trim(), 16) else {
+        return 0;
+    };
+    (hi << 32) | (lo & 0xFFFF_FFFF)
+}
+
 impl DaemonEngine {
     pub fn open(
         db_root: &Path,
@@ -1079,6 +1099,12 @@ impl DaemonEngine {
     ) -> Result<Self, DaemonError> {
         let (manifest, gen_dir) = read_current_manifest(db_root)?;
         let gid = manifest.generation_id;
+        let manifest_lsn = parse_pg_lsn_text(&manifest.pg_lsn);
+        let effective_initial_lsn = if initial_pg_lsn <= 1 {
+            initial_pg_lsn.max(manifest_lsn)
+        } else {
+            initial_pg_lsn
+        };
         let gen_wal_dir = wal_dir.join(format!("gen-{gid:016x}"));
         std::fs::create_dir_all(&gen_wal_dir).map_err(|e| DaemonError::Internal(e.to_string()))?;
         let now_s = now_epoch_sec();
@@ -1096,12 +1122,13 @@ impl DaemonEngine {
         let core = CorePlane::open(&gen_dir, Some(gid))?;
         let extras = DocExtrasPlane::open_optional(&gen_dir, Some(gid), core.num_docs)?;
         let hash_dir = HashDir::open(&gen_dir, Some(gid))?;
-        let policy = PolicyPlane::open(
+        let policy = PolicyPlane::open_with_base_lsn(
             &gen_dir,
             &gen_wal_dir.join("policy.wal"),
             Some(gid),
             now_s,
-            initial_pg_lsn,
+            manifest_lsn,
+            effective_initial_lsn,
             lease_until,
         )?;
         let swarm = SwarmPlane::open(&gen_wal_dir, &gen_wal_dir.join("swarm.wal"), Some(gid))?;
@@ -1164,6 +1191,7 @@ impl DaemonEngine {
             generation_id: self.generation_id,
             num_docs: self.core.num_docs,
             pg_lsn: self.policy.lease().applied_lsn(),
+            policy_wal_lsn: self.policy.durable_wal_lsn(),
             lease_active: active,
             lease_remaining_ms: rem,
             l0_count: self.search.l0.len(),
@@ -1320,8 +1348,9 @@ impl DaemonEngine {
         source: &str,
         id: &str,
     ) -> Result<Vec<ContentRecord>, DaemonError> {
+        const ALL_CONTENT_TYPES: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
         let probe_cts: &[u8] = if ct == 0 {
-            &[0u8, 1u8, 2u8]
+            &ALL_CONTENT_TYPES
         } else {
             std::slice::from_ref(&ct)
         };
@@ -1708,8 +1737,19 @@ impl DaemonEngine {
         };
         let mut entity_found = !entity_ids.is_empty();
         let mut effective_ct = req.content_type;
-        let mut titles = req.titles;
-        let mut year = req.year;
+        let explicit_titles = req.titles;
+        let mut fallback_entities: Vec<FallbackEntitySpec> = Vec::new();
+        struct ResolvedTitleSig {
+            toks: Vec<String>,
+            strict: u64,
+            family: u64,
+        }
+        struct ResolvedEntityMeta {
+            sigs: Vec<ResolvedTitleSig>,
+            year: u16,
+            content_type: u8,
+        }
+        let mut resolved_meta: Vec<ResolvedEntityMeta> = Vec::new();
         if entity_ids.is_empty() && !req.content_id.is_empty() {
             let src = if req.content_source.is_empty() {
                 "tmdb"
@@ -1719,12 +1759,9 @@ impl DaemonEngine {
             let resolved = self.resolve_entities(effective_ct, src, &req.content_id)?;
             if !resolved.is_empty() {
                 entity_found = true;
-                let collect_titles = !req.linked_only && titles.is_empty();
-                let mut seen_titles = HashSet::new();
+                let collect_titles = !req.linked_only && explicit_titles.is_empty();
                 let mut common_ct: Option<u8> = None;
                 let mut mixed_ct = false;
-                let mut common_year: Option<u16> = None;
-                let mut mixed_year = false;
                 for rec in resolved {
                     entity_ids.push(rec.entity_id);
                     if rec.content_type != 0 {
@@ -1734,21 +1771,55 @@ impl DaemonEngine {
                             _ => {}
                         }
                     }
-                    if rec.year != 0 {
-                        match common_year {
-                            None => common_year = Some(rec.year),
-                            Some(y) if y != rec.year => mixed_year = true,
-                            _ => {}
+                    let mut rec_title_sigs = Vec::with_capacity(2);
+                    if !rec.title.is_empty() {
+                        let (sh, fh) = title_hashes_from_str(&rec.title);
+                        rec_title_sigs.push(ResolvedTitleSig {
+                            toks: tokenize_alnum(&rec.title),
+                            strict: sh,
+                            family: fh,
+                        });
+                    }
+                    if !rec.original_title.is_empty() {
+                        let ot = tokenize_alnum(&rec.original_title);
+                        let (sh, fh) = title_hashes_from_str(&rec.original_title);
+                        if !rec_title_sigs.iter().any(|s| s.toks == ot) {
+                            rec_title_sigs.push(ResolvedTitleSig {
+                                toks: ot,
+                                strict: sh,
+                                family: fh,
+                            });
                         }
                     }
+                    resolved_meta.push(ResolvedEntityMeta {
+                        sigs: rec_title_sigs,
+                        year: rec.year,
+                        content_type: rec.content_type,
+                    });
                     if collect_titles {
-                        if !rec.title.is_empty() && seen_titles.insert(rec.title.clone()) {
-                            titles.push(rec.title);
-                        }
-                        if !rec.original_title.is_empty()
-                            && seen_titles.insert(rec.original_title.clone())
-                        {
-                            titles.push(rec.original_title);
+                        let year_compatible =
+                            req.year == 0 || rec.year == 0 || rec.year.abs_diff(req.year) <= 1;
+                        if year_compatible {
+                            let mut ent_titles = Vec::with_capacity(2);
+                            if !rec.title.is_empty() {
+                                ent_titles.push(rec.title);
+                            }
+                            if !rec.original_title.is_empty()
+                                && !ent_titles.iter().any(|t| t == &rec.original_title)
+                            {
+                                ent_titles.push(rec.original_title);
+                            }
+                            if !ent_titles.is_empty() {
+                                fallback_entities.push(FallbackEntitySpec {
+                                    titles: ent_titles,
+                                    year: if rec.year != 0 { rec.year } else { req.year },
+                                    content_type: if rec.content_type != 0 {
+                                        rec.content_type
+                                    } else {
+                                        effective_ct
+                                    },
+                                });
+                            }
                         }
                     }
                 }
@@ -1757,9 +1828,86 @@ impl DaemonEngine {
                         effective_ct = c;
                     }
                 }
-                if year == 0 && !mixed_year {
-                    if let Some(y) = common_year {
-                        year = y;
+            }
+        }
+        if !req.linked_only && !explicit_titles.is_empty() {
+            if resolved_meta.is_empty() {
+                fallback_entities.push(FallbackEntitySpec {
+                    titles: explicit_titles,
+                    year: req.year,
+                    content_type: effective_ct,
+                });
+            } else {
+                // Pair each explicit title strictly with the matching resolved entity's
+                // (year, content_type) using exact/article-elided/family title signatures
+                // so ambiguous multi-entity IDs never borrow another entity's year,
+                // even when a caller also supplied req.year.
+                let mut distinct_pairs: Vec<(u16, u8)> = Vec::new();
+                for rm in &resolved_meta {
+                    if req.year != 0 && rm.year != 0 && rm.year.abs_diff(req.year) > 1 {
+                        continue;
+                    }
+                    let yr = if rm.year != 0 { rm.year } else { req.year };
+                    let pair = (
+                        yr,
+                        if rm.content_type != 0 {
+                            rm.content_type
+                        } else {
+                            effective_ct
+                        },
+                    );
+                    if !distinct_pairs.contains(&pair) {
+                        distinct_pairs.push(pair);
+                    }
+                }
+                for title in explicit_titles {
+                    let toks = tokenize_alnum(&title);
+                    let (sh, fh) = title_hashes_from_str(&title);
+                    let mut matched_any_entity = false;
+                    let mut matched_pairs: Vec<(u16, u8)> = Vec::new();
+                    for rm in &resolved_meta {
+                        let matches_ent = rm.sigs.iter().any(|sig| {
+                            (!toks.is_empty() && sig.toks == toks)
+                                || (sh != 0 && sh == sig.strict)
+                                || (fh != 0 && toks.len() >= 2 && fh == sig.family)
+                        });
+                        if matches_ent {
+                            matched_any_entity = true;
+                            if req.year != 0 && rm.year != 0 && rm.year.abs_diff(req.year) > 1 {
+                                continue;
+                            }
+                            let yr = if rm.year != 0 { rm.year } else { req.year };
+                            let pair = (
+                                yr,
+                                if rm.content_type != 0 {
+                                    rm.content_type
+                                } else {
+                                    effective_ct
+                                },
+                            );
+                            if !matched_pairs.contains(&pair) {
+                                matched_pairs.push(pair);
+                            }
+                        }
+                    }
+                    let pairs = if matched_any_entity {
+                        // Matched a specific resolved entity by title: honor ONLY its
+                        // year-compatible pairs (empty if req.year contradicted it).
+                        matched_pairs
+                    } else if distinct_pairs.len() == 1 {
+                        distinct_pairs.clone()
+                    } else {
+                        // Multiple resolved entities have different (year, type) pairs
+                        // and this explicit title matches none of them — abstain rather
+                        // than cross-pairing it with an unrelated entity's year.
+                        Vec::new()
+                    };
+                    for (yr, ct) in pairs {
+                        fallback_entities.push(FallbackEntitySpec {
+                            titles: vec![title.clone()],
+                            year: yr,
+                            content_type: ct,
+                        });
                     }
                 }
             }
@@ -1774,9 +1922,12 @@ impl DaemonEngine {
         };
         let (linked_ids, unlinked_ids) = self.search.lookup_entities_with_fallback_filtered(
             &entity_ids,
-            if req.linked_only { &[] } else { &titles },
+            if req.linked_only {
+                &[]
+            } else {
+                &fallback_entities
+            },
             effective_ct,
-            year,
             season_ep,
             doc_pred,
             &self.policy,
@@ -2021,6 +2172,25 @@ impl DaemonEngine {
             self.policy.lease().expire_now_at(req.pg_lsn);
             0
         } else {
+            if let Some(expected_gen) = req.expected_generation_id {
+                if self.generation_id != expected_gen {
+                    self.policy.lease().expire_now();
+                    return Err(DaemonError::BadRequest(format!(
+                        "generation mismatch on lease renewal: actual {} != expected {}",
+                        self.generation_id, expected_gen
+                    )));
+                }
+            }
+            if let Some(min_wal_lsn) = req.expected_min_wal_lsn {
+                let actual_wal = self.policy.durable_wal_lsn();
+                if actual_wal < min_wal_lsn {
+                    self.policy.lease().expire_now();
+                    return Err(DaemonError::BadRequest(format!(
+                        "policy WAL rollback on lease renewal: actual {} < expected_min {}",
+                        actual_wal, min_wal_lsn
+                    )));
+                }
+            }
             let u = now_epoch_ms().saturating_add(req.ttl_ms);
             if !self.policy.lease().renew(req.pg_lsn, u) {
                 return Err(DaemonError::BadRequest(format!(
@@ -2379,6 +2549,10 @@ impl DaemonEngine {
         struct Req {
             ops: Vec<OpItem>,
             pg_lsn: u64,
+            #[serde(default)]
+            expected_generation_id: Option<u64>,
+            #[serde(default)]
+            expected_min_wal_lsn: Option<u64>,
             #[serde(default = "default_true")]
             sync: bool,
             #[serde(default = "default_true")]
@@ -2388,6 +2562,14 @@ impl DaemonEngine {
         }
         let req: Req = serde_json::from_slice(body)
             .map_err(|e| DaemonError::BadRequest(format!("invalid json: {e}")))?;
+        if let Some(expected_gen) = req.expected_generation_id {
+            if self.generation_id != expected_gen {
+                return Err(DaemonError::BadRequest(format!(
+                    "generation mismatch on policy batch: actual {} != expected {}",
+                    self.generation_id, expected_gen
+                )));
+            }
+        }
         let mut ops = Vec::with_capacity(req.ops.len());
         for it in req.ops {
             let doc_id = self.resolve_doc_id(it.doc_id, it.info_hash.as_deref())?;
@@ -2418,8 +2600,14 @@ impl DaemonEngine {
         }
         let now_s = self.effective_now_sec(req.now_epoch);
         let applied = ops.len();
-        self.policy
-            .apply_batch(&ops, req.pg_lsn, req.sync, req.rebuild_snapshot, now_s)?;
+        self.policy.apply_batch_checked(
+            &ops,
+            req.pg_lsn,
+            req.expected_min_wal_lsn,
+            req.sync,
+            req.rebuild_snapshot,
+            now_s,
+        )?;
         Ok(serde_json::json!({ "ok": true, "applied": applied, "pg_lsn": req.pg_lsn }))
     }
 }
@@ -2459,7 +2647,7 @@ pub struct EngineHost {
     db_root: PathBuf,
     wal_dir: PathBuf,
     allow_clock_override: bool,
-    swap_mu: Mutex<()>,
+    swap_mu: Mutex<HashMap<u64, u64>>,
 }
 
 impl EngineHost {
@@ -2481,23 +2669,33 @@ impl EngineHost {
             eng.policy.lease().expire_now();
         }
         eng.allow_clock_override = allow_clock_override;
+        let init_gid = eng.generation_id;
+        let init_wal_lsn = eng.policy.durable_wal_lsn();
+        let mut high_water = HashMap::new();
+        if init_gid != 0 {
+            high_water.insert(init_gid, init_wal_lsn);
+        }
         Ok(Self {
             engine: ArcSwap::from_pointee(eng),
             db_root: db_root.to_path_buf(),
             wal_dir: wal_dir.to_path_buf(),
             allow_clock_override,
-            swap_mu: Mutex::new(()),
+            swap_mu: Mutex::new(high_water),
         })
     }
 
     pub fn from_engine(engine: DaemonEngine, db_root: PathBuf, wal_dir: PathBuf) -> Self {
         let allow_clock_override = engine.allow_clock_override;
+        let mut high_water = HashMap::new();
+        if engine.generation_id != 0 {
+            high_water.insert(engine.generation_id, engine.policy.durable_wal_lsn());
+        }
         Self {
             engine: ArcSwap::from_pointee(engine),
             db_root,
             wal_dir,
             allow_clock_override,
-            swap_mu: Mutex::new(()),
+            swap_mu: Mutex::new(high_water),
         }
     }
 
@@ -2510,7 +2708,7 @@ impl EngineHost {
         &self,
         reader: R,
     ) -> Result<BuildGenerationResponse, DaemonError> {
-        let _guard = self.swap_mu.lock();
+        let mut high_water = self.swap_mu.lock();
         let cur = self.engine.load();
         let next_gid = cur.generation_id.saturating_add(1).max(1);
         let outcome = build_generation_from_ndjson(reader, &self.db_root, next_gid)?;
@@ -2527,23 +2725,59 @@ impl EngineHost {
             num_docs: next_eng.core.num_docs,
             pg_lsn: outcome.pg_lsn,
         };
+        high_water.insert(next_eng.generation_id, next_eng.policy.durable_wal_lsn());
+        // Freeze the retiring policy plane right before swapping so no concurrent
+        // policy batch can acknowledge on the old engine after swap.
+        let _ = cur.policy.freeze_for_reload();
         self.engine.store(Arc::new(next_eng));
         prune_old_wal_dirs(&self.wal_dir, resp.generation_id);
         Ok(resp)
     }
 
     pub fn reload(&self, req: ReloadRequest) -> Result<ReloadResponse, DaemonError> {
-        let _guard = self.swap_mu.lock();
+        let mut high_water = self.swap_mu.lock();
         let cur = self.engine.load();
+        // Freeze policy writes on the retiring engine BEFORE reopening from disk
+        // so no concurrent policy batch can acknowledge on the old engine and be
+        // dropped by the swap.
+        let cur_max_lsn = cur.policy.freeze_for_reload();
+        if cur.generation_id != 0 {
+            let entry = high_water.entry(cur.generation_id).or_insert(0);
+            *entry = (*entry).max(cur_max_lsn);
+        }
         let pg_lsn = req
             .pg_lsn
             .unwrap_or_else(|| cur.policy.lease().applied_lsn());
-        let mut next_eng = DaemonEngine::open(
+        let mut next_eng = match DaemonEngine::open(
             &self.db_root,
             &self.wal_dir,
             pg_lsn,
             req.lease_ttl_ms.max(1_000),
-        )?;
+        ) {
+            Ok(e) => e,
+            Err(e) => {
+                cur.policy.unfreeze_after_failed_reload();
+                return Err(e);
+            }
+        };
+        let high_lsn = high_water
+            .get(&next_eng.generation_id)
+            .copied()
+            .unwrap_or(0);
+        let next_wal_lsn = next_eng.policy.durable_wal_lsn();
+        if next_eng.generation_id != 0 && next_wal_lsn < high_lsn {
+            // Reloading a generation whose WAL regressed below its historical
+            // high-water mark (including repeated reloads after truncation)
+            // permanently poisons AND freezes this generation so neither policy
+            // writes nor lease renewals nor further reloads can reopen reads
+            // until a fresh generation is built and swapped.
+            high_water.insert(next_eng.generation_id, u64::MAX);
+            next_eng.policy.lease().poison_rollback();
+            let _ = next_eng.policy.freeze_for_reload();
+        } else if next_eng.generation_id != 0 {
+            let entry = high_water.entry(next_eng.generation_id).or_insert(0);
+            *entry = (*entry).max(next_wal_lsn);
+        }
         next_eng.allow_clock_override = self.allow_clock_override;
         let resp = ReloadResponse {
             ok: true,

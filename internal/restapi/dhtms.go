@@ -370,6 +370,7 @@ func (a *API) tryHandleV1SearchDHTMS(c *gin.Context) bool {
 	for _, tc := range page {
 		items = append(items, toItem(tc))
 	}
+	a.recordSearchDemandTC(page)
 
 	orderName := "published_at"
 	if qStr != "" {

@@ -238,7 +238,7 @@ func (l localSearch) contentCandidates(
 			}
 			seen[ref] = struct{}{}
 			items = append(items, item)
-			if passIdx == 0 && !year.IsNil() && item.Content.ReleaseYear == year && normQuery != "" {
+			if passIdx == 0 && ct != model.ContentTypeTvShow && !year.IsNil() && item.Content.ReleaseYear == year && normQuery != "" {
 				for _, candTitle := range contentMatchCandidates(item, l.altTitleMatch) {
 					if normalizeTitleForMatch(foldTitlePunct(candTitle)) == normQuery {
 						exactYearHit = true
@@ -247,9 +247,10 @@ func (l localSearch) contentCandidates(
 				}
 			}
 		}
-		// Fast-path: when the exact quoted phrase + exact release year already
-		// yielded a normalized exact-title hit, skip the broader fallback FTS
-		// passes to cut PostgreSQL lookup latency on common titles.
+		// Fast-path for movies: when the exact quoted phrase + exact release
+		// year already yielded a normalized exact-title hit, skip broader FTS
+		// passes. TV keeps the full search so episode-feasibility filtering can
+		// disambiguate reboots from older multi-season series.
 		if exactYearHit {
 			break
 		}

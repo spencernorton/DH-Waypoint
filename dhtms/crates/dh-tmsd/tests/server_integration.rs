@@ -1056,7 +1056,7 @@ fn ambiguous_alt_id_lookup_returns_all_verified_entities_and_dedups() {
 
     let ndjson = format!(
         concat!(
-            "{{\"kind\":\"header\",\"pg_lsn\":10,\"lease_ttl_ms\":60000,\"pg_lsn_text\":\"0/10\"}}\n",
+            "{{\"kind\":\"header\",\"pg_lsn\":16,\"lease_ttl_ms\":60000,\"pg_lsn_text\":\"0/10\"}}\n",
             "{{\"kind\":\"catalog\",\"entity_id\":1,\"content_type\":2,\"source\":\"tmdb\",\"id\":\"1001\",\"title\":\"Shared Show Alpha\",\"year\":2022,\"alt_identifiers\":[[\"imdb\",\"tt9000001\"],[\"tvdb\",\"550001\"]]}}\n",
             "{{\"kind\":\"catalog\",\"entity_id\":2,\"content_type\":2,\"source\":\"tmdb\",\"id\":\"1002\",\"title\":\"Shared Show Beta\",\"year\":2022,\"alt_identifiers\":[[\"imdb\",\"tt9000001\"],[\"tvdb\",\"550001\"]]}}\n",
             "{{\"kind\":\"catalog\",\"entity_id\":3,\"content_type\":1,\"source\":\"tmdb\",\"id\":\"2001\",\"title\":\"Shared Movie\",\"year\":2022,\"alt_identifiers\":[[\"imdb\",\"tt9000001\"]]}}\n",
@@ -1212,5 +1212,284 @@ fn ambiguous_alt_id_lookup_returns_all_verified_entities_and_dedups() {
         .collect();
     assert_eq!(all_hashes, vec![h_l0, h_b1, h_b2, h_a1]);
 
+    // Type-agnostic lookup (content_type=0) must also resolve non-movie/TV types (e.g. music ct=3)
+    // and mixed-year ambiguous movies must preserve matched years on unlinked fallback.
+    let base2 = std::env::temp_dir().join(format!(
+        "dh_tmsd_ct_mixed_year_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base2);
+    let db2 = base2.join("db");
+    let wal2 = base2.join("wal");
+    std::fs::create_dir_all(&db2).unwrap();
+    std::fs::create_dir_all(&wal2).unwrap();
+
+    let h_music = "2222222222222222222222222222222222222201";
+    let h_unlinked_ok = "2222222222222222222222222222222222222202";
+    let h_unlinked_wrong_yr = "2222222222222222222222222222222222222203";
+    let h_unlinked_cross_pair = "2222222222222222222222222222222222222204";
+    let h_unlinked_yearless_meta_wrong = "2222222222222222222222222222222222222205";
+    let ndjson2 = format!(
+        concat!(
+            "{{\"kind\":\"header\",\"pg_lsn\":16,\"lease_ttl_ms\":60000,\"pg_lsn_text\":\"0/10\"}}\n",
+            "{{\"kind\":\"catalog\",\"entity_id\":1,\"content_type\":3,\"source\":\"musicbrainz\",\"id\":\"mb-1\",\"title\":\"Synth Album\",\"year\":2021,\"alt_identifiers\":[[\"discogs\",\"dg-99\"]]}}\n",
+            "{{\"kind\":\"catalog\",\"entity_id\":2,\"content_type\":1,\"source\":\"tmdb\",\"id\":\"501\",\"title\":\"Alpha Echo\",\"year\":1995,\"alt_identifiers\":[[\"imdb\",\"tt8880001\"]]}}\n",
+            "{{\"kind\":\"catalog\",\"entity_id\":3,\"content_type\":1,\"source\":\"tmdb\",\"id\":\"502\",\"title\":\"Beta Horizon\",\"year\":2024,\"alt_identifiers\":[[\"imdb\",\"tt8880001\"]]}}\n",
+            "{{\"kind\":\"doc\",\"info_hash_v1\":\"{h_music}\",\"name\":\"Synth.Album.2021.FLAC\",\"content_type\":3,\"entity_id\":1,\"year\":2021,\"published_epoch\":1700000100,\"created_epoch\":1700000100,\"pub_approved\":true}}\n",
+            "{{\"kind\":\"doc\",\"info_hash_v1\":\"{h_unlinked_ok}\",\"name\":\"Beta.Horizon.2024.1080p.WEB-DL\",\"content_type\":1,\"entity_id\":0,\"year\":2024,\"published_epoch\":1700000200,\"created_epoch\":1700000200,\"pub_approved\":true}}\n",
+            "{{\"kind\":\"doc\",\"info_hash_v1\":\"{h_unlinked_wrong_yr}\",\"name\":\"Beta.Horizon.2010.1080p.BluRay\",\"content_type\":1,\"entity_id\":0,\"year\":2010,\"published_epoch\":1700000300,\"created_epoch\":1700000300,\"pub_approved\":true}}\n",
+            "{{\"kind\":\"doc\",\"info_hash_v1\":\"{h_unlinked_cross_pair}\",\"name\":\"Alpha.Echo.2024.1080p.WEB-DL\",\"content_type\":1,\"entity_id\":0,\"year\":2024,\"published_epoch\":1700000400,\"created_epoch\":1700000400,\"pub_approved\":true}}\n",
+            "{{\"kind\":\"doc\",\"info_hash_v1\":\"{h_unlinked_yearless_meta_wrong}\",\"name\":\"Alpha.Echo.1080p.WEB-DL\",\"content_type\":1,\"entity_id\":0,\"year\":2024,\"published_epoch\":1700000500,\"created_epoch\":1700000500,\"pub_approved\":true}}\n"
+        ),
+        h_music = h_music,
+        h_unlinked_ok = h_unlinked_ok,
+        h_unlinked_wrong_yr = h_unlinked_wrong_yr,
+        h_unlinked_cross_pair = h_unlinked_cross_pair,
+        h_unlinked_yearless_meta_wrong = h_unlinked_yearless_meta_wrong,
+    );
+    let host2 = EngineHost::open_or_init(&db2, &wal2, 1, 60_000, false).unwrap();
+    host2.build_and_swap(std::io::Cursor::new(ndjson2)).unwrap();
+    let eng2 = host2.load();
+
+    let music_lu = eng2
+        .handle_lookup(LookupRequest {
+            linked_only: true,
+            entity_id: 0,
+            content_type: 0,
+            content_source: "discogs".into(),
+            content_id: "dg-99".into(),
+            titles: Vec::new(),
+            year: 0,
+            season: None,
+            episode: None,
+            tier: "pub".into(),
+            limit: 10,
+            include_files: false,
+            require_v1: true,
+            now_epoch: None,
+        })
+        .unwrap();
+    assert!(music_lu.entity_found);
+    assert_eq!(music_lu.linked.len(), 1);
+    assert_eq!(music_lu.linked[0].info_hash_v1.as_deref(), Some(h_music));
+
+    let mixed_yr_lu = eng2
+        .handle_lookup(LookupRequest {
+            linked_only: false,
+            entity_id: 0,
+            content_type: 1,
+            content_source: "imdb".into(),
+            content_id: "tt8880001".into(),
+            titles: Vec::new(),
+            year: 0,
+            season: None,
+            episode: None,
+            tier: "pub".into(),
+            limit: 10,
+            include_files: false,
+            require_v1: true,
+            now_epoch: None,
+        })
+        .unwrap();
+    let unlinked_hashes: Vec<&str> = mixed_yr_lu
+        .unlinked
+        .iter()
+        .filter_map(|h| h.info_hash_v1.as_deref())
+        .collect();
+    assert_eq!(
+        unlinked_hashes,
+        vec![h_unlinked_ok],
+        "mixed-year ambiguous ID must keep per-entity year guards and reject cross-paired and yearless-meta-mismatch docs"
+    );
+
+    // Explicit caller title with article prefix ("The Alpha Echo") and year=0 OR contradicting year=2024
+    // against an AMBIGUOUS multi-year IMDb ID must pair strictly with Alpha Echo's resolved year (1995).
+    for (explicit_t, req_yr) in [
+        ("Alpha Echo", 0u16),
+        ("The Alpha Echo", 0u16),
+        ("Alpha Echo", 2024u16),
+    ] {
+        let explicit_title_lu = eng2
+            .handle_lookup(LookupRequest {
+                linked_only: false,
+                entity_id: 0,
+                content_type: 1,
+                content_source: "imdb".into(),
+                content_id: "tt8880001".into(),
+                titles: vec![explicit_t.into()],
+                year: req_yr,
+                season: None,
+                episode: None,
+                tier: "pub".into(),
+                limit: 10,
+                include_files: false,
+                require_v1: true,
+                now_epoch: None,
+            })
+            .unwrap();
+        assert!(
+            explicit_title_lu.unlinked.is_empty(),
+            "explicit title {explicit_t:?} (year={req_yr}) on ambiguous ID must pair strictly with 1995 and reject 2024 remakes"
+        );
+    }
+
+    // Requesting year=2024 without explicit titles on ambiguous tt8880001 (Alpha Echo 1995 + Beta Horizon 2024)
+    // must NOT overwrite Alpha Echo's 1995 year and admit Alpha.Echo.2024.
+    let yr2024_lu = eng2
+        .handle_lookup(LookupRequest {
+            linked_only: false,
+            entity_id: 0,
+            content_type: 1,
+            content_source: "imdb".into(),
+            content_id: "tt8880001".into(),
+            titles: Vec::new(),
+            year: 2024,
+            season: None,
+            episode: None,
+            tier: "pub".into(),
+            limit: 10,
+            include_files: false,
+            require_v1: true,
+            now_epoch: None,
+        })
+        .unwrap();
+    let yr2024_hashes: Vec<&str> = yr2024_lu
+        .unlinked
+        .iter()
+        .filter_map(|h| h.info_hash_v1.as_deref())
+        .collect();
+    assert_eq!(
+        yr2024_hashes,
+        vec![h_unlinked_ok],
+        "requesting year=2024 must not overwrite Alpha Echo (1995) to admit Alpha.Echo.2024"
+    );
+
+    // Verify policy_wal_lsn advances only on synced policy_batch, NEVER on unsynced batches,
+    // lease expiry, or /v1/reload after WAL truncation; and expected_min_wal_lsn / expected_generation_id fail closed.
+    let before_health = eng2.health();
+    assert_eq!(before_health.policy_wal_lsn, 16); // manifest pg_lsn_text "0/10" = 16
+    eng2.handle_policy_lease(dh_tmsd::engine::PolicyLeaseRequest {
+        pg_lsn: 500,
+        ttl_ms: 0,
+        expected_generation_id: None,
+        expected_min_wal_lsn: None,
+    })
+    .unwrap();
+    let after_expire = eng2.health();
+    assert_eq!(after_expire.pg_lsn, 500);
+    assert_eq!(
+        after_expire.policy_wal_lsn, 16,
+        "expire_now_at/lease must NEVER inflate durable policy_wal_lsn"
+    );
+    // Lease renewal with expected_min_wal_lsn > actual WAL LSN MUST reject atomically and stay expired.
+    let lease_rollback_err = eng2.handle_policy_lease(dh_tmsd::engine::PolicyLeaseRequest {
+        pg_lsn: 600,
+        ttl_ms: 60_000,
+        expected_generation_id: Some(after_expire.generation_id),
+        expected_min_wal_lsn: Some(250),
+    });
+    assert!(
+        lease_rollback_err.is_err(),
+        "lease renewal with regressed policy_wal_lsn must fail closed atomically"
+    );
+    assert!(!eng2.health().lease_active);
+    // Empty policy_batch with failing expected_min_wal_lsn must ALSO reject fail-closed.
+    let empty_batch_mismatch = eng2.handle_policy_batch(
+        br#"{"ops":[],"pg_lsn":300,"expected_min_wal_lsn":250,"sync":true,"rebuild_snapshot":true}"#,
+    );
+    assert!(
+        empty_batch_mismatch.is_err(),
+        "empty policy_batch must still enforce expected_min_wal_lsn precondition"
+    );
+    // Unsynced batch (sync:false) must NOT advance durable policy_wal_lsn.
+    eng2.handle_policy_batch(
+        br#"{"ops":[{"op":"revoke","doc_id":0,"reason":"adult"}],"pg_lsn":200,"sync":false,"rebuild_snapshot":true}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        eng2.health().policy_wal_lsn,
+        16,
+        "unsynced policy_batch must not advance durable policy_wal_lsn"
+    );
+    // Precondition mismatch (expected_min_wal_lsn > actual) MUST reject without advancing WAL.
+    let mismatch_err = eng2.handle_policy_batch(
+        br#"{"ops":[{"op":"revoke","doc_id":0,"reason":"adult"}],"pg_lsn":300,"expected_min_wal_lsn":250,"sync":true,"rebuild_snapshot":true}"#,
+    );
+    assert!(
+        mismatch_err.is_err(),
+        "expected_min_wal_lsn above actual WAL LSN must be rejected to prevent masking WAL rollback"
+    );
+    assert_eq!(eng2.health().policy_wal_lsn, 16);
+    eng2.handle_policy_batch(
+        br#"{"ops":[{"op":"revoke","doc_id":0,"reason":"adult"}],"pg_lsn":250,"expected_min_wal_lsn":16,"sync":true,"rebuild_snapshot":true}"#,
+    )
+    .unwrap();
+    let after_batch = eng2.health();
+    assert_eq!(
+        after_batch.policy_wal_lsn, 250,
+        "synced policy_batch must immediately advance policy_wal_lsn even before lease renewal"
+    );
+
+    // Truncating policy.wal and invoking /v1/reload MUST NOT inflate policy_wal_lsn via current lease LSN (500).
+    let gen_id2 = after_batch.generation_id;
+    let wal_file2 = wal2.join(format!("gen-{gen_id2:016x}")).join("policy.wal");
+    std::fs::write(&wal_file2, b"").unwrap();
+    host2
+        .reload(dh_tmsd::engine::ReloadRequest {
+            pg_lsn: None,
+            lease_ttl_ms: 60_000,
+        })
+        .unwrap();
+    let after_reload = host2.load().health();
+    assert_eq!(
+        after_reload.policy_wal_lsn, 16,
+        "/v1/reload after WAL truncation must report surviving manifest/WAL LSN (16), never inflated lease LSN (500)"
+    );
+    assert!(
+        !after_reload.lease_active,
+        "/v1/reload after WAL truncation must keep the governance lease expired fail-closed"
+    );
+    // A SECOND /v1/reload after WAL truncation must ALSO keep the governance lease expired
+    // (remembering the generation's historical high-water WAL LSN).
+    host2
+        .reload(dh_tmsd::engine::ReloadRequest {
+            pg_lsn: None,
+            lease_ttl_ms: 60_000,
+        })
+        .unwrap();
+    assert!(
+        !host2.load().health().lease_active,
+        "repeated /v1/reload after WAL truncation must keep governance lease expired fail-closed"
+    );
+    // Even an UNGUARDED lease renewal with higher pg_lsn MUST be rejected on a WAL-rollback-poisoned generation.
+    let unguarded_revive = host2
+        .load()
+        .handle_policy_lease(dh_tmsd::engine::PolicyLeaseRequest {
+            pg_lsn: 700,
+            ttl_ms: 60_000,
+            expected_generation_id: None,
+            expected_min_wal_lsn: None,
+        });
+    assert!(
+        unguarded_revive.is_err(),
+        "rollback-poisoned generation must reject even unguarded lease renewals until rebuilt"
+    );
+    assert!(!host2.load().health().lease_active);
+    // PolicyBatch with wrong expected_generation_id MUST be rejected before touching docs.
+    let wrong_gen_err = host2.load().handle_policy_batch(
+        br#"{"ops":[{"op":"revoke","doc_id":0,"reason":"adult"}],"pg_lsn":260,"expected_generation_id":999999,"expected_min_wal_lsn":16,"sync":true,"rebuild_snapshot":true}"#,
+    );
+    assert!(
+        wrong_gen_err.is_err(),
+        "policy_batch with wrong expected_generation_id must be rejected"
+    );
+    drop(eng2);
+    drop(host2);
+
+    let _ = std::fs::remove_dir_all(&base2);
     let _ = std::fs::remove_dir_all(&base);
 }

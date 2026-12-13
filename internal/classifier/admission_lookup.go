@@ -122,11 +122,17 @@ func ambiguousTop(scores []scoredMatchCandidate) bool {
 		return false
 	}
 	// Confidence-based disambiguation: an established title with overwhelming
-	// vote volume beats an obscure unvoted namesake (e.g. student short/pilot)
-	// that shares the exact same string.
+	// vote volume beats obscure unvoted namesakes ONLY when every equally
+	// ranked rival (not merely index 1, since popularity sorts ahead of votes)
+	// has negligible vote volume.
 	topVotes := scores[0].voteCount
-	runnerVotes := scores[1].voteCount
-	if topVotes >= 100 && runnerVotes <= 10 && topVotes >= runnerVotes*10 {
+	var maxRivalVotes int64
+	for i := 1; i < len(scores) && sameAdmissionScore(scores[0], scores[i]); i++ {
+		if scores[i].voteCount > maxRivalVotes {
+			maxRivalVotes = scores[i].voteCount
+		}
+	}
+	if topVotes >= 100 && maxRivalVotes <= 10 && topVotes >= maxRivalVotes*10 {
 		return false
 	}
 	return true

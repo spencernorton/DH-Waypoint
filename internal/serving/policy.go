@@ -587,6 +587,10 @@ func (p *Policy) Fingerprint() string {
 	writeField("previous_payload_artifact", p.previousPayloadArtifact)
 	writeField("strong_pattern", p.strongPattern)
 	writeField("media_extensions", strings.Join(p.mediaExtensions, ","))
-	writeBool("name_policy_enabled", p.names != nil && p.names.Enabled())
+	if p.names != nil {
+		writeField("name_policy_fingerprint", p.names.Fingerprint())
+	} else {
+		writeField("name_policy_fingerprint", "nil")
+	}
 	return hex.EncodeToString(h.Sum(nil))
 }

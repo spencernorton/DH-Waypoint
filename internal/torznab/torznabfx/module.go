@@ -10,6 +10,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/evidence/priors"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/leanmode"
+	"github.com/spencernorton/DH-Waypoint/internal/seeds"
 	"github.com/spencernorton/DH-Waypoint/internal/serving"
 	"github.com/spencernorton/DH-Waypoint/internal/torznab"
 	"github.com/spencernorton/DH-Waypoint/internal/torznab/adapter"
@@ -36,6 +37,7 @@ type torznabClientDeps struct {
 	ServingPolicy   *serving.Policy `optional:"true"`
 	DHTMSMetrics    *dhtms.Metrics  `optional:"true"`
 	LeanStore       *leanmode.Store `optional:"true"`
+	SeedRunner      *seeds.Runner   `optional:"true"`
 }
 
 func New() fx.Option {
@@ -62,7 +64,7 @@ func New() fx.Option {
 							deps.PriorsMetrics,
 						)
 					}
-					return adapter.NewWithFiltersAndRanker(
+					ad := adapter.NewWithFiltersAndRanker(
 						s,
 						deps.LivenessStore,
 						deps.EvidenceConfig.Liveness.Enabled,
@@ -80,7 +82,11 @@ func New() fx.Option {
 						deps.LeanStore,
 					).WithMagnetTrackers(
 						deps.TorznabConfig.MagnetTrackers,
-					), nil
+					)
+					if deps.SeedRunner != nil {
+						ad = ad.WithSeedDemand(deps.SeedRunner)
+					}
+					return ad, nil
 				})
 			},
 			httpserver.NewMetrics,

@@ -178,3 +178,71 @@ func TestRestAPIDirectServeAndFailClosedPGFallback(t *testing.T) {
 	require.True(t, lastSubReq.HashOrder)
 	require.Equal(t, afterHash, lastSubReq.AfterInfoHash)
 }
+
+type spyRestDemand struct {
+	recorded [][]byte
+}
+
+func (s *spyRestDemand) RecordSearchDemand(hashes [][]byte) {
+	for _, h := range hashes {
+		s.recorded = append(s.recorded, append([]byte(nil), h...))
+	}
+}
+
+func TestRestAPISearchRecordsSeedDemand(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	tmsHash := strings.Repeat("a7", 20)
+	pgHash := strings.Repeat("b8", 20)
+	nowEpoch := uint32(time.Now().Unix())
+	var failTMS atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if failTMS.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"lease_expired"}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(dhtms.SearchResponse{
+			Docs: []dhtms.DocHit{{
+				DocID: 1, InfoHashV1: tmsHash, Name: "Demand.Rest.Movie.2026.1080p",
+				SizeBytes: 2_000_000_000, ContentType: 1, PublishedEpoch: nowEpoch, CreatedEpoch: nowEpoch,
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	cli, err := dhtms.NewClient(dhtms.Config{Mode: dhtms.ReadModeServe, Endpoint: srv.URL, Timeout: 2 * time.Second})
+	require.NoError(t, err)
+	defer cli.Close()
+
+	pgIH, err := protocol.ParseInfoHash(pgHash)
+	require.NoError(t, err)
+	spy := &spyServingSearch{
+		v1Items: []search.TorrentContentResultItem{{
+			TorrentContent: model.TorrentContent{
+				InfoHash:    pgIH,
+				PublishedAt: time.Now().UTC(),
+				Torrent:     model.Torrent{InfoHash: pgIH, Name: "PG.Demand.Rest.2026"},
+			},
+		}},
+	}
+	demand := &spyRestDemand{}
+	api := New(lazy.New(func() (search.ServingSearch, error) { return spy, nil }), nil).
+		WithDHTMS(cli, nil, dhtms.NewMetrics(), nil).
+		WithSeedDemand(demand)
+	engine := gin.New()
+	require.NoError(t, api.Apply(engine))
+
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/search?q=demand", nil))
+	require.Equal(t, 200, rec.Code)
+	require.Len(t, demand.recorded, 1, "DH-TMS REST search must record returned v1 hash into seed demand")
+
+	failTMS.Store(true)
+	rec2 := httptest.NewRecorder()
+	engine.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/v1/search?q=demand", nil))
+	require.Equal(t, 200, rec2.Code)
+	require.Len(t, demand.recorded, 2, "PG fallback REST search must record returned v1 hash into seed demand")
+	require.Equal(t, pgIH.Bytes(), demand.recorded[1])
+}

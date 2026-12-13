@@ -30,9 +30,10 @@ type Metrics struct {
 	trackerScrapes *dualemit.CounterVec // tracker, result: ok | error
 
 	// Standing coverage gauges (set each cycle from a count query).
-	ledgerRows   *dualemit.Gauge
-	trackerKnown *dualemit.Gauge
-	positiveRows *dualemit.Gauge
+	ledgerRows      *dualemit.Gauge
+	trackerKnown    *dualemit.Gauge
+	positiveRows    *dualemit.Gauge
+	batchConfidence *dualemit.Gauge
 }
 
 func NewMetrics() *Metrics {
@@ -76,6 +77,7 @@ func NewMetrics() *Metrics {
 		ledgerRows:       g("ledger_rows", "Total rows in the tracker-seeds ledger (hashes checked at least once)."),
 		trackerKnown:     g("tracker_known_rows", "Ledger rows a tracker knows about (positive or known-zero)."),
 		positiveRows:     g("positive_rows", "Ledger rows currently carrying a positive (live) tracker count."),
+		batchConfidence:  g("batch_confidence", "Mean observation confidence score [0..1] of the most recent seeds refresh cycle."),
 	}
 }
 
@@ -85,6 +87,6 @@ func (m *Metrics) Collectors() []prometheus.Collector {
 		m.hashesSelected, m.positiveTotal, m.seededTotal, m.leecherOnlyTotal, m.knownZeroTotal, m.unknownTotal,
 		m.wavesPersisted, m.sourcesUpserted, m.sourcesCleared, m.denormSynced, m.trackerScrapes,
 		m.livenessRevived, m.livenessSuspect,
-		m.ledgerRows, m.trackerKnown, m.positiveRows,
+		m.ledgerRows, m.trackerKnown, m.positiveRows, m.batchConfidence,
 	}
 }

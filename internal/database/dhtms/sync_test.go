@@ -134,14 +134,15 @@ type fakeOutboxEntry struct {
 }
 
 type fakeSyncDB struct {
-	mu             sync.Mutex
-	lsnCounter     uint64
-	registrySig    string
-	catalog        []fakeCatalogEntry
-	torrents       []fakeTorrentEntry
-	outbox         []fakeOutboxEntry
-	kv             map[string]string
-	revokeCheckErr error
+	mu                sync.Mutex
+	lsnCounter        uint64
+	registrySig       string
+	catalog           []fakeCatalogEntry
+	torrents          []fakeTorrentEntry
+	outbox            []fakeOutboxEntry
+	kv                map[string]string
+	revokeCheckErr    error
+	checkpointExecErr error
 }
 
 func newFakeSyncDB() *fakeSyncDB {
@@ -351,6 +352,9 @@ func (db *fakeSyncDB) Exec(_ context.Context, sql string, args ...any) (pgconn.C
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if strings.Contains(sql, "INSERT INTO key_values") && len(args) == 2 {
+		if db.checkpointExecErr != nil {
+			return pgconn.NewCommandTag(""), db.checkpointExecErr
+		}
 		if db.kv == nil {
 			db.kv = make(map[string]string)
 		}

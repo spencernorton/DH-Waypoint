@@ -84,6 +84,11 @@ pub enum PolicyError {
         expected: u64,
         actual: u64,
     },
+    WalRollback {
+        expected_min_lsn: u64,
+        actual_wal_lsn: u64,
+    },
+    EngineReloading,
     CorruptWal(String),
 }
 
@@ -102,6 +107,14 @@ impl fmt::Display for PolicyError {
             Self::WalGenerationMismatch { expected, actual } => {
                 write!(f, "policy WAL generation mismatch: expected {expected}, got {actual}")
             }
+            Self::WalRollback {
+                expected_min_lsn,
+                actual_wal_lsn,
+            } => write!(
+                f,
+                "policy WAL LSN rollback detected: actual {actual_wal_lsn} < expected_min {expected_min_lsn}"
+            ),
+            Self::EngineReloading => write!(f, "policy plane frozen for reload"),
             Self::CorruptWal(msg) => write!(f, "corrupt policy WAL: {msg}"),
         }
     }
@@ -141,10 +154,11 @@ impl GovernanceLease {
     }
 
     /// Renew lease atomically after confirming PG governance heartbeat / CDC LSN progress.
-    /// Returns `false` if `pg_lsn` is behind the monotonic expiry fence.
+    /// Returns `false` if `pg_lsn` is behind the monotonic expiry fence or if
+    /// this generation has been permanently poisoned due to a WAL rollback.
     pub fn renew(&self, pg_lsn: u64, new_valid_until_ms: u64) -> bool {
         let min_lsn = self.fence_mu.lock();
-        if pg_lsn < *min_lsn {
+        if *min_lsn == u64::MAX || pg_lsn < *min_lsn {
             return false;
         }
         self.applied_pg_lsn.fetch_max(pg_lsn, Ordering::AcqRel);
@@ -154,6 +168,16 @@ impl GovernanceLease {
                 .store(new_valid_until_ms, Ordering::Release);
         }
         true
+    }
+
+    /// Permanently poison this generation's governance lease after detecting a
+    /// policy WAL rollback so no subsequent renewal (even unguarded) can reopen
+    /// reads until a fresh generation is built and swapped.
+    pub fn poison_rollback(&self) {
+        let mut min_lsn = self.fence_mu.lock();
+        *min_lsn = u64::MAX;
+        self.lease_epoch.fetch_add(1, Ordering::AcqRel);
+        self.valid_until_ms.store(0, Ordering::Release);
     }
 
     /// Immediately expire lease and advance the monotonic fence so older LSNs cannot revive it.
@@ -400,6 +424,8 @@ struct WriterState {
     state: PolicyState,
     wal_file: File,
     next_seq: u64,
+    max_written_lsn: u64,
+    frozen: bool,
     pending_snapshot_dirty: bool,
 }
 
@@ -452,6 +478,7 @@ pub struct PolicyPlane {
     payload_exp: Arc<Vec<AtomicU32>>,
     snapshot: ArcSwap<PolicySnapshot>,
     epoch: AtomicU64,
+    durable_wal_lsn: AtomicU64,
     lease: GovernanceLease,
     writer: Mutex<WriterState>,
     wal_path: PathBuf,
@@ -466,6 +493,30 @@ impl PolicyPlane {
         initial_pg_lsn: u64,
         initial_lease_until_ms: u64,
     ) -> Result<Self, PolicyError> {
+        Self::open_with_base_lsn(
+            gen_dir,
+            wal_path,
+            expected_gen,
+            now_epoch_sec,
+            initial_pg_lsn,
+            initial_pg_lsn,
+            initial_lease_until_ms,
+        )
+    }
+
+    /// Opens the PolicyPlane separating the generation's durable base manifest
+    /// LSN (`base_manifest_lsn`) from the transient lease LSN (`initial_pg_lsn`),
+    /// so operations like `/v1/reload` can never inflate `durable_wal_lsn` above
+    /// what is actually durable on disk in the manifest + replayed `policy.wal`.
+    pub fn open_with_base_lsn(
+        gen_dir: &Path,
+        wal_path: &Path,
+        expected_gen: Option<u64>,
+        now_epoch_sec: u32,
+        base_manifest_lsn: u64,
+        initial_pg_lsn: u64,
+        initial_lease_until_ms: u64,
+    ) -> Result<Self, PolicyError> {
         let (mut state, generation_id) = PolicyState::load(gen_dir, expected_gen)?;
         let num_docs = state.num_docs;
         let max_docs = num_docs.saturating_add(DYNAMIC_L0_CAPACITY);
@@ -476,7 +527,8 @@ impl PolicyPlane {
 
         // Replay checksummed, generation-tagged policy WAL BEFORE serving starts!
         let (replayed_seq, replayed_lsn) = replay_policy_wal(wal_path, generation_id, &mut state)?;
-        let effective_lsn = initial_pg_lsn.max(replayed_lsn);
+        let durable_lsn = base_manifest_lsn.max(replayed_lsn);
+        let lease_lsn = initial_pg_lsn.max(replayed_lsn);
 
         // Initialize dense atomic bitsets from replayed authoritative state
         let deny_bits: Vec<AtomicU64> = (0..words).map(|_| AtomicU64::new(0)).collect();
@@ -512,6 +564,12 @@ impl PolicyPlane {
             .create(true)
             .append(true)
             .open(wal_path)?;
+        if replayed_lsn > 0 {
+            // Ensure any replayed WAL frames (e.g. from an earlier unsynced
+            // write followed by /v1/reload) are physically durable before
+            // advertising them in durable_wal_lsn.
+            wal_file.sync_data()?;
+        }
 
         Ok(Self {
             generation_id,
@@ -522,20 +580,45 @@ impl PolicyPlane {
             payload_exp: Arc::new(payload_exp),
             snapshot: ArcSwap::from_pointee(snap),
             epoch: AtomicU64::new(1),
-            lease: GovernanceLease::new(effective_lsn, initial_lease_until_ms),
+            durable_wal_lsn: AtomicU64::new(durable_lsn),
+            lease: GovernanceLease::new(lease_lsn, initial_lease_until_ms),
             writer: Mutex::new(WriterState {
                 state,
                 wal_file,
                 next_seq: replayed_seq + 1,
+                max_written_lsn: replayed_lsn,
+                frozen: false,
                 pending_snapshot_dirty: false,
             }),
             wal_path: wal_path.to_path_buf(),
         })
     }
 
+    /// Freezes further policy batch writes on this plane prior to a hot reload
+    /// and returns the highest WAL LSN written to this plane (synced or queued)
+    /// so no concurrent revocation can commit to a retiring engine and be lost.
+    pub fn freeze_for_reload(&self) -> u64 {
+        let mut ws = self.writer.lock();
+        ws.frozen = true;
+        ws.max_written_lsn
+            .max(self.durable_wal_lsn.load(Ordering::Acquire))
+    }
+
+    /// Re-enables policy batch writes if a reload failed before swapping.
+    pub fn unfreeze_after_failed_reload(&self) {
+        self.writer.lock().frozen = false;
+    }
+
     #[inline]
     pub fn lease(&self) -> &GovernanceLease {
         &self.lease
+    }
+
+    /// Monotonic PG-LSN durably committed to `policy.wal` (or loaded from the
+    /// base generation manifest). Never advanced by lease renewals or lease expiry.
+    #[inline]
+    pub fn durable_wal_lsn(&self) -> u64 {
+        self.durable_wal_lsn.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -669,9 +752,24 @@ impl PolicyPlane {
         refresh_snapshot: bool,
         now_epoch_sec: u32,
     ) -> Result<u64, PolicyError> {
-        if ops.is_empty() {
-            return Ok(self.epoch());
-        }
+        self.apply_batch_checked(ops, pg_lsn, None, sync_wal, refresh_snapshot, now_epoch_sec)
+    }
+
+    /// Atomic policy batch application with an optional WAL-LSN precondition.
+    /// When `expected_min_wal_lsn` is supplied and the daemon's current durable
+    /// WAL LSN is lower (e.g. a restart with a truncated `policy.wal` raced
+    /// between `/v1/health` and `/v1/policy/batch`), immediately expires the
+    /// governance lease fail-closed and returns `PolicyError::WalRollback`
+    /// WITHOUT writing any WAL record or advancing `durable_wal_lsn`.
+    pub fn apply_batch_checked(
+        &self,
+        ops: &[PolicyOp],
+        pg_lsn: u64,
+        expected_min_wal_lsn: Option<u64>,
+        sync_wal: bool,
+        refresh_snapshot: bool,
+        now_epoch_sec: u32,
+    ) -> Result<u64, PolicyError> {
         for op in ops {
             let d = match *op {
                 PolicyOp::Revoke { doc_id, .. }
@@ -691,15 +789,47 @@ impl PolicyPlane {
         }
 
         let mut ws = self.writer.lock();
+        if ws.frozen {
+            return Err(PolicyError::EngineReloading);
+        }
+        if let Some(min_lsn) = expected_min_wal_lsn {
+            let actual = self.durable_wal_lsn.load(Ordering::Acquire);
+            if actual < min_lsn {
+                self.lease.expire_now();
+                return Err(PolicyError::WalRollback {
+                    expected_min_lsn: min_lsn,
+                    actual_wal_lsn: actual,
+                });
+            }
+            if !ops.is_empty() && sync_wal && pg_lsn <= actual {
+                return Err(PolicyError::WalRollback {
+                    expected_min_lsn: actual.saturating_add(1),
+                    actual_wal_lsn: pg_lsn,
+                });
+            }
+        }
+        if !ops.is_empty() && ws.max_written_lsn > 0 && pg_lsn <= ws.max_written_lsn {
+            return Err(PolicyError::WalRollback {
+                expected_min_lsn: ws.max_written_lsn.saturating_add(1),
+                actual_wal_lsn: pg_lsn,
+            });
+        }
+        if ops.is_empty() {
+            return Ok(self.epoch());
+        }
         // 1. WAL-before-mutate: write framed, generation-tagged, sequence-numbered, CRC32-protected batch!
         let seq = ws.next_seq;
         let frame = encode_wal_frame(self.generation_id, seq, pg_lsn, ops);
         ws.wal_file.write_all(&frame)?;
+        // Advance sequence & written LSN immediately after the frame hits the fd
+        // so a subsequent flush/sync_data error can never cause a retry to emit a
+        // duplicate WAL sequence number.
+        ws.next_seq += 1;
+        ws.max_written_lsn = ws.max_written_lsn.max(pg_lsn);
         ws.wal_file.flush()?;
         if sync_wal {
             ws.wal_file.sync_data()?;
         }
-        ws.next_seq += 1;
 
         // 2. Apply to authoritative PolicyState AND atomic egress bitsets immediately!
         for &op in ops {
@@ -744,6 +874,12 @@ impl PolicyPlane {
             let new_snap = Arc::new(ws.state.materialize(next_ep, now_epoch_sec));
             self.snapshot.store(new_snap);
             ws.pending_snapshot_dirty = false;
+        }
+        // Publish durable_wal_lsn ONLY after WAL fsync AND atomic egress bitset
+        // + snapshot updates are visible so concurrent lease renewals can never
+        // satisfy a watermark precondition before revocations take effect.
+        if sync_wal {
+            self.durable_wal_lsn.fetch_max(pg_lsn, Ordering::AcqRel);
         }
         Ok(next_ep)
     }
@@ -960,6 +1096,12 @@ fn replay_policy_wal(
             });
         }
         let seq = u64::from_le_bytes(raw[pos + 12..pos + 20].try_into().unwrap());
+        if seq != last_seq + 1 {
+            return Err(PolicyError::CorruptWal(format!(
+                "non-contiguous WAL sequence {seq} (expected {}) at byte {pos}",
+                last_seq + 1
+            )));
+        }
         let pg_lsn = u64::from_le_bytes(raw[pos + 20..pos + 28].try_into().unwrap());
         let payload_len = u32::from_le_bytes(raw[pos + 28..pos + 32].try_into().unwrap()) as usize;
         let stored_crc = u32::from_le_bytes(raw[pos + 32..pos + 36].try_into().unwrap());

@@ -576,3 +576,67 @@ func TestTorznabDHTMSMultiIDAccumulatesWhenSiblingIDUnmapped(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int32(1), spy.calls.Load(), "zero matched identifiers must bypass to PG")
 }
+
+type spyDemandRecorder struct {
+	recorded [][]byte
+}
+
+func (s *spyDemandRecorder) RecordSearchDemand(hashes [][]byte) {
+	for _, h := range hashes {
+		cp := append([]byte(nil), h...)
+		s.recorded = append(s.recorded, cp)
+	}
+}
+
+func TestTorznabSearchRecordsSeedDemand(t *testing.T) {
+	tmsHash := strings.Repeat("e1", 20)
+	pgHash := strings.Repeat("f2", 20)
+	nowEpoch := uint32(time.Now().Unix())
+	var failTMS atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if failTMS.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"lease_expired"}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(dhtms.SearchResponse{
+			Docs: []dhtms.DocHit{{
+				DocID: 1, InfoHashV1: tmsHash, Name: "Demand.Movie.2026.1080p",
+				SizeBytes: 2_000_000_000, ContentType: 1, PublishedEpoch: nowEpoch, CreatedEpoch: nowEpoch,
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	cli, err := dhtms.NewClient(dhtms.Config{Mode: dhtms.ReadModeServe, Endpoint: srv.URL, Timeout: 2 * time.Second})
+	require.NoError(t, err)
+	defer cli.Close()
+
+	pgIH, err := protocol.ParseInfoHash(pgHash)
+	require.NoError(t, err)
+	spy := &spyPGSearch{
+		items: []search.TorrentContentResultItem{{
+			TorrentContent: model.TorrentContent{
+				InfoHash:    pgIH,
+				ContentType: model.NewNullContentType(model.ContentTypeMovie),
+				PublishedAt: time.Now().UTC(),
+				Size:        1000,
+				Torrent:     model.Torrent{InfoHash: pgIH, Name: "PG.Demand.Movie.2026.1080p", Size: 1000},
+			},
+		}},
+	}
+	demand := &spyDemandRecorder{}
+	adp := New(spy).WithDHTMS(cli, nil, dhtms.NewMetrics(), nil).WithSeedDemand(demand)
+
+	_, err = adp.Search(context.Background(), torznab.SearchRequest{Type: torznab.FunctionSearch, Query: "demand"})
+	require.NoError(t, err)
+	require.Len(t, demand.recorded, 1, "DH-TMS Torznab search must record returned v1 hash into seed demand")
+
+	failTMS.Store(true)
+	_, err = adp.Search(context.Background(), torznab.SearchRequest{Type: torznab.FunctionSearch, Query: "demand"})
+	require.NoError(t, err)
+	require.Len(t, demand.recorded, 2, "PG fallback Torznab search must also record returned v1 hash into seed demand")
+	require.Equal(t, pgIH.Bytes(), demand.recorded[1])
+}

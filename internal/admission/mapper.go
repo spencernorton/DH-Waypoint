@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -89,50 +91,123 @@ var (
 	extIMDbRe          = regexp.MustCompile(`(?i)\b(tt\d{7,9})\b`)
 	extTMDBRe          = regexp.MustCompile(`(?i)(?:^|[\s._(\[{/-])tmdb[\s._:=\-]+(\d{1,8})\b`)
 	extTVDBRe          = regexp.MustCompile(`(?i)(?:^|[\s._(\[{/-])tvdb[\s._:=\-]+(\d{1,8})\b`)
+	extIDTagStripRe    = regexp.MustCompile(`(?i)[\(\[\{]\s*(?:(?:imdb|tmdb|tvdb)[\s._:=\-]*(?:tt)?\d{1,9}|tt\d{7,9})\s*[\)\]\}]|\b(?:imdb[\s._:=\-]+)?tt\d{7,9}\b|(?:^|[\s._/-])(?:tmdb|tvdb)[\s._:=\-]+\d{1,8}\b`)
 )
 
-// ExtractExternalIDs scans a torrent's name and up to 16 file paths for
-// explicit IMDb, TMDB, or TVDB identifiers (e.g. tt0133093, {tmdb-603}, [tvdb-81189]).
+// ExtractExternalIDs scans a torrent's name and primary (largest) video file
+// path (never sidecar .nfo/.txt files or secondary trailers/extras) for
+// explicit IMDb, TMDB, or TVDB identifiers (e.g. tt0133093, {tmdb-603},
+// [tvdb-81189]). It also checks secondary video files for conflicting IDs so
+// multi-movie packs abstain to normal title matching while small unrelated
+// bonus videos can never promote an ID onto an untagged main feature.
 func ExtractExternalIDs(tor model.Torrent, ct model.ContentType) []model.ContentRef {
-	seen := make(map[string]struct{}, 4)
-	var out []model.ContentRef
+	bySource := make(map[string]string, 3)
+	conflict := false
 	add := func(src, id string) {
 		id = strings.ToLower(strings.TrimSpace(id))
 		if id == "" {
 			return
 		}
-		key := src + ":" + id
-		if _, dup := seen[key]; dup {
+		if prev, exists := bySource[src]; exists {
+			if prev != id {
+				conflict = true
+			}
 			return
 		}
-		seen[key] = struct{}{}
-		out = append(out, model.ContentRef{Type: ct, Source: src, ID: id})
+		bySource[src] = id
 	}
-	scan := func(s string) {
-		if s == "" {
+	scanWith := func(s string, onID func(src, id string)) {
+		if s == "" || conflict {
 			return
 		}
-		for _, m := range extTMDBRe.FindAllStringSubmatch(s, 2) {
-			add(model.SourceTmdb, m[1])
+		for _, m := range extTMDBRe.FindAllStringSubmatch(s, 4) {
+			onID(model.SourceTmdb, m[1])
 		}
-		for _, m := range extIMDbRe.FindAllStringSubmatch(s, 2) {
-			add("imdb", m[1])
+		for _, m := range extIMDbRe.FindAllStringSubmatch(s, 4) {
+			onID("imdb", m[1])
 		}
-		for _, m := range extTVDBRe.FindAllStringSubmatch(s, 2) {
-			add("tvdb", m[1])
+		for _, m := range extTVDBRe.FindAllStringSubmatch(s, 4) {
+			onID("tvdb", m[1])
 		}
 	}
-	scan(tor.Name)
-	for i := 0; i < len(tor.Files) && i < 16; i++ {
-		scan(tor.Files[i].Path)
+	scanWith(tor.Name, add)
+	var primaryIdx = -1
+	var primarySize uint
+	for i, f := range tor.Files {
+		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(f.Path)), ".")
+		if !stage0VideoExts[ext] {
+			continue
+		}
+		if primaryIdx < 0 || f.Size > primarySize {
+			primaryIdx = i
+			primarySize = f.Size
+		}
+	}
+	if primaryIdx >= 0 {
+		scanWith(tor.Files[primaryIdx].Path, add)
+	}
+	// If neither the torrent name nor the primary video file supplied an ID,
+	// never promote an ID from a secondary trailer/bonus file.
+	if conflict || len(bySource) == 0 {
+		return nil
+	}
+	// Scan secondary video files solely to detect multi-feature packs carrying
+	// conflicting identifiers across sibling video files.
+	const minSubstantialVideoBytes uint = 20 * 1024 * 1024
+	for i, f := range tor.Files {
+		if conflict {
+			break
+		}
+		if i == primaryIdx {
+			continue
+		}
+		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(f.Path)), ".")
+		if !stage0VideoExts[ext] {
+			continue
+		}
+		substantial := (primarySize == 0 && f.Size == 0) ||
+			(f.Size >= minSubstantialVideoBytes && f.Size*4 >= primarySize)
+		scanWith(f.Path, func(src, id string) {
+			id = strings.ToLower(strings.TrimSpace(id))
+			if id == "" {
+				return
+			}
+			if prev, exists := bySource[src]; exists {
+				if prev != id {
+					conflict = true
+				}
+				return
+			}
+			if substantial {
+				// Any distinct cross-source ID on a substantial sibling feature
+				// marks this torrent as a multi-feature pack and forces Pass 0
+				// to abstain rather than promoting a sibling ID.
+				conflict = true
+			}
+		})
+	}
+	if conflict || len(bySource) == 0 {
+		return nil
+	}
+	out := make([]model.ContentRef, 0, len(bySource))
+	for _, src := range []string{model.SourceTmdb, "imdb", "tvdb"} {
+		if id, ok := bySource[src]; ok {
+			out = append(out, model.ContentRef{Type: ct, Source: src, ID: id})
+		}
 	}
 	return out
 }
 
+const mapSingleflightTimeout = 15 * time.Second
+
 func (m *VideoCatalogMapper) lookupCached(
+	ctx context.Context,
 	key string,
-	fn func() (model.Content, string, error),
+	fn func(context.Context) (model.Content, string, error),
 ) (model.Content, string, error) {
+	if err := ctx.Err(); err != nil {
+		return model.Content{}, "", err
+	}
 	now := time.Now()
 	m.cacheMu.Lock()
 	if m.cache != nil {
@@ -151,8 +226,12 @@ func (m *VideoCatalogMapper) lookupCached(
 	if m.inflight != nil {
 		if call, ok := m.inflight[key]; ok {
 			m.cacheMu.Unlock()
-			<-call.done
-			return call.content, call.strategy, call.err
+			select {
+			case <-call.done:
+				return call.content, call.strategy, call.err
+			case <-ctx.Done():
+				return model.Content{}, "", ctx.Err()
+			}
 		}
 	}
 	if m.inflight == nil {
@@ -162,60 +241,98 @@ func (m *VideoCatalogMapper) lookupCached(
 	m.inflight[key] = call
 	m.cacheMu.Unlock()
 
-	content, strategy, err := fn()
-	call.content, call.strategy, call.err = content, strategy, err
+	// Run the shared backend lookup asynchronously on a detached bounded context
+	// so neither the leader nor any concurrent waiter blocks past its own context
+	// cancellation, and one cancelled caller cannot poison healthy waiters.
+	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mapSingleflightTimeout)
+	go func() {
+		defer cancel()
+		content, strategy, err := fn(callCtx)
+		call.content, call.strategy, call.err = content, strategy, err
 
-	m.cacheMu.Lock()
-	delete(m.inflight, key)
-	if err == nil || errors.Is(err, classification.ErrUnmatched) {
-		if m.cache == nil {
-			m.cache = make(map[string]cachedMapEntry, 256)
-		}
-		if len(m.cache) >= mapCacheMaxEntries {
-			evictNow := time.Now()
-			for k, ent := range m.cache {
-				if !evictNow.Before(ent.expiresAt) {
-					delete(m.cache, k)
-				}
+		m.cacheMu.Lock()
+		delete(m.inflight, key)
+		if err == nil || errors.Is(err, classification.ErrUnmatched) {
+			if m.cache == nil {
+				m.cache = make(map[string]cachedMapEntry, 256)
 			}
 			if len(m.cache) >= mapCacheMaxEntries {
-				// Bound memory strictly by clearing oldest batch when full.
-				n := 0
-				for k := range m.cache {
-					delete(m.cache, k)
-					n++
-					if n >= mapCacheMaxEntries/4 {
-						break
+				evictNow := time.Now()
+				for k, ent := range m.cache {
+					if !evictNow.Before(ent.expiresAt) {
+						delete(m.cache, k)
+					}
+				}
+				if len(m.cache) >= mapCacheMaxEntries {
+					// Bound memory strictly by clearing a batch when full.
+					n := 0
+					for k := range m.cache {
+						delete(m.cache, k)
+						n++
+						if n >= mapCacheMaxEntries/4 {
+							break
+						}
 					}
 				}
 			}
-		}
-		if err == nil {
-			m.cache[key] = cachedMapEntry{
-				content:   content,
-				strategy:  strategy,
-				expiresAt: time.Now().Add(mapCacheHitTTL),
+			if err == nil {
+				m.cache[key] = cachedMapEntry{
+					content:   content,
+					strategy:  strategy,
+					expiresAt: time.Now().Add(mapCacheHitTTL),
+				}
+			} else {
+				m.cache[key] = cachedMapEntry{
+					unmatched: true,
+					expiresAt: time.Now().Add(mapCacheMissTTL),
+				}
 			}
-		} else {
-			m.cache[key] = cachedMapEntry{
-				unmatched: true,
-				expiresAt: time.Now().Add(mapCacheMissTTL),
-			}
 		}
+		m.cacheMu.Unlock()
+		close(call.done)
+	}()
+
+	select {
+	case <-call.done:
+		return call.content, call.strategy, call.err
+	case <-ctx.Done():
+		return model.Content{}, "", ctx.Err()
 	}
-	m.cacheMu.Unlock()
-	close(call.done)
-	return content, strategy, err
 }
 
-func maxSeasonInEpisodes(eps model.Episodes) int {
-	maxS := 0
+func episodesCacheKey(eps model.Episodes) string {
+	if len(eps) == 0 {
+		return ""
+	}
+	seasons := make([]int, 0, len(eps))
 	for s := range eps {
-		if s > maxS {
-			maxS = s
+		seasons = append(seasons, s)
+	}
+	sort.Ints(seasons)
+	var b strings.Builder
+	for i, s := range seasons {
+		if i > 0 {
+			b.WriteByte(';')
+		}
+		b.WriteString(strconv.Itoa(s))
+		epMap := eps[s]
+		if len(epMap) == 0 {
+			continue
+		}
+		epNums := make([]int, 0, len(epMap))
+		for e := range epMap {
+			epNums = append(epNums, e)
+		}
+		sort.Ints(epNums)
+		b.WriteByte(':')
+		// Track max episode (plus min/count) for feasibility equivalence.
+		b.WriteString(strconv.Itoa(epNums[0]))
+		if len(epNums) > 1 {
+			b.WriteByte('-')
+			b.WriteString(strconv.Itoa(epNums[len(epNums)-1]))
 		}
 	}
-	return maxS
+	return b.String()
 }
 
 func mergeProcessorEpisodes(attrs *classification.ContentAttributes, ct model.ContentType, res v1.Result) {
@@ -244,7 +361,7 @@ func mergeProcessorEpisodes(attrs *classification.ContentAttributes, ct model.Co
 	}
 }
 
-func reconcileExternalMatch(c model.Content, ct model.ContentType, year model.Year) bool {
+func reconcileExternalMatch(c model.Content, ct model.ContentType, year model.Year, episodes model.Episodes) bool {
 	if !isSafeMappedContent(c) || c.Type != ct {
 		return false
 	}
@@ -254,6 +371,11 @@ func reconcileExternalMatch(c model.Content, ct model.ContentType, year model.Ye
 			diff = -diff
 		}
 		if diff > 2 {
+			return false
+		}
+	}
+	if ct == model.ContentTypeTvShow && len(episodes) > 0 {
+		if strictOK, _ := classifier.ContentEpisodeFeasibility(c, episodes); !strictOK {
 			return false
 		}
 	}
@@ -299,13 +421,82 @@ func (m *VideoCatalogMapper) Map(ctx context.Context, cand MapCandidate) (Mapped
 	}
 	mergeProcessorEpisodes(&attrs, cand.ContentType, cand.ProcessorResult)
 
+	// Fail-closed curated anime adult exclusion MUST run BEFORE Pass-0 external
+	// ID attachment so a known blocked adult anime title (including yearless
+	// movie releases or folder-wrapped video files whose parsed BaseTitle was
+	// cleared) carrying an unrelated non-adult IMDb/TMDB identifier can never attach.
+	if m.AnimeResolver != nil {
+		checkAdult := func(title, raw string) bool {
+			if alias, ok := m.AnimeResolver.Lookup(title, "", raw); ok && alias.Adult {
+				return true
+			}
+			return false
+		}
+		checkRawCandidate := func(raw string) bool {
+			stripped := raw
+			if ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(stripped)), "."); stage0VideoExts[ext] {
+				stripped = strings.TrimSuffix(stripped, filepath.Ext(stripped))
+			}
+			clean, _ := CleanProcessorExtractedTitle(extIDTagStripRe.ReplaceAllString(stripped, " "))
+			return checkAdult(clean, raw)
+		}
+		checkPathCandidate := func(path string) bool {
+			if checkRawCandidate(path) {
+				return true
+			}
+			for _, seg := range strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == '\\' }) {
+				seg = strings.TrimSpace(seg)
+				if seg != "" && checkRawCandidate(seg) {
+					return true
+				}
+			}
+			return false
+		}
+		if checkAdult(attrs.BaseTitle.String, cand.Torrent.Name) || checkRawCandidate(cand.Torrent.Name) {
+			return MappedResult{}, classification.ErrUnmatched
+		}
+		// Inspect every video file path (including parent directory segments)
+		// against curated adult exclusions so a blocked feature cannot hide
+		// behind an arbitrary file index cap.
+		for _, f := range cand.Torrent.Files {
+			ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(f.Path)), ".")
+			if !stage0VideoExts[ext] {
+				continue
+			}
+			if checkPathCandidate(f.Path) {
+				return MappedResult{}, classification.ErrUnmatched
+			}
+		}
+		if cand.ProcessorResult.Proposal != nil && cand.ProcessorResult.Proposal.Extraction != nil {
+			if clean, _ := CleanProcessorExtractedTitle(cand.ProcessorResult.Proposal.Extraction.Title); clean != "" && checkAdult(clean, cand.Torrent.Name) {
+				return MappedResult{}, classification.ErrUnmatched
+			}
+		}
+	}
+
 	// Pass 0: Explicit external ID (IMDb / TMDB / TVDB) extracted from torrent
-	// name or file paths, reconciled against content type and release year.
-	for _, ref := range ExtractExternalIDs(cand.Torrent, cand.ContentType) {
-		if content, strategy, err := m.resolveExternalID(ctx, ref, attrs.Date.Year); err == nil {
-			return MappedResult{Content: content, Attributes: attrs, Strategy: strategy}, nil
-		} else if !errors.Is(err, classification.ErrUnmatched) {
-			return MappedResult{}, err
+	// name or primary media file, reconciled against conflicts, content type,
+	// release year, and TV episode feasibility.
+	if extRefs := ExtractExternalIDs(cand.Torrent, cand.ContentType); len(extRefs) > 0 {
+		var matched *model.Content
+		var matchedStrategy string
+		conflicted := false
+		for _, ref := range extRefs {
+			content, strategy, err := m.resolveExternalID(ctx, ref, attrs.Date.Year, attrs.Episodes)
+			if err == nil {
+				if matched != nil && matched.Ref() != content.Ref() {
+					conflicted = true
+					break
+				}
+				cCopy := content
+				matched = &cCopy
+				matchedStrategy = strategy
+			} else if !errors.Is(err, classification.ErrUnmatched) {
+				return MappedResult{}, err
+			}
+		}
+		if matched != nil && !conflicted {
+			return MappedResult{Content: *matched, Attributes: attrs, Strategy: matchedStrategy}, nil
 		}
 	}
 
@@ -370,11 +561,12 @@ func (m *VideoCatalogMapper) resolveExternalID(
 	ctx context.Context,
 	ref model.ContentRef,
 	year model.Year,
+	episodes model.Episodes,
 ) (model.Content, string, error) {
 	cacheKey := fmt.Sprintf("ext|%s|%s|%s|%v", ref.Type, ref.Source, ref.ID, m.AllowLiveTMDB)
-	c, strategy, err := m.lookupCached(cacheKey, func() (model.Content, string, error) {
+	c, strategy, err := m.lookupCached(ctx, cacheKey, func(callCtx context.Context) (model.Content, string, error) {
 		if m.Local != nil {
-			c, err := m.Local.ContentByID(ctx, ref)
+			c, err := m.Local.ContentByID(callCtx, ref)
 			if err == nil && isSafeMappedContent(c) {
 				return c, "ext_id_local", nil
 			}
@@ -389,12 +581,12 @@ func (m *VideoCatalogMapper) resolveExternalID(
 			)
 			if ref.Source == model.SourceTmdb {
 				if idNum, perr := strconv.ParseInt(ref.ID, 10, 64); perr == nil && idNum > 0 {
-					c, err = classifier.LookupTMDBByID(ctx, m.TMDB, ref.Type, idNum)
+					c, err = classifier.LookupTMDBByID(callCtx, m.TMDB, ref.Type, idNum)
 				} else {
 					err = classification.ErrUnmatched
 				}
 			} else {
-				c, err = classifier.LookupTMDBByExternalID(ctx, m.TMDB, ref)
+				c, err = classifier.LookupTMDBByExternalID(callCtx, m.TMDB, ref)
 			}
 			if err == nil && isSafeMappedContent(c) {
 				return c, "ext_id_tmdb", nil
@@ -408,7 +600,7 @@ func (m *VideoCatalogMapper) resolveExternalID(
 	if err != nil {
 		return model.Content{}, "", err
 	}
-	if !reconcileExternalMatch(c, ref.Type, year) {
+	if !reconcileExternalMatch(c, ref.Type, year, episodes) {
 		return model.Content{}, "", classification.ErrUnmatched
 	}
 	return c, strategy, nil
@@ -463,11 +655,12 @@ func (m *VideoCatalogMapper) resolveCatalog(
 	if normKey == "" {
 		normKey = strings.ToLower(strings.TrimSpace(query))
 	}
-	cacheKey := fmt.Sprintf("title|%s|%s|%d|%v|%d|%v", ct, normKey, year, preferEnglish, maxSeasonInEpisodes(episodes), m.AllowLiveTMDB)
-	c, suffix, err := m.lookupCached(cacheKey, func() (model.Content, string, error) {
+	epKey := episodesCacheKey(episodes)
+	cacheKey := fmt.Sprintf("title|%s|%s|%d|%v|%s|%v", ct, normKey, year, preferEnglish, epKey, m.AllowLiveTMDB)
+	c, suffix, err := m.lookupCached(ctx, cacheKey, func(callCtx context.Context) (model.Content, string, error) {
 		// 2. Local PostgreSQL content/alt_title catalog search.
 		if m.Local != nil {
-			sctx := classifier.WithSearchEpisodes(ctx, episodes)
+			sctx := classifier.WithSearchEpisodes(callCtx, episodes)
 			sctx = classifier.WithSearchPreferEnglish(sctx, preferEnglish)
 			sctx = classifier.WithSearchAbstainAmbiguousNoYear(sctx, true)
 			c, err := m.Local.ContentBySearch(sctx, ct, query, year)
@@ -481,7 +674,7 @@ func (m *VideoCatalogMapper) resolveCatalog(
 
 		// 3. Optional live TMDB API fallback.
 		if m.AllowLiveTMDB && m.TMDB != nil {
-			c, err := classifier.LookupTMDBBySearch(ctx, m.TMDB, ct, query, year, episodes, preferEnglish, true)
+			c, err := classifier.LookupTMDBBySearch(callCtx, m.TMDB, ct, query, year, episodes, preferEnglish, true)
 			if err == nil && isSafeMappedContent(c) {
 				return c, "_tmdb", nil
 			}

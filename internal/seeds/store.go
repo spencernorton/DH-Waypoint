@@ -42,7 +42,7 @@ type Store struct {
 
 const (
 	maxDemandQueueSize = 2048
-	demandEntryTTL     = 30 * time.Minute
+	demandEntryTTL     = 2 * time.Hour
 	demandMinAgeCap    = 30 * time.Minute
 )
 
@@ -168,8 +168,18 @@ limit $3::bigint`
 	if rowsErr := rows.Err(); rowsErr != nil {
 		return nil, nil, rowsErr
 	}
-	// Clear the inspected candidates so fresh or denied hashes are not re-polled.
-	s.removeDemand(cands)
+	// If fewer than limit eligible rows matched, every remaining sampled
+	// candidate was already fresh or ineligible and can be cleared. When limit
+	// was reached, remove ONLY the returned hashes so queued entries beyond
+	// limit remain available for the next cycle.
+	if len(neverHashes)+len(recheckHashes) < limit {
+		s.removeDemand(cands)
+	} else {
+		selected := make([][]byte, 0, len(neverHashes)+len(recheckHashes))
+		selected = append(selected, neverHashes...)
+		selected = append(selected, recheckHashes...)
+		s.removeDemand(selected)
+	}
 	return neverHashes, recheckHashes, nil
 }
 

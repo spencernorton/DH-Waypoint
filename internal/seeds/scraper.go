@@ -257,6 +257,8 @@ func (s *Scraper) ScrapeBatchIncremental(
 	batchAttemptedAny := false
 	// Drop trackers that never answered wave 0 so later waves don't re-timeout on dead endpoints.
 	livePrepared := prepared
+	var paceMu sync.Mutex
+	lastPacketAt := make(map[string]time.Time, len(prepared))
 
 	for waveStart := 0; waveStart < len(hashes); waveStart += waveSize {
 		if err := ctx.Err(); err != nil {
@@ -331,15 +333,40 @@ func (s *Scraper) ScrapeBatchIncremental(
 							defer ccancel()
 							items, err = pt.connected(cctx, chunk)
 						}
+						if s.cfg.PerTrackerInterval > 0 {
+							paceMu.Lock()
+							lastPacketAt[pt.url] = time.Now()
+							paceMu.Unlock()
+						}
 						if err == nil {
 							s.healthRegistry().RecordSuccess(pt.url, time.Since(t0))
 						}
 						return items, err
 					}
+					paceBeforePacket := func(pctx context.Context) error {
+						if s.cfg.PerTrackerInterval <= 0 {
+							return nil
+						}
+						paceMu.Lock()
+						prev := lastPacketAt[pt.url]
+						paceMu.Unlock()
+						if prev.IsZero() {
+							return nil
+						}
+						if wait := s.cfg.PerTrackerInterval - time.Since(prev); wait > 0 {
+							select {
+							case <-pctx.Done():
+								return pctx.Err()
+							case <-time.After(wait):
+							}
+						}
+						return nil
+					}
 					responded, attempted := s.scrapeTrackerChunks(ctx, pt.url, waveIhs, waveHashes, waveOut, &mu, scrape, packetAdmission{
-						fail:        reportAdmissionError,
-						withheld:    withheld,
-						chunkOffset: pt.idx,
+						fail:         reportAdmissionError,
+						withheld:     withheld,
+						chunkOffset:  pt.idx,
+						beforePacket: paceBeforePacket,
 					})
 					if attempted && !responded {
 						s.healthRegistry().RecordFailure(pt.url, cooldownOn)
@@ -358,19 +385,36 @@ func (s *Scraper) ScrapeBatchIncremental(
 			return true
 		}
 
-		fastConc := max(1, s.cfg.Concurrency)
-		slowConc := max(1, s.cfg.Concurrency/2)
-		var laneWG sync.WaitGroup
-		if len(slowLane) > 0 {
+		totalConc := max(1, s.cfg.Concurrency)
+		okFast := true
+		if len(slowLane) == 0 {
+			okFast = runLane(fastLane, totalConc)
+			wg.Wait()
+		} else if totalConc == 1 {
+			// Honor concurrency=1 strictly while ensuring responsive trackers
+			// complete before slow trackers ever run.
+			okFast = runLane(fastLane, 1)
+			wg.Wait()
+			if okFast && admissionErr == nil && ctx.Err() == nil {
+				okFast = runLane(slowLane, 1)
+				wg.Wait()
+			}
+		} else {
+			// Partition the configured concurrency cap strictly so
+			// fastConc + slowConc <= totalConc and DB admission queue budgets
+			// are never exceeded.
+			slowConc := max(1, totalConc/3)
+			fastConc := max(1, totalConc-slowConc)
+			var laneWG sync.WaitGroup
 			laneWG.Add(1)
 			go func() {
 				defer laneWG.Done()
 				runLane(slowLane, slowConc)
 			}()
+			okFast = runLane(fastLane, fastConc)
+			laneWG.Wait()
+			wg.Wait()
 		}
-		okFast := runLane(fastLane, fastConc)
-		laneWG.Wait()
-		wg.Wait()
 
 		for url := range waveRespondedURLs {
 			batchRespondedSet[url] = struct{}{}
@@ -417,9 +461,10 @@ func (s *Scraper) ScrapeBatchIncremental(
 		}
 
 		// Prune dead trackers that failed to answer wave 0 so subsequent waves
-		// in the same batch don't waste timeout budget on them.
+		// in the same batch don't waste timeout budget on them. Allocate a fresh
+		// slice so prepared's backing array (owned by deferred closeClient) stays intact.
 		if waveStart == 0 && waveEnd < len(hashes) && len(waveRespondedURLs) > 0 {
-			filtered := livePrepared[:0]
+			filtered := make([]preparedTracker, 0, len(livePrepared))
 			for _, pt := range livePrepared {
 				if waveRespondedURLs[pt.url] {
 					filtered = append(filtered, pt)
@@ -495,9 +540,10 @@ func isImmediateUnreachableErr(err error) bool {
 // A denial is monotonic within one batch. A delayed earlier tracker response
 // cannot recreate a withheld hash; a later ordinary batch may recheck it.
 type packetAdmission struct {
-	fail        func(error)
-	withheld    map[string]bool
-	chunkOffset int
+	fail         func(error)
+	withheld     map[string]bool
+	chunkOffset  int
+	beforePacket func(context.Context) error
 }
 
 const (
@@ -580,6 +626,13 @@ func (s *Scraper) scrapeTrackerChunks(
 		for attempt := 0; attempt <= chunkScrapeRetries; attempt++ {
 			if ctx.Err() != nil {
 				return scrapedAny, attemptedAny
+			}
+			// Pace packets BEFORE acquiring database packet-admission locks so
+			// row/table locks are never held across PerTrackerInterval sleeps.
+			if admission.beforePacket != nil {
+				if perr := admission.beforePacket(ctx); perr != nil {
+					return scrapedAny, attemptedAny
+				}
 			}
 			call := func(allowed [][]byte) error {
 				allowedSet := map[string]bool{}
@@ -681,8 +734,9 @@ func (s *Scraper) scrapeTrackerChunks(
 		}
 		mu.Unlock()
 
-		// Pace successive packets to the same tracker.
-		if step+1 < numChunks && s.cfg.PerTrackerInterval > 0 {
+		// Pace successive packets to the same tracker when caller didn't supply
+		// a cross-wave pre-admission pacer.
+		if admission.beforePacket == nil && step+1 < numChunks && s.cfg.PerTrackerInterval > 0 {
 			select {
 			case <-ctx.Done():
 				return scrapedAny, attemptedAny

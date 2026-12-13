@@ -104,9 +104,9 @@ func TestTrackerHealthRegistryCooldownAndFastestFirst(t *testing.T) {
 
 func TestScrapeBatchIncrementalPersistsWavesAndIsolatesSlowTrackers(t *testing.T) {
 	cfg := NewDefaultConfig()
-	cfg.Concurrency = 1 // Even with concurrency=1, slow lane runs independently of fast lane.
+	cfg.Concurrency = 2
 	cfg.MaxHashesPerPacket = 2
-	cfg.PerTrackerInterval = 0
+	cfg.PerTrackerInterval = 25 * time.Millisecond
 	cfg.TrackerUrls = []string{"udp://fast:1", "udp://slow:2", "udp://dead:3"}
 
 	sc := NewScraper(cfg, nil, zap.NewNop().Sugar())
@@ -114,16 +114,35 @@ func TestScrapeBatchIncrementalPersistsWavesAndIsolatesSlowTrackers(t *testing.T
 	sc.health.RecordSuccess("udp://slow:2", 4*time.Second)
 
 	var deadCalls atomic.Int32
+	var active atomic.Int32
+	var maxActive atomic.Int32
 	var fastDoneBeforeSlow atomic.Bool
+	var lastFastAt sync.Map
+	var crossWaveGapOK atomic.Bool
+	crossWaveGapOK.Store(true)
 	slowGate := make(chan struct{})
 	var closeOnce sync.Once
 
 	sc.scrape = func(ctx context.Context, trackerURL string, chunk []infohash.T) ([]scrapeItem, error) {
+		cur := active.Add(1)
+		defer active.Add(-1)
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
 		switch trackerURL {
 		case "udp://dead:3":
 			deadCalls.Add(1)
 			return nil, errors.New("timeout")
 		case "udp://fast:1":
+			now := time.Now()
+			if prev, loaded := lastFastAt.Swap(trackerURL, now); loaded {
+				if now.Sub(prev.(time.Time)) < 15*time.Millisecond {
+					crossWaveGapOK.Store(false)
+				}
+			}
 			items := make([]scrapeItem, len(chunk))
 			for i := range items {
 				items[i] = scrapeItem{Seeders: 10, Leechers: 2, Completed: 50}
@@ -148,6 +167,9 @@ func TestScrapeBatchIncrementalPersistsWavesAndIsolatesSlowTrackers(t *testing.T
 		hashes[i] = h
 	}
 
+	var admitPacedBeforeEntry atomic.Bool
+	admitPacedBeforeEntry.Store(true)
+
 	var waves [][]int
 	res, err := sc.ScrapeBatchIncremental(context.Background(), hashes, 2, func(waveHashes [][]byte, waveRes BatchResult) error {
 		waves = append(waves, []int{len(waveHashes), waveRes.RespondedTrackers})
@@ -162,6 +184,46 @@ func TestScrapeBatchIncrementalPersistsWavesAndIsolatesSlowTrackers(t *testing.T
 	if !fastDoneBeforeSlow.Load() {
 		t.Fatal("fast lane must not block behind slow lane")
 	}
+	if got := maxActive.Load(); got > int32(cfg.Concurrency) {
+		t.Fatalf("max concurrent tracker scrapes = %d, exceeds cfg.Concurrency=%d", got, cfg.Concurrency)
+	}
+	if !crossWaveGapOK.Load() {
+		t.Fatal("cross-wave packets violated PerTrackerInterval pacing")
+	}
+	// Dedicated scheduler-immune check: with 1 tracker and 2 waves, pacing sleep
+	// MUST finish BEFORE admit is entered (so admitEntry - prevFinish >= 15ms).
+	scSingle := NewScraper(Config{
+		Concurrency:        1,
+		MaxHashesPerPacket: 2,
+		PerTrackerInterval: 25 * time.Millisecond,
+		TrackerUrls:        []string{"udp://fast:1"},
+	}, nil, zap.NewNop().Sugar())
+	var prevDone time.Time
+	var gapChecked int
+	scSingle.admit = func(_ context.Context, h [][]byte, fn func([][]byte) error) error {
+		if !prevDone.IsZero() {
+			gapChecked++
+			if gap := time.Since(prevDone); gap < 15*time.Millisecond {
+				admitPacedBeforeEntry.Store(false)
+			}
+		}
+		err := fn(h)
+		prevDone = time.Now()
+		return err
+	}
+	scSingle.scrape = func(_ context.Context, _ string, chunk []infohash.T) ([]scrapeItem, error) {
+		items := make([]scrapeItem, len(chunk))
+		for i := range items {
+			items[i] = scrapeItem{Seeders: 1}
+		}
+		return items, nil
+	}
+	if _, err := scSingle.ScrapeBatchIncremental(context.Background(), hashes[:4], 2, nil); err != nil {
+		t.Fatalf("single-tracker pacing check err = %v", err)
+	}
+	if gapChecked == 0 || !admitPacedBeforeEntry.Load() {
+		t.Fatal("PerTrackerInterval pacing sleep must execute BEFORE entering packet admission lock")
+	}
 	// Dead tracker failed wave 0 (1 chunk * 2 attempts = 2 calls) and must be pruned for waves 1 & 2.
 	if got := deadCalls.Load(); got != 2 {
 		t.Fatalf("dead tracker calls = %d, want 2 (pruned after wave 0)", got)
@@ -174,5 +236,56 @@ func TestScrapeBatchIncrementalPersistsWavesAndIsolatesSlowTrackers(t *testing.T
 		if o == nil || o.Seeders != 10 || o.Leechers != 9 {
 			t.Fatalf("unexpected outcome for hash: %+v", o)
 		}
+	}
+}
+
+func TestScrapeBatchIncrementalConcurrencyOneSerializesFastBeforeSlow(t *testing.T) {
+	cfg := NewDefaultConfig()
+	cfg.Concurrency = 1
+	cfg.MaxHashesPerPacket = 4
+	cfg.PerTrackerInterval = 0
+	cfg.TrackerUrls = []string{"udp://slow:1", "udp://fast:2"}
+
+	sc := NewScraper(cfg, nil, zap.NewNop().Sugar())
+	sc.health.RecordSuccess("udp://slow:1", 4*time.Second)
+	sc.health.RecordSuccess("udp://fast:2", 20*time.Millisecond)
+
+	var active, maxActive atomic.Int32
+	var orderMu sync.Mutex
+	var order []string
+	sc.scrape = func(ctx context.Context, trackerURL string, chunk []infohash.T) ([]scrapeItem, error) {
+		cur := active.Add(1)
+		defer active.Add(-1)
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		orderMu.Lock()
+		order = append(order, trackerURL)
+		orderMu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+		items := make([]scrapeItem, len(chunk))
+		for i := range items {
+			items[i] = scrapeItem{Seeders: 5, Leechers: 1}
+		}
+		return items, nil
+	}
+
+	h := make([]byte, 20)
+	h[19] = 1
+	res, err := sc.ScrapeBatchIncremental(context.Background(), [][]byte{h}, 4, nil)
+	if err != nil {
+		t.Fatalf("ScrapeBatchIncremental err = %v", err)
+	}
+	if maxActive.Load() != 1 {
+		t.Fatalf("maxActive = %d, want 1 when Concurrency=1", maxActive.Load())
+	}
+	if len(order) != 2 || order[0] != "udp://fast:2" || order[1] != "udp://slow:1" {
+		t.Fatalf("unexpected tracker order with Concurrency=1: %v", order)
+	}
+	if res.RespondedTrackers != 2 {
+		t.Fatalf("RespondedTrackers = %d, want 2", res.RespondedTrackers)
 	}
 }

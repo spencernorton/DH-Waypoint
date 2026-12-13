@@ -367,3 +367,59 @@ func TestPostgresSelectStaleFreshMovieTVPriorityLane(t *testing.T) {
 		require.NotEqual(t, freshMusic, h, "non-movie/TV torrent must not enter fresh movie/TV lane ahead of linear order")
 	}
 }
+
+func TestPostgresSearchDemandPreservesExcessAndRunnerComputesConfidence(t *testing.T) {
+	ctx := context.Background()
+	pool := seedsTestPool(t)
+	r := seedRunnerWithSeededRow(t, pool, []string{"udp://t1.invalid:80", "udp://t2.invalid:80"})
+
+	// Insert 5 stale seeded torrents and record all 5 as search demand.
+	var demandHashes [][]byte
+	demandSet := make(map[string]bool, 5)
+	for i := uint32(101); i <= 105; i++ {
+		h := insertStaleSeededTorrent(t, pool, i, 7)
+		demandHashes = append(demandHashes, h)
+		demandSet[string(h)] = true
+	}
+	// Also insert 5 older non-demand torrents so background lanes have competition.
+	for i := uint32(1); i <= 5; i++ {
+		insertStaleSeededTorrent(t, pool, i, 3)
+	}
+
+	r.RecordSearchDemand(demandHashes)
+
+	// First queryDemandHashes with limit=2 must return 2 demand hashes and keep the
+	// remaining 3 queued rather than draining them prematurely.
+	seen1 := make(map[string]struct{})
+	never1, recheck1, err := r.store.queryDemandHashes(ctx, pool, 24*time.Hour, 2, seen1)
+	require.NoError(t, err)
+	batch1 := append(never1, recheck1...)
+	require.Len(t, batch1, 2)
+	for _, h := range batch1 {
+		require.True(t, demandSet[string(h)], "returned hash must come from search demand")
+	}
+	r.store.demandMu.Lock()
+	remaining := len(r.store.demand)
+	r.store.demandMu.Unlock()
+	require.Equal(t, 3, remaining, "unselected demand hashes must remain queued for subsequent cycles")
+
+	seen2 := make(map[string]struct{})
+	never2, recheck2, err := r.store.queryDemandHashes(ctx, pool, 24*time.Hour, 5, seen2)
+	require.NoError(t, err)
+	batch2 := append(never2, recheck2...)
+	require.Len(t, batch2, 3, "second cycle must drain the remaining 3 queued demand hashes")
+
+	// RunBatch should populate MeanConfidence from fresh tracker quorum observations.
+	r.scraper.scrape = func(_ context.Context, _ string, chunk []infohash.T) ([]scrapeItem, error) {
+		items := make([]scrapeItem, len(chunk))
+		for i := range items {
+			items[i] = scrapeItem{Seeders: 12, Leechers: 3, Completed: 40}
+		}
+		return items, nil
+	}
+	st, err := r.RunBatch(ctx, true)
+	require.NoError(t, err)
+	require.Equal(t, 10, st.Selected)
+	require.Equal(t, 10, st.Seeded)
+	require.Greater(t, st.MeanConfidence, 0.9, "2-tracker authoritative quorum must report high MeanConfidence")
+}
