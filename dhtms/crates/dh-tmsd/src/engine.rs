@@ -1279,7 +1279,13 @@ impl DaemonEngine {
         }
         if let Some(rec) = self.catalog.find_by_key(ct, source, id)? {
             if let Some(ov) = self.l0_catalog.read().get_by_entity_id(rec.entity_id) {
-                return Ok(Some(ov));
+                if ov.source == source
+                    && ov.id == id
+                    && (ct == 0 || ov.content_type == ct || ov.content_type == 0)
+                {
+                    return Ok(Some(ov));
+                }
+                return Ok(None);
             }
             return Ok(Some(rec));
         }
@@ -1302,6 +1308,38 @@ impl DaemonEngine {
             seen.insert(rec.entity_id);
             out.push(rec);
         }
+        Ok(out)
+    }
+
+    /// Resolve every verified catalog entity matching `(ct, source, id)` by
+    /// canonical key or alternate identifier (e.g. IMDb/TVDB mapped to multiple
+    /// TMDB records), deduplicated and ordered deterministically by entity_id.
+    pub fn resolve_entities(
+        &self,
+        ct: u8,
+        source: &str,
+        id: &str,
+    ) -> Result<Vec<ContentRecord>, DaemonError> {
+        let probe_cts: &[u8] = if ct == 0 {
+            &[0u8, 1u8, 2u8]
+        } else {
+            std::slice::from_ref(&ct)
+        };
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for &probe_ct in probe_cts {
+            if let Some(rec) = self.find_by_canonical(probe_ct, source, id)? {
+                if seen.insert(rec.entity_id) {
+                    out.push(rec);
+                }
+            }
+            for rec in self.find_by_alt_id(probe_ct, source, id)? {
+                if seen.insert(rec.entity_id) {
+                    out.push(rec);
+                }
+            }
+        }
+        out.sort_unstable_by_key(|r| r.entity_id);
         Ok(out)
     }
 
@@ -1663,51 +1701,65 @@ impl DaemonEngine {
         let now_m = now_epoch_ms();
         self.policy.lease().check(now_m)?;
 
-        let mut entity_id = req.entity_id;
-        let mut entity_found = entity_id != 0;
+        let mut entity_ids: Vec<u32> = if req.entity_id != 0 {
+            vec![req.entity_id]
+        } else {
+            Vec::new()
+        };
+        let mut entity_found = !entity_ids.is_empty();
         let mut effective_ct = req.content_type;
         let mut titles = req.titles;
         let mut year = req.year;
-        if entity_id == 0 && !req.content_id.is_empty() {
+        if entity_ids.is_empty() && !req.content_id.is_empty() {
             let src = if req.content_source.is_empty() {
                 "tmdb"
             } else {
                 req.content_source.as_str()
             };
-            let mut resolved = self.find_by_canonical(effective_ct, src, &req.content_id)?;
-            if resolved.is_none() {
-                resolved = self
-                    .find_by_alt_id(effective_ct, src, &req.content_id)?
-                    .into_iter()
-                    .next();
-            }
-            if resolved.is_none() && effective_ct == 0 {
-                for probe_ct in [1u8, 2u8] {
-                    resolved = self.find_by_canonical(probe_ct, src, &req.content_id)?;
-                    if resolved.is_none() {
-                        resolved = self
-                            .find_by_alt_id(probe_ct, src, &req.content_id)?
-                            .into_iter()
-                            .next();
-                    }
-                    if resolved.is_some() {
-                        break;
-                    }
-                }
-            }
-            if let Some(rec) = resolved {
+            let resolved = self.resolve_entities(effective_ct, src, &req.content_id)?;
+            if !resolved.is_empty() {
                 entity_found = true;
-                entity_id = rec.entity_id;
-                if effective_ct == 0 {
-                    effective_ct = rec.content_type;
+                let collect_titles = !req.linked_only && titles.is_empty();
+                let mut seen_titles = HashSet::new();
+                let mut common_ct: Option<u8> = None;
+                let mut mixed_ct = false;
+                let mut common_year: Option<u16> = None;
+                let mut mixed_year = false;
+                for rec in resolved {
+                    entity_ids.push(rec.entity_id);
+                    if rec.content_type != 0 {
+                        match common_ct {
+                            None => common_ct = Some(rec.content_type),
+                            Some(c) if c != rec.content_type => mixed_ct = true,
+                            _ => {}
+                        }
+                    }
+                    if rec.year != 0 {
+                        match common_year {
+                            None => common_year = Some(rec.year),
+                            Some(y) if y != rec.year => mixed_year = true,
+                            _ => {}
+                        }
+                    }
+                    if collect_titles {
+                        if !rec.title.is_empty() && seen_titles.insert(rec.title.clone()) {
+                            titles.push(rec.title);
+                        }
+                        if !rec.original_title.is_empty()
+                            && seen_titles.insert(rec.original_title.clone())
+                        {
+                            titles.push(rec.original_title);
+                        }
+                    }
                 }
-                if year == 0 {
-                    year = rec.year;
+                if effective_ct == 0 && !mixed_ct {
+                    if let Some(c) = common_ct {
+                        effective_ct = c;
+                    }
                 }
-                if !req.linked_only && titles.is_empty() {
-                    titles.push(rec.title);
-                    if !rec.original_title.is_empty() {
-                        titles.push(rec.original_title);
+                if year == 0 && !mixed_year {
+                    if let Some(y) = common_year {
+                        year = y;
                     }
                 }
             }
@@ -1720,8 +1772,8 @@ impl DaemonEngine {
         } else {
             None
         };
-        let (linked_ids, unlinked_ids) = self.search.lookup_entity_with_fallback_filtered(
-            entity_id,
+        let (linked_ids, unlinked_ids) = self.search.lookup_entities_with_fallback_filtered(
+            &entity_ids,
             if req.linked_only { &[] } else { &titles },
             effective_ct,
             year,

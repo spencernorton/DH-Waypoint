@@ -80,6 +80,7 @@ type Syncer struct {
 	bootstrapped          bool
 	lastLSN               uint64
 	lastGenerationID      uint64
+	lastNumDocs           int
 	lastBuildAt           time.Time
 	lastCatalogSyncAt     time.Time
 	catalogEntity         map[catalogDigest]uint32
@@ -125,13 +126,14 @@ func newSyncerWithDB(
 		logger = zap.NewNop().Sugar()
 	}
 	return &Syncer{
-		pool:          db,
-		client:        client,
-		policy:        policy,
-		cfg:           cfg,
-		metrics:       metrics,
-		logger:        logger.Named(syncWorkerKey),
-		catalogEntity: make(map[catalogDigest]uint32),
+		pool:                db,
+		client:              client,
+		policy:              policy,
+		cfg:                 cfg,
+		metrics:             metrics,
+		logger:              logger.Named(syncWorkerKey),
+		catalogEntity:       make(map[catalogDigest]uint32),
+		audioCatchupThrough: -1,
 	}
 }
 
@@ -576,12 +578,14 @@ ORDER BY type, source, id`)
 		s.lastSeenSeq = snapMaxSeq
 	}
 	s.lastGenerationID = resp.GenerationID
+	s.lastNumDocs = resp.NumDocs
 	s.lastBuildAt = time.Now()
 	s.lastCatalogSyncAt = snapshotCatalogAt
 	s.catalogEntity = entityMap
 	s.pendingRebuild = false
 	s.firstNewHashAt = time.Time{}
 	s.lastRegistrySig = regSig
+	s.saveCheckpointLocked(ctx, resp.NumDocs)
 
 	// If a revocation arrived mid-build after the snapshot began, immediately
 	// expire the newly swapped generation's lease so reads stay fail-closed
@@ -972,10 +976,15 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		s.metrics.RecordSync("incremental", "error")
 		return fmt.Errorf("dhtms sync: health check: %w", err)
 	}
+	recovered := false
 	if !s.bootstrapped || health.GenerationID == 0 || health.GenerationID != s.lastGenerationID {
-		policyChanged := !s.bootstrapped || health.GenerationID == 0 || s.policy.RequiresEnglishMainAudio() || health.GenerationID != s.lastGenerationID
-		_, _, err := s.fullBuildLocked(ctx, policyChanged)
-		return err
+		if !s.bootstrapped && s.tryRecoverFromCheckpointLocked(ctx, health) {
+			recovered = true
+		} else {
+			policyChanged := !s.bootstrapped || health.GenerationID == 0 || s.policy.RequiresEnglishMainAudio() || health.GenerationID != s.lastGenerationID
+			_, _, err := s.fullBuildLocked(ctx, policyChanged)
+			return err
+		}
 	}
 	s.metrics.SetGeneration(health.GenerationID)
 
@@ -1043,10 +1052,10 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		markRebuild()
 	}
 
-	// When the governance lease is currently closed, drain all queued outbox
-	// batches before renewing the lease so pending revocations are guaranteed
-	// to apply before dh-tmsd resumes serving.
-	morePending, err := s.drainOutboxLocked(ctx, &nextLSN, !health.LeaseActive || catchingUp, catchingUp, markRebuild)
+	// When the governance lease is currently closed or we just recovered from a
+	// persisted checkpoint, drain all queued outbox batches before renewing the
+	// lease so every pending revocation and mutation applies before serving.
+	morePending, err := s.drainOutboxLocked(ctx, &nextLSN, !health.LeaseActive || catchingUp || recovered, catchingUp, markRebuild)
 	if err != nil {
 		return err
 	}
@@ -1222,6 +1231,9 @@ func (s *Syncer) drainOutboxLocked(
 		}
 		if _, delErr := s.pool.Exec(ctx, `DELETE FROM dhtms_outbox WHERE seq = ANY($1::bigint[])`, seqs); delErr != nil {
 			s.logger.Warnw("delete processed dhtms_outbox rows failed", "count", len(seqs), "error", delErr)
+		}
+		if catalogDirty {
+			s.saveCheckpointLocked(ctx, s.lastNumDocs)
 		}
 		s.metrics.AddOutboxApplied(len(seqs))
 		s.metrics.RecordSync("incremental", "ok")

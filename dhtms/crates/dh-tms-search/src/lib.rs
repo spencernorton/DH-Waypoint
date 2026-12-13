@@ -2186,6 +2186,43 @@ impl CustomSearchPlane {
         now_epoch_sec: u32,
         now_ms: u64,
     ) -> Result<(Vec<u32>, Vec<u32>), SearchError> {
+        let entity_ids = if entity_id == 0 {
+            &[][..]
+        } else {
+            std::slice::from_ref(&entity_id)
+        };
+        self.lookup_entities_with_fallback_filtered(
+            entity_ids,
+            titles_and_aliases,
+            ct_filter,
+            canonical_year,
+            season_ep,
+            doc_pred,
+            policy,
+            tier,
+            core,
+            limit,
+            now_epoch_sec,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lookup_entities_with_fallback_filtered(
+        &self,
+        entity_ids: &[u32],
+        titles_and_aliases: &[String],
+        ct_filter: u8,
+        canonical_year: u16,
+        season_ep: Option<(u16, Option<u16>)>,
+        doc_pred: Option<&dyn Fn(u32) -> bool>,
+        policy: &PolicyPlane,
+        tier: PolicyTier,
+        core: &CorePlane,
+        limit: usize,
+        now_epoch_sec: u32,
+        now_ms: u64,
+    ) -> Result<(Vec<u32>, Vec<u32>), SearchError> {
         policy.lease().check(now_ms)?;
         if limit == 0 {
             return Ok((Vec::new(), Vec::new()));
@@ -2194,15 +2231,24 @@ impl CustomSearchPlane {
         let mask = snap.bitmap_for(tier);
         let metas = core.metas();
 
-        let mut linked_bm = match (entity_id, season_ep) {
-            (0, _) => RoaringBitmap::new(),
-            (id, Some((s, ep))) => self.episode_mask(Some(id), s, ep)?,
-            (id, None) => self.entity_bms.get_bitmap(id as u64)?.unwrap_or_default(),
-        };
+        let mut linked_bm = RoaringBitmap::new();
+        for &id in entity_ids {
+            if id == 0 {
+                continue;
+            }
+            match season_ep {
+                Some((s, ep)) => linked_bm |= self.episode_mask(Some(id), s, ep)?,
+                None => {
+                    if let Some(bm) = self.entity_bms.get_bitmap(id as u64)? {
+                        linked_bm |= bm;
+                    }
+                }
+            }
+        }
         linked_bm &= mask;
 
         let has_l0 = self.l0.has_entries();
-        let live_links = self.l0.entity_hits(entity_id, season_ep, &mut linked_bm);
+        let live_links = self.l0.entities_hits(entity_ids, season_ep, &mut linked_bm);
         let mut linked_keys: Vec<_> = linked_bm
             .iter()
             .filter(|&d| {
@@ -2230,6 +2276,7 @@ impl CustomSearchPlane {
             linked_keys.truncate(limit);
         }
         linked_keys.sort_unstable();
+        linked_keys.dedup_by_key(|&mut (_, d)| d);
         let mut linked: Vec<u32> = linked_keys.into_iter().map(|(_, d)| d).collect();
 
         if linked.len() >= limit || titles_and_aliases.is_empty() {

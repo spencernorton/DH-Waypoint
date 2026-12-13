@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
-	"unicode"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
@@ -94,27 +93,11 @@ func publicationPayloadReason(src source, kind string) string {
 	}
 	mediaBytes := int64(0)
 	for index, p := range paths {
-		for _, r := range p {
-			if unicode.IsControl(r) || r >= 0x202a && r <= 0x202e || r >= 0x2066 && r <= 0x2069 {
-				return "unsafe_media_path"
-			}
+		base, ext, safe := ValidateMediaPath(p)
+		if !safe {
+			return "unsafe_media_path"
 		}
-		for _, part := range strings.Split(strings.ReplaceAll(p, "\\", "/"), "/") {
-			if part == "" || part == "." || part == ".." || strings.Contains(part, ":") {
-				return "unsafe_media_path"
-			}
-		}
-		base := p
-		if i := strings.LastIndexAny(base, "/\\"); i >= 0 {
-			base = base[i+1:]
-		}
-		base = strings.ToLower(strings.TrimRight(strings.TrimSpace(base), ". "))
-		ext := ""
-		if i := strings.LastIndexByte(base, '.'); i >= 0 {
-			ext = base[i+1:]
-		}
-		switch ext {
-		case "exe", "scr", "com", "pif", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "lnk", "hta", "msi", "msix", "dll", "cpl", "jar", "zip", "zipx", "rar", "7z", "gz", "bz2", "xz", "iso", "dmg":
+		if IsDangerousMediaExt(ext) {
 			return "unsafe_media_payload"
 		}
 		if format, _ := mediaProbeFormat(base, kind); format != "" {
@@ -123,7 +106,7 @@ func publicationPayloadReason(src source, kind string) string {
 			} else {
 				mediaBytes += src.Files[index].Size
 			}
-		} else if !slices.Contains([]string{"srt", "ass", "ssa", "vtt", "sub", "idx", "nfo", "txt", "sfv", "md", "jpg", "jpeg", "png", "webp"}, ext) {
+		} else if !IsAllowedMediaSidecarExt(ext) {
 			return "unsupported_media_sidecar"
 		}
 	}

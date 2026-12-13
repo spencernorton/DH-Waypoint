@@ -1,4 +1,4 @@
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use crc32fast::Hasher as Crc32;
 use dh_tms_core::MetaRow;
 use dh_tms_grammar::{fold_accents_lowercase, parse_release_name, tokenize_alnum, EpisodeSpec};
@@ -367,31 +367,52 @@ impl L0Overlay {
             .collect()
     }
 
-    /// Read only index keys for linked search. Large file lists and term vectors
-    /// are needed only when hydrating hits on the final page.
-    pub(crate) fn entity_hits(
+    /// Read live L0 linked index keys for one or more verified entities from a
+    /// single snapshot, excluding superseded base docs and deduplicating doc IDs.
+    pub(crate) fn entities_hits(
         &self,
-        entity_id: u32,
+        entity_ids: &[u32],
         filter: Option<(u16, Option<u16>)>,
         base: &mut RoaringBitmap,
     ) -> Vec<(u32, u32)> {
         // Exclude old links and read replacements from one snapshot.
         let g = self.inner.read();
         *base -= &g.superseded_base;
-        let Some(ids) = g.entity_idx.get(&entity_id) else {
+        if entity_ids.is_empty() {
             return Vec::new();
+        }
+        let mut out = Vec::new();
+        let dedup_needed = entity_ids.len() > 1;
+        let mut seen = if dedup_needed {
+            Some(AHashSet::new())
+        } else {
+            None
         };
-        ids.iter()
-            .filter_map(|&id| {
-                let doc = g.docs.get(&id)?;
-                if let Some((season, episode)) = filter {
-                    if !doc_matches_episode(&doc.episodes, season, episode) {
-                        return None;
+        for &entity_id in entity_ids {
+            if entity_id == 0 {
+                continue;
+            }
+            let Some(ids) = g.entity_idx.get(&entity_id) else {
+                continue;
+            };
+            for &id in ids {
+                if let Some(ref mut s) = seen {
+                    if !s.insert(id) {
+                        continue;
                     }
                 }
-                Some((id, doc.published_epoch))
-            })
-            .collect()
+                let Some(doc) = g.docs.get(&id) else {
+                    continue;
+                };
+                if let Some((season, episode)) = filter {
+                    if !doc_matches_episode(&doc.episodes, season, episode) {
+                        continue;
+                    }
+                }
+                out.push((id, doc.published_epoch));
+            }
+        }
+        out
     }
 
     pub fn has_v1_hash(&self, doc_id: u32) -> bool {

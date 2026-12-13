@@ -46,8 +46,10 @@ func NewLocalSearch(backend search.Search, cfg Config) LocalSearch {
 }
 
 // NewAdmissionSearch keeps all attributes used for identification, episode
-// feasibility and curation, without fetching collections or source descriptions.
+// feasibility, alternate-title resolution, and curation, without fetching
+// collections or source descriptions.
 func NewAdmissionSearch(backend search.Search, cfg Config) LocalSearch {
+	cfg.AltTitleMatch = true
 	return newLocalSearch(backend, cfg, true)
 }
 
@@ -217,7 +219,8 @@ func (l localSearch) contentCandidates(
 	items := make([]search.ContentResultItem, 0, limit)
 	seen := make(map[model.ContentRef]struct{}, limit)
 
-	for _, pass := range passes {
+	normQuery := normalizeTitleForMatch(foldTitlePunct(title))
+	for passIdx, pass := range passes {
 		if pass.query == "" {
 			continue
 		}
@@ -227,6 +230,7 @@ func (l localSearch) contentCandidates(
 			return nil, searchErr
 		}
 
+		exactYearHit := false
 		for _, item := range result.Items {
 			ref := item.Content.Ref()
 			if _, ok := seen[ref]; ok {
@@ -234,6 +238,20 @@ func (l localSearch) contentCandidates(
 			}
 			seen[ref] = struct{}{}
 			items = append(items, item)
+			if passIdx == 0 && !year.IsNil() && item.Content.ReleaseYear == year && normQuery != "" {
+				for _, candTitle := range contentMatchCandidates(item, l.altTitleMatch) {
+					if normalizeTitleForMatch(foldTitlePunct(candTitle)) == normQuery {
+						exactYearHit = true
+						break
+					}
+				}
+			}
+		}
+		// Fast-path: when the exact quoted phrase + exact release year already
+		// yielded a normalized exact-title hit, skip the broader fallback FTS
+		// passes to cut PostgreSQL lookup latency on common titles.
+		if exactYearHit {
+			break
 		}
 	}
 

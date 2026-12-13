@@ -29,10 +29,219 @@ type Store struct {
 	cursorMu            sync.Mutex
 	recheckCursorAt     time.Time
 	recheckCursorH      []byte
+	hotRecheckCursorAt  time.Time
+	hotRecheckCursorH   []byte
 	neverCursorH        []byte
 	payloadTableMu      sync.Mutex
 	payloadTableChecked bool
 	hasPayloadTable     bool
+
+	demandMu sync.Mutex
+	demand   map[string]time.Time
+}
+
+const (
+	maxDemandQueueSize = 2048
+	demandEntryTTL     = 30 * time.Minute
+	demandMinAgeCap    = 30 * time.Minute
+)
+
+// RecordSearchDemand enqueues info-hashes that users recently searched for so
+// SelectStale refreshes their seed/leech counts ahead of the background queue.
+func (s *Store) RecordSearchDemand(hashes [][]byte) {
+	if s == nil || len(hashes) == 0 {
+		return
+	}
+	now := time.Now()
+	s.demandMu.Lock()
+	defer s.demandMu.Unlock()
+	if s.demand == nil {
+		s.demand = make(map[string]time.Time, min(len(hashes), maxDemandQueueSize))
+	}
+	// Evict expired entries when approaching capacity.
+	if len(s.demand)+len(hashes) > maxDemandQueueSize {
+		cutoff := now.Add(-demandEntryTTL)
+		for k, ts := range s.demand {
+			if ts.Before(cutoff) {
+				delete(s.demand, k)
+			}
+		}
+	}
+	for _, h := range hashes {
+		if len(h) != 20 {
+			continue
+		}
+		if len(s.demand) >= maxDemandQueueSize {
+			if _, exists := s.demand[string(h)]; !exists {
+				break
+			}
+		}
+		s.demand[string(h)] = now
+	}
+}
+
+func (s *Store) snapshotDemand(maxCandidates int) [][]byte {
+	s.demandMu.Lock()
+	defer s.demandMu.Unlock()
+	if len(s.demand) == 0 {
+		return nil
+	}
+	now := time.Now()
+	cutoff := now.Add(-demandEntryTTL)
+	out := make([][]byte, 0, min(len(s.demand), maxCandidates))
+	for k, ts := range s.demand {
+		if ts.Before(cutoff) {
+			delete(s.demand, k)
+			continue
+		}
+		out = append(out, []byte(k))
+		if len(out) >= maxCandidates {
+			break
+		}
+	}
+	return out
+}
+
+func (s *Store) removeDemand(hashes [][]byte) {
+	if len(hashes) == 0 {
+		return
+	}
+	s.demandMu.Lock()
+	for _, h := range hashes {
+		delete(s.demand, string(h))
+	}
+	s.demandMu.Unlock()
+}
+
+// queryDemandHashes resolves up to limit recently searched hashes that pass
+// admission and are either never scraped or older than min(minAge, 30m).
+func (s *Store) queryDemandHashes(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	minAge time.Duration,
+	limit int,
+	seen map[string]struct{},
+) (neverHashes [][]byte, recheckHashes [][]byte, err error) {
+	if limit <= 0 {
+		return nil, nil, nil
+	}
+	cands := s.snapshotDemand(max(limit*4, 64))
+	if len(cands) == 0 {
+		return nil, nil, nil
+	}
+	demandAge := minAge
+	if demandAge > demandMinAgeCap {
+		demandAge = demandMinAgeCap
+	}
+	adm, admArgs := s.selectionAdmissionAt(4)
+	sql := `
+select t.info_hash, (s.info_hash is not null) as is_recheck
+from torrents t
+left join torrent_tracker_seeds s on s.info_hash = t.info_hash
+where t.info_hash = any($1::bytea[])
+  and (s.info_hash is null or s.checked_at < now() - make_interval(secs => $2))
+  AND ` + adm + `
+order by s.checked_at asc nulls first, t.info_hash asc
+limit $3::bigint`
+	args := append([]any{cands, demandAge.Seconds(), limit}, admArgs...)
+	rows, qErr := pool.Query(ctx, sql, args...)
+	if qErr != nil {
+		return nil, nil, qErr
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var h []byte
+		var isRecheck bool
+		if scanErr := rows.Scan(&h, &isRecheck); scanErr != nil {
+			return nil, nil, scanErr
+		}
+		if _, dup := seen[string(h)]; dup {
+			continue
+		}
+		seen[string(h)] = struct{}{}
+		if isRecheck {
+			recheckHashes = append(recheckHashes, h)
+		} else {
+			neverHashes = append(neverHashes, h)
+		}
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return nil, nil, rowsErr
+	}
+	// Clear the inspected candidates so fresh or denied hashes are not re-polled.
+	s.removeDemand(cands)
+	return neverHashes, recheckHashes, nil
+}
+
+// queryAdaptiveHotRechecks selects up to limit stale previously-checked hashes
+// prioritized by swarm activity/popularity (active seeders, peak_seeders >= 10)
+// or recent mapped release age (< 7 days) so user-relevant releases stay fresh
+// ahead of long-dead backlogs. Uses its own keyset cursor so cycles keep advancing.
+func (s *Store) queryAdaptiveHotRechecks(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	minAge time.Duration,
+	limit int,
+	afterAt time.Time,
+	afterHash []byte,
+	seen map[string]struct{},
+) (hashes [][]byte, lastAt time.Time, lastHash []byte, rawCount int, err error) {
+	if limit <= 0 {
+		return nil, afterAt, afterHash, 0, nil
+	}
+	const hotFilter = `(s.seeders > 0 or coalesce(s.peak_seeders, 0) >= 10 or (t.created_at >= now() - interval '7 days' and exists (select 1 from torrent_contents c where c.info_hash = t.info_hash)))`
+	var sql string
+	var args []any
+	if !afterAt.IsZero() && len(afterHash) > 0 {
+		adm, admArgs := s.selectionAdmissionAt(5)
+		sql = `
+select t.info_hash, s.checked_at
+from torrent_tracker_seeds s
+join torrents t on t.info_hash = s.info_hash
+where s.checked_at < now() - make_interval(secs => $1)
+  and ` + hotFilter + `
+  and (s.checked_at > $3 or (s.checked_at = $3 and t.info_hash > $4))
+  AND ` + adm + `
+order by s.checked_at asc, t.info_hash asc
+limit $2::bigint`
+		args = append([]any{minAge.Seconds(), limit, afterAt, afterHash}, admArgs...)
+	} else {
+		adm, admArgs := s.selectionAdmissionAt(3)
+		sql = `
+select t.info_hash, s.checked_at
+from torrent_tracker_seeds s
+join torrents t on t.info_hash = s.info_hash
+where s.checked_at < now() - make_interval(secs => $1)
+  and ` + hotFilter + `
+  AND ` + adm + `
+order by s.checked_at asc, t.info_hash asc
+limit $2::bigint`
+		args = append([]any{minAge.Seconds(), limit}, admArgs...)
+	}
+	rows, qErr := pool.Query(ctx, sql, args...)
+	if qErr != nil {
+		return nil, time.Time{}, nil, 0, qErr
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var h []byte
+		var checkedAt time.Time
+		if scanErr := rows.Scan(&h, &checkedAt); scanErr != nil {
+			return nil, time.Time{}, nil, rawCount, scanErr
+		}
+		rawCount++
+		lastAt = checkedAt
+		lastHash = append([]byte(nil), h...)
+		if _, dup := seen[string(h)]; dup {
+			continue
+		}
+		seen[string(h)] = struct{}{}
+		hashes = append(hashes, h)
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return nil, time.Time{}, nil, rawCount, rowsErr
+	}
+	return hashes, lastAt, lastHash, rawCount, nil
 }
 
 func NewStore(pool lazy.Lazy[*pgxpool.Pool], names ...*namepolicy.Policy) *Store {
@@ -287,6 +496,44 @@ limit $2::bigint`
 	return neverHashes, recheckHashes, nil
 }
 
+func (s *Store) queryRechecksWithWrap(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	minAge time.Duration,
+	limit int,
+	startAt time.Time,
+	startH []byte,
+	seen map[string]struct{},
+) (hashes [][]byte, nextAt time.Time, nextH []byte, err error) {
+	nextAt, nextH = startAt, startH
+	if limit <= 0 {
+		return nil, nextAt, nextH, nil
+	}
+	got, lastAt, lastH, rawN, qErr := s.queryRechecks(ctx, pool, minAge, limit, startAt, startH, seen)
+	if qErr != nil {
+		return nil, nextAt, nextH, qErr
+	}
+	hashes = append(hashes, got...)
+	if rawN == limit && !lastAt.IsZero() && len(lastH) > 0 {
+		return hashes, lastAt, lastH, nil
+	}
+	if !startAt.IsZero() && len(startH) > 0 {
+		// Exhausted the tail past the cursor; wrap cleanly to the start.
+		nextAt, nextH = time.Time{}, nil
+		if rem := limit - len(hashes); rem > 0 {
+			wrapGot, wAt, wH, wRaw, wErr := s.queryRechecks(ctx, pool, minAge, rem, time.Time{}, nil, seen)
+			if wErr != nil {
+				return nil, nextAt, nextH, wErr
+			}
+			hashes = append(hashes, wrapGot...)
+			if wRaw == rem && !wAt.IsZero() && len(wH) > 0 {
+				nextAt, nextH = wAt, wH
+			}
+		}
+	}
+	return hashes, nextAt, nextH, nil
+}
+
 // SelectStale returns up to limit info-hashes that have never been scraped or
 // whose last scrape is older than minAge. Up to a quarter of multi-item
 // batches prioritizes active payload-verified torrents so user-facing results
@@ -310,58 +557,73 @@ func (s *Store) SelectStale(ctx context.Context, minAge time.Duration, limit int
 	s.cursorMu.Lock()
 	startRecheckAt := s.recheckCursorAt
 	startRecheckH := append([]byte(nil), s.recheckCursorH...)
+	startHotAt := s.hotRecheckCursorAt
+	startHotH := append([]byte(nil), s.hotRecheckCursorH...)
 	startNeverH := append([]byte(nil), s.neverCursorH...)
 	s.cursorMu.Unlock()
 
 	seen := make(map[string]struct{}, limit)
+	var demandNever, demandRecheck [][]byte
 	var priorityNever, priorityRecheck [][]byte
 	if limit >= 4 {
-		prioLimit := limit / 4
-		pNever, pRecheck, pErr := s.queryPriorityApproved(ctx, pool, minAge, prioLimit, seen)
-		if pErr != nil {
-			return nil, fmt.Errorf("seeds: select priority approved: %w", pErr)
+		demandLimit := max(1, limit/8)
+		dNever, dRecheck, dErr := s.queryDemandHashes(ctx, pool, minAge, demandLimit, seen)
+		if dErr != nil {
+			return nil, fmt.Errorf("seeds: select demand hashes: %w", dErr)
 		}
-		priorityNever = pNever
-		priorityRecheck = pRecheck
+		demandNever = dNever
+		demandRecheck = dRecheck
+
+		prioLimit := limit / 4
+		if remPrio := prioLimit - len(demandNever) - len(demandRecheck); remPrio > 0 {
+			pNever, pRecheck, pErr := s.queryPriorityApproved(ctx, pool, minAge, remPrio, seen)
+			if pErr != nil {
+				return nil, fmt.Errorf("seeds: select priority approved: %w", pErr)
+			}
+			priorityNever = pNever
+			priorityRecheck = pRecheck
+		}
 	}
 
 	recheckTarget := limit / 2
-	recheckLimit := recheckTarget - len(priorityRecheck)
+	recheckLimit := recheckTarget - len(demandRecheck) - len(priorityRecheck)
 	if recheckLimit < 0 {
 		recheckLimit = 0
 	}
+	var hotRechecks [][]byte
+	nextHotAt := startHotAt
+	nextHotH := startHotH
+	if limit >= 4 && recheckLimit > 1 {
+		hotLimit := recheckLimit / 2
+		hGot, hAt, hH, hRaw, hErr := s.queryAdaptiveHotRechecks(ctx, pool, minAge, hotLimit, startHotAt, startHotH, seen)
+		if hErr != nil {
+			return nil, fmt.Errorf("seeds: select adaptive hot rechecks: %w", hErr)
+		}
+		hotRechecks = append(hotRechecks, hGot...)
+		if hRaw == hotLimit && !hAt.IsZero() && len(hH) > 0 {
+			nextHotAt = hAt
+			nextHotH = hH
+		} else if !startHotAt.IsZero() && len(startHotH) > 0 {
+			nextHotAt = time.Time{}
+			nextHotH = nil
+		}
+		recheckLimit -= len(hotRechecks)
+	}
+
 	var rechecks [][]byte
 	nextRecheckAt := startRecheckAt
 	nextRecheckH := startRecheckH
 
 	if recheckLimit > 0 {
-		got, lastAt, lastH, rawN, qErr := s.queryRechecks(ctx, pool, minAge, recheckLimit, startRecheckAt, startRecheckH, seen)
+		got, nAt, nH, qErr := s.queryRechecksWithWrap(ctx, pool, minAge, recheckLimit, startRecheckAt, startRecheckH, seen)
 		if qErr != nil {
 			return nil, fmt.Errorf("seeds: select stale rechecks: %w", qErr)
 		}
 		rechecks = append(rechecks, got...)
-		if rawN == recheckLimit && !lastAt.IsZero() && len(lastH) > 0 {
-			nextRecheckAt = lastAt
-			nextRecheckH = lastH
-		} else if !startRecheckAt.IsZero() && len(startRecheckH) > 0 {
-			// Exhausted the tail past the cursor; wrap cleanly to the start.
-			nextRecheckAt = time.Time{}
-			nextRecheckH = nil
-			if rem := recheckLimit - len(rechecks); rem > 0 {
-				wrapGot, wAt, wH, wRaw, wErr := s.queryRechecks(ctx, pool, minAge, rem, time.Time{}, nil, seen)
-				if wErr != nil {
-					return nil, fmt.Errorf("seeds: select stale rechecks wrap: %w", wErr)
-				}
-				rechecks = append(rechecks, wrapGot...)
-				if wRaw == rem && !wAt.IsZero() && len(wH) > 0 {
-					nextRecheckAt = wAt
-					nextRecheckH = wH
-				}
-			}
-		}
+		nextRecheckAt, nextRecheckH = nAt, nH
 	}
 
-	neverLimit := limit - len(priorityNever) - len(priorityRecheck) - len(rechecks)
+	neverLimit := limit - len(demandNever) - len(demandRecheck) - len(priorityNever) - len(priorityRecheck) - len(hotRechecks) - len(rechecks)
 	if neverLimit < 0 {
 		neverLimit = 0
 	}
@@ -376,8 +638,9 @@ func (s *Store) SelectStale(ctx context.Context, minAge time.Duration, limit int
 	}
 	linearNeverLimit := neverLimit - len(freshNever)
 	var excludeNever [][]byte
-	if len(priorityNever) > 0 || len(freshNever) > 0 {
-		excludeNever = make([][]byte, 0, len(priorityNever)+len(freshNever))
+	if len(demandNever) > 0 || len(priorityNever) > 0 || len(freshNever) > 0 {
+		excludeNever = make([][]byte, 0, len(demandNever)+len(priorityNever)+len(freshNever))
+		excludeNever = append(excludeNever, demandNever...)
 		excludeNever = append(excludeNever, priorityNever...)
 		excludeNever = append(excludeNever, freshNever...)
 	}
@@ -408,31 +671,14 @@ func (s *Store) SelectStale(ctx context.Context, minAge time.Duration, limit int
 		}
 	}
 
-	extraLimit := limit - len(priorityNever) - len(priorityRecheck) - len(rechecks) - len(freshNever) - len(neverChecked)
+	extraLimit := limit - len(demandNever) - len(demandRecheck) - len(priorityNever) - len(priorityRecheck) - len(hotRechecks) - len(rechecks) - len(freshNever) - len(neverChecked)
 	if extraLimit > 0 {
-		got, lastAt, lastH, rawN, qErr := s.queryRechecks(ctx, pool, minAge, extraLimit, nextRecheckAt, nextRecheckH, seen)
+		got, nAt, nH, qErr := s.queryRechecksWithWrap(ctx, pool, minAge, extraLimit, nextRecheckAt, nextRecheckH, seen)
 		if qErr != nil {
 			return nil, fmt.Errorf("seeds: select extra rechecks: %w", qErr)
 		}
 		rechecks = append(rechecks, got...)
-		if rawN == extraLimit && !lastAt.IsZero() && len(lastH) > 0 {
-			nextRecheckAt = lastAt
-			nextRecheckH = lastH
-		} else if !nextRecheckAt.IsZero() && len(nextRecheckH) > 0 {
-			nextRecheckAt = time.Time{}
-			nextRecheckH = nil
-			if rem := extraLimit - len(got); rem > 0 {
-				wrapGot, wAt, wH, wRaw, wErr := s.queryRechecks(ctx, pool, minAge, rem, time.Time{}, nil, seen)
-				if wErr != nil {
-					return nil, fmt.Errorf("seeds: select extra rechecks wrap: %w", wErr)
-				}
-				rechecks = append(rechecks, wrapGot...)
-				if wRaw == rem && !wAt.IsZero() && len(wH) > 0 {
-					nextRecheckAt = wAt
-					nextRecheckH = wH
-				}
-			}
-		}
+		nextRecheckAt, nextRecheckH = nAt, nH
 	}
 
 	s.cursorMu.Lock()
@@ -441,18 +687,26 @@ func (s *Store) SelectStale(ctx context.Context, minAge time.Duration, limit int
 		s.recheckCursorAt = nextRecheckAt
 		s.recheckCursorH = append([]byte(nil), nextRecheckH...)
 	}
+	if s.hotRecheckCursorAt.Equal(startHotAt) && bytes.Equal(s.hotRecheckCursorH, startHotH) {
+		s.hotRecheckCursorAt = nextHotAt
+		s.hotRecheckCursorH = append([]byte(nil), nextHotH...)
+	}
 	if bytes.Equal(s.neverCursorH, startNeverH) {
 		s.neverCursorH = append([]byte(nil), nextNeverH...)
 	}
 	s.cursorMu.Unlock()
 
-	// Preserve never-checked first (priority approved, then fresh <48h movie/TV,
-	// then linear backlog), followed by oldest rechecks.
-	out := make([][]byte, 0, len(priorityNever)+len(freshNever)+len(neverChecked)+len(priorityRecheck)+len(rechecks))
+	// Preserve priority order: recently-searched demand & payload-approved first,
+	// then fresh never-checked & linear backlog, then active/popular rechecks,
+	// then oldest long-tail rechecks.
+	out := make([][]byte, 0, len(demandNever)+len(priorityNever)+len(freshNever)+len(neverChecked)+len(demandRecheck)+len(priorityRecheck)+len(hotRechecks)+len(rechecks))
+	out = append(out, demandNever...)
 	out = append(out, priorityNever...)
 	out = append(out, freshNever...)
 	out = append(out, neverChecked...)
+	out = append(out, demandRecheck...)
 	out = append(out, priorityRecheck...)
+	out = append(out, hotRechecks...)
 	out = append(out, rechecks...)
 	return out, nil
 }

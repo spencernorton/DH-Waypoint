@@ -3,6 +3,7 @@ package dhtcrawler
 import (
 	"context"
 	"net/netip"
+	"time"
 
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/responder"
@@ -47,7 +48,7 @@ func (c *crawler) runAnnouncedPeers(ctx context.Context) {
 			if !protocol.IsPublicAddr(ap.Addr.Addr()) || ap.Addr.Port() == 0 {
 				continue
 			}
-			if c.ignoreHashes != nil && c.ignoreHashes.testAndAdd(ap.InfoHash) {
+			if !c.acceptDiscoveredHash(ap.InfoHash, time.Now()) {
 				continue
 			}
 			nodeAddr := ap.From

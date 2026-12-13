@@ -147,6 +147,13 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 	if err != nil {
 		return err
 	}
+	var bundleWriteMode filebundles.WriteMode
+	if len(files) > 0 {
+		bundleWriteMode, err = filebundles.WriteModeFromEnv()
+		if err != nil {
+			return err
+		}
+	}
 
 	err = q.Transaction(func(tx *dao.Query) error {
 		baseDB := tx.WithContext(ctx).Torrent.UnderlyingDB()
@@ -167,11 +174,7 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 
 		// 2. Persist compact torrent_file_bundles (never legacy torrent_files).
 		if len(files) > 0 {
-			mode, merr := filebundles.WriteModeFromEnv()
-			if merr != nil {
-				return merr
-			}
-			if err := filebundles.PersistTorrentFiles(ctx, tx.WithContext(ctx).TorrentFile.UnderlyingDB(), mode, files); err != nil {
+			if err := filebundles.PersistTorrentFiles(ctx, tx.WithContext(ctx).TorrentFile.UnderlyingDB(), bundleWriteMode, files); err != nil {
 				return fmt.Errorf("commit file bundles: %w", err)
 			}
 		}
@@ -211,16 +214,21 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 			return fmt.Errorf("commit torrent_sources: %w", err)
 		}
 
-		// 6. Read final trigger-maintained source_revision after all source table inserts.
+		// 6. Read (or seed) final trigger-maintained source_revision in one round trip.
 		var sourceRev int64
-		if err := newDB().Raw(`SELECT revision FROM processor_publication_sources WHERE info_hash = ?`, rel.Identity).Scan(&sourceRev).Error; err != nil {
+		if err := newDB().Raw(`WITH ins AS (
+			INSERT INTO processor_publication_sources(info_hash, revision) VALUES (?, 1)
+			ON CONFLICT(info_hash) DO NOTHING
+			RETURNING revision
+		)
+		SELECT revision FROM ins
+		UNION ALL
+		SELECT revision FROM processor_publication_sources WHERE info_hash = ?
+		LIMIT 1`, rel.Identity, rel.Identity).Scan(&sourceRev).Error; err != nil {
 			return fmt.Errorf("read publication source revision: %w", err)
 		}
 		if sourceRev <= 0 {
 			sourceRev = 1
-			if err := newDB().Exec(`INSERT INTO processor_publication_sources(info_hash, revision) VALUES (?, 1) ON CONFLICT(info_hash) DO NOTHING`, rel.Identity).Error; err != nil {
-				return fmt.Errorf("seed publication source revision: %w", err)
-			}
 		}
 
 		// 7. Pass exact processor receipt JSON via transaction-local GUC so PG's own

@@ -1029,3 +1029,188 @@ fn test_swarm_auth_wal_catalog_wal_truncation_and_l0_title_term_replay() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn ambiguous_alt_id_lookup_returns_all_verified_entities_and_dedups() {
+    use dh_tmsd::engine::{
+        CatalogAltIdentifier, CatalogUpsertRequest, L0UpsertItem, L0UpsertRequest, LookupRequest,
+    };
+    let base = std::env::temp_dir().join(format!(
+        "dh_tmsd_ambig_alt_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let db_root = base.join("db");
+    let wal_dir = base.join("wal");
+    std::fs::create_dir_all(&db_root).unwrap();
+    std::fs::create_dir_all(&wal_dir).unwrap();
+
+    let h_a1 = "1111111111111111111111111111111111111101";
+    let h_b1 = "1111111111111111111111111111111111111102";
+    let h_b2 = "1111111111111111111111111111111111111103";
+    let h_l0 = "1111111111111111111111111111111111111104";
+
+    let ndjson = format!(
+        concat!(
+            "{{\"kind\":\"header\",\"pg_lsn\":10,\"lease_ttl_ms\":60000,\"pg_lsn_text\":\"0/10\"}}\n",
+            "{{\"kind\":\"catalog\",\"entity_id\":1,\"content_type\":2,\"source\":\"tmdb\",\"id\":\"1001\",\"title\":\"Shared Show Alpha\",\"year\":2022,\"alt_identifiers\":[[\"imdb\",\"tt9000001\"],[\"tvdb\",\"550001\"]]}}\n",
+            "{{\"kind\":\"catalog\",\"entity_id\":2,\"content_type\":2,\"source\":\"tmdb\",\"id\":\"1002\",\"title\":\"Shared Show Beta\",\"year\":2022,\"alt_identifiers\":[[\"imdb\",\"tt9000001\"],[\"tvdb\",\"550001\"]]}}\n",
+            "{{\"kind\":\"catalog\",\"entity_id\":3,\"content_type\":1,\"source\":\"tmdb\",\"id\":\"2001\",\"title\":\"Shared Movie\",\"year\":2022,\"alt_identifiers\":[[\"imdb\",\"tt9000001\"]]}}\n",
+            "{{\"kind\":\"doc\",\"info_hash_v1\":\"{h_a1}\",\"name\":\"Shared.Show.Alpha.S01E02.1080p.WEB-DL\",\"content_type\":2,\"entity_id\":1,\"year\":2022,\"published_epoch\":1700000100,\"created_epoch\":1700000100,\"pub_approved\":true,\"episodes_json\":\"{{\\\"1\\\":[2]}}\"}}\n",
+            "{{\"kind\":\"doc\",\"info_hash_v1\":\"{h_b1}\",\"name\":\"Shared.Show.Beta.S01E02.2160p.WEB-DL\",\"content_type\":2,\"entity_id\":2,\"year\":2022,\"published_epoch\":1700000300,\"created_epoch\":1700000300,\"pub_approved\":true,\"episodes_json\":\"{{\\\"1\\\":[2]}}\"}}\n",
+            "{{\"kind\":\"doc\",\"info_hash_v1\":\"{h_b2}\",\"name\":\"Shared.Movie.2022.1080p.BluRay\",\"content_type\":1,\"entity_id\":3,\"year\":2022,\"published_epoch\":1700000200,\"created_epoch\":1700000200,\"pub_approved\":true}}\n"
+        ),
+        h_a1 = h_a1,
+        h_b1 = h_b1,
+        h_b2 = h_b2,
+    );
+
+    let host = EngineHost::open_or_init(&db_root, &wal_dir, 1, 60_000, false).unwrap();
+    host.build_and_swap(std::io::Cursor::new(ndjson)).unwrap();
+    let eng = host.load();
+
+    // Add a live L0 entity and doc sharing the same TVDB/IMDb ID.
+    let l0_cat = eng
+        .handle_catalog_upsert(CatalogUpsertRequest {
+            content_type: 2,
+            source: "tmdb".into(),
+            id: "1003".into(),
+            title: "Shared Show Gamma".into(),
+            original_title: String::new(),
+            release_year: 2022,
+            adult: false,
+            alt_identifiers: vec![
+                CatalogAltIdentifier {
+                    source: "imdb".into(),
+                    id: "tt9000001".into(),
+                },
+                CatalogAltIdentifier {
+                    source: "tvdb".into(),
+                    id: "550001".into(),
+                },
+            ],
+        })
+        .unwrap();
+    let l0_resp = eng
+        .handle_l0_upsert(L0UpsertRequest {
+            sync: true,
+            docs: vec![L0UpsertItem {
+                doc_id: None,
+                info_hash_v1: Some(h_l0.into()),
+                info_hash_v2: None,
+                name: "Shared.Show.Gamma.S01E02.1080p.WEB-DL".into(),
+                size_bytes: 2_000_000_000,
+                content_type: 2,
+                entity_id: l0_cat.entity_id,
+                year: 2022,
+                published_epoch: 1700000400,
+                created_epoch: 1700000400,
+                resolution: 3,
+                is_anime: false,
+                is_3d: false,
+                video_3d: 0,
+                video_source: 0,
+                video_codec: 0,
+                files_count: 1,
+                file_paths: Vec::new(),
+                files: Vec::new(),
+                episodes_json: Some("{\"1\":[2]}".into()),
+                release_group: None,
+                seeders_authoritative: true,
+                tracker_checked_at: 1700000400,
+            }],
+        })
+        .unwrap();
+    let dyn_id = l0_resp.doc_ids[0];
+    let grant_body = format!(
+        r#"{{"ops":[{{"op":"grant_base","doc_id":{dyn_id}}},{{"op":"grant_pub","doc_id":{dyn_id}}}],"pg_lsn":11,"sync":true,"rebuild_snapshot":true}}"#
+    );
+    eng.handle_policy_batch(grant_body.as_bytes()).unwrap();
+
+    // TVDB lookup with season+episode must find all 3 TV entities (base entity 1, base entity 2, L0 entity 3)
+    // ordered newest-first before pagination.
+    let tv_lu = eng
+        .handle_lookup(LookupRequest {
+            linked_only: true,
+            entity_id: 0,
+            content_type: 2,
+            content_source: "tvdb".into(),
+            content_id: "550001".into(),
+            titles: Vec::new(),
+            year: 0,
+            season: Some(1),
+            episode: Some(2),
+            tier: "pub".into(),
+            limit: 10,
+            include_files: false,
+            require_v1: true,
+            now_epoch: None,
+        })
+        .unwrap();
+    assert!(tv_lu.entity_found);
+    let tv_hashes: Vec<&str> = tv_lu
+        .linked
+        .iter()
+        .filter_map(|h| h.info_hash_v1.as_deref())
+        .collect();
+    assert_eq!(tv_hashes, vec![h_l0, h_b1, h_a1]);
+
+    // Limit=2 must take the 2 newest across ALL matching entities, not just the first entity.
+    let tv_lu_paged = eng
+        .handle_lookup(LookupRequest {
+            linked_only: true,
+            entity_id: 0,
+            content_type: 2,
+            content_source: "tvdb".into(),
+            content_id: "550001".into(),
+            titles: Vec::new(),
+            year: 0,
+            season: Some(1),
+            episode: Some(2),
+            tier: "pub".into(),
+            limit: 2,
+            include_files: false,
+            require_v1: true,
+            now_epoch: None,
+        })
+        .unwrap();
+    let paged_hashes: Vec<&str> = tv_lu_paged
+        .linked
+        .iter()
+        .filter_map(|h| h.info_hash_v1.as_deref())
+        .collect();
+    assert_eq!(paged_hashes, vec![h_l0, h_b1]);
+
+    // Type-agnostic IMDb lookup (content_type=0) must merge both movie (ct=1) and TV (ct=2) entities.
+    let all_lu = eng
+        .handle_lookup(LookupRequest {
+            linked_only: true,
+            entity_id: 0,
+            content_type: 0,
+            content_source: "imdb".into(),
+            content_id: "tt9000001".into(),
+            titles: Vec::new(),
+            year: 0,
+            season: None,
+            episode: None,
+            tier: "pub".into(),
+            limit: 10,
+            include_files: false,
+            require_v1: true,
+            now_epoch: None,
+        })
+        .unwrap();
+    assert!(all_lu.entity_found);
+    let all_hashes: Vec<&str> = all_lu
+        .linked
+        .iter()
+        .filter_map(|h| h.info_hash_v1.as_deref())
+        .collect();
+    assert_eq!(all_hashes, vec![h_l0, h_b1, h_b2, h_a1]);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -8,6 +8,8 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/ktable"
 )
 
+const baseSampleInfoHashesBatch = 60
+
 // nextSampleInterval is the backoff this crawler will wait before
 // re-querying a given peer's BEP-51 endpoint.
 //
@@ -60,8 +62,13 @@ func (c *crawler) getNodesForSampleInfoHashes(ctx context.Context) {
 	}
 
 	for {
-		peers := c.kTable.GetNodesForSampleInfoHashes(60)
+		batchSize := c.discovery.SampleBatchSize(baseSampleInfoHashesBatch)
+		peers := c.kTable.GetNodesForSampleInfoHashes(batchSize)
 		for _, p := range peers {
+			if c.discovery.ShouldSkipSampleNode(p.Addr()) {
+				c.discovery.observe("sample", "skipped_cooldown", 1)
+				continue
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -70,7 +77,11 @@ func (c *crawler) getNodesForSampleInfoHashes(ctx context.Context) {
 			}
 		}
 
-		<-time.After(time.Second)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
 	}
 }
 
@@ -82,17 +93,21 @@ func (c *crawler) runSampleInfoHashes(ctx context.Context) {
 
 		res, err := c.client.SampleInfoHashes(ctx, n.Addr(), c.soughtNodeID.Get())
 		if err != nil {
+			c.discovery.RecordSampleOutcome(n.Addr(), false, baseSampleInfoHashesBatch)
+			c.discovery.observe("sample", "timeout", 1)
 			c.kTable.BatchCommand(
 				ktable.DropNode{ID: n.ID(), Reason: fmt.Errorf("sample_infohashes failed: %w", err)},
 			)
 
 			return
 		}
+		c.discovery.RecordSampleOutcome(n.Addr(), true, baseSampleInfoHashesBatch)
+		c.discovery.observe("sample", "ok", 1)
 
 		var discoveredHashes []nodeHasPeersForHash
-
+		now := time.Now()
 		for _, s := range res.Samples {
-			if !c.ignoreHashes.testAndAdd(s) {
+			if c.acceptDiscoveredHash(s, now) {
 				discoveredHashes = append(discoveredHashes, nodeHasPeersForHash{
 					infoHash: s,
 					node:     n.Addr(),
