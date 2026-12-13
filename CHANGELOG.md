@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- DH-TMS ID lookups (`IMDb`, `TVDB`, `TMDB`, and type-agnostic queries) now resolve every verified matching catalog entity across both base and live L0 catalogs, merging and deduplicating linked hits before ranking and pagination.
+## 7.3.2 — 2026-12-13
+
+- DH-TMS ID lookups (`IMDb`, `TVDB`, `TMDB`, and type-agnostic queries) now resolve every verified matching catalog entity across both base and live L0 catalogs, merging and deduplicating linked hits before ranking and pagination, with per-entity `(content_type, title, year)` unlinked fallback pairing.
 - Seed refresh cycles now scrape and persist results incrementally in waves, isolate responsive and slow trackers onto independent concurrency lanes with adaptive cooldown backoff, classify swarms into `seeded`, `leecher_only`, `inactive`, and `unknown` with age-weighted observation confidence, and prioritize recently searched, active/popular, and recent releases ahead of long-dead backlogs.
 - Admission catalog mapping now extracts and reconciles explicit IMDb/TMDB/TVDB identifiers, merges processor-extracted season/episode metadata, enables local alternate-title matching with fast exact-year early exit, coalesces concurrent/repeated lookups via a bounded TTL + singleflight cache, applies confidence-based disambiguation for obscure unvoted namesakes, and queues promising unmatched releases for bounded retries with short negative-cache TTLs.
 - DHT discovery now applies AIMD adaptive `sample_infohashes` batch pacing, per-node timeout cooldowns, reliability-ranked bounded parallel BEP-9 metadata retrieval, early Bloom/CSAM/negative-cache deduplication, per-stage yield metrics, and bootstrap DNS failure backoff while dropping the defunct `dht.aelitis.com` router.
