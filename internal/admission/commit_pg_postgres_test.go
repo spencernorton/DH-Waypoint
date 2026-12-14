@@ -18,6 +18,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dhtms"
 	"github.com/spencernorton/DH-Waypoint/internal/database/migrations"
+	"github.com/spencernorton/DH-Waypoint/internal/database/query"
 	"github.com/spencernorton/DH-Waypoint/internal/database/search"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
@@ -225,6 +226,83 @@ func TestPGCommitterDirectAudioGUCAndRollbackPostgres(t *testing.T) {
 	var visibleCount int64
 	require.NoError(t, gdb.Table("torrents").Where("torrents.info_hash = ?", goodHash.Bytes()).Where(gateExpr).Count(&visibleCount).Error)
 	require.Equal(t, int64(1), visibleCount, "admitted mapped release must immediately satisfy serving PublicationGateCondition")
+
+	t.Run("daily episode retains its air date through admission and search", func(t *testing.T) {
+		meta := makeValidatedTorrent(703, "Synthetic.Nightly.2024.02.29.1080p.WEB.mkv", false, nil, 900_000_000)
+		torrent := model.TorrentFromMetadata(meta, "dht", false, 256)
+		mapper := VideoCatalogMapper{Local: &countingLocalSearch{
+			byTitle: map[string]model.Content{"Synthetic Nightly": {
+				Type: model.ContentTypeTvShow, Source: "tmdb", ID: "740", Title: "Synthetic Nightly",
+			}},
+		}}
+		mapped, err := mapper.Map(ctx, MapCandidate{Torrent: torrent, ContentType: model.ContentTypeTvShow})
+		require.NoError(t, err)
+		require.Equal(t, model.Year(2024), mapped.Attributes.Date.Year)
+		result := goodRes
+		result.JobID = strings.Repeat("3", 64)
+		proposal := *goodRes.Proposal
+		proposal.ContentType = "tv_show"
+		result.Proposal = &proposal
+		result.Trace = json.RawMessage(`{"audio_language":"english","anime":false,"neural_heads":{"category":"tv_show"}}`)
+		commitTV := func() {
+			t.Helper()
+			require.NoError(t, committer.CommitMapped(ctx, AdmittedRelease{
+				Identity: meta.Identities.Canonical(), Validated: meta, Torrent: torrent, Mapped: mapped,
+				Target: target, ProcessorResult: result, Source: "dht",
+			}))
+		}
+		commitTV()
+		consumer, err := search.New(search.Params{
+			Query: lazy.New(func() (*dao.Query, error) { return q, nil }), ServingPolicy: pol,
+		}).ServingSearch.Get()
+		require.NoError(t, err)
+		find := func(date model.Date) []search.TorrentContentResultItem {
+			t.Helper()
+			results, err := consumer.TorrentContent(ctx,
+				query.Where(search.TorrentContentTypeCriteria(model.ContentTypeTvShow)),
+				query.Where(search.TorrentContentReleaseDateCriteria(date)))
+			require.NoError(t, err)
+			return results.Items
+		}
+		found := find(model.NewDateFromParts(2024, 2, 29))
+		require.Len(t, found, 1)
+		require.Equal(t, meta.Identities.Canonical(), found[0].InfoHash)
+		require.Empty(t, find(model.NewDateFromParts(2023, 11, 30)))
+
+		// A later pass can add episode metadata, leaving only the series
+		// year as date evidence. The first pass already established the air date.
+		mapped.Attributes.Episodes = model.Episodes{2: {5: {}}}
+		result.JobID = strings.Repeat("4", 64)
+		commitTV()
+		var updated bool
+		require.NoError(t, gdb.Raw(`SELECT jsonb_exists(episodes->'2', '5')
+			FROM torrent_contents WHERE info_hash = ?`, meta.Identities.Canonical().Bytes()).Scan(&updated).Error)
+		require.True(t, updated, "the second pass must add the episode number")
+		found = find(model.NewDateFromParts(2024, 2, 29))
+		require.Len(t, found, 1, "a partial date must not erase an established air date")
+		require.Equal(t, meta.Identities.Canonical(), found[0].InfoHash)
+
+		// More specific evidence still replaces the stored value.
+		mapped.Attributes.Date = model.NewDateFromParts(2024, 3, 1)
+		result.JobID = strings.Repeat("5", 64)
+		commitTV()
+		require.Empty(t, find(model.NewDateFromParts(2024, 2, 29)))
+		found = find(mapped.Attributes.Date)
+		require.Len(t, found, 1)
+		require.Equal(t, meta.Identities.Canonical(), found[0].InfoHash)
+
+		// A new numbered release with only a series year has no air date.
+		meta = makeValidatedTorrent(704, "Synthetic.Nightly.S02E06.1080p.WEB.mkv", false, nil, 900_000_000)
+		torrent = model.TorrentFromMetadata(meta, "dht", false, 256)
+		mapped.Attributes.Episodes = model.Episodes{2: {6: {}}}
+		mapped.Attributes.Date = model.Date{Year: 2024}
+		result.JobID = strings.Repeat("6", 64)
+		commitTV()
+		var undated bool
+		require.NoError(t, gdb.Raw(`SELECT release_date IS NULL FROM torrent_contents WHERE info_hash = ?`,
+			meta.Identities.Canonical().Bytes()).Scan(&undated).Error)
+		require.True(t, undated)
+	})
 
 	// 2. Rejected audio (TRUEFRENCH conflict): entire tx rolls back -> ZERO rows in torrents!
 	badVal := makeValidatedTorrent(702, "Some.Movie.2025.TRUEFRENCH.1080p.mkv", false, nil, 2_000_000_000)
