@@ -18,6 +18,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dhtms"
 	"github.com/spencernorton/DH-Waypoint/internal/database/migrations"
+	"github.com/spencernorton/DH-Waypoint/internal/database/query"
 	"github.com/spencernorton/DH-Waypoint/internal/database/search"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
@@ -225,6 +226,45 @@ func TestPGCommitterDirectAudioGUCAndRollbackPostgres(t *testing.T) {
 	var visibleCount int64
 	require.NoError(t, gdb.Table("torrents").Where("torrents.info_hash = ?", goodHash.Bytes()).Where(gateExpr).Count(&visibleCount).Error)
 	require.Equal(t, int64(1), visibleCount, "admitted mapped release must immediately satisfy serving PublicationGateCondition")
+
+	t.Run("daily episode retains its air date through admission and search", func(t *testing.T) {
+		meta := makeValidatedTorrent(703, "Synthetic.Nightly.2024.02.29.1080p.WEB.mkv", false, nil, 900_000_000)
+		torrent := model.TorrentFromMetadata(meta, "dht", false, 256)
+		mapper := VideoCatalogMapper{Local: &countingLocalSearch{
+			byTitle: map[string]model.Content{"Synthetic Nightly": {
+				Type: model.ContentTypeTvShow, Source: "tmdb", ID: "740", Title: "Synthetic Nightly",
+			}},
+		}}
+		mapped, err := mapper.Map(ctx, MapCandidate{Torrent: torrent, ContentType: model.ContentTypeTvShow})
+		require.NoError(t, err)
+		require.Equal(t, model.Year(2024), mapped.Attributes.Date.Year)
+		result := goodRes
+		result.JobID = strings.Repeat("3", 64)
+		proposal := *goodRes.Proposal
+		proposal.ContentType = "tv_show"
+		result.Proposal = &proposal
+		result.Trace = json.RawMessage(`{"audio_language":"english","anime":false,"neural_heads":{"category":"tv_show"}}`)
+		require.NoError(t, committer.CommitMapped(ctx, AdmittedRelease{
+			Identity: meta.Identities.Canonical(), Validated: meta, Torrent: torrent, Mapped: mapped,
+			Target: target, ProcessorResult: result, Source: "dht",
+		}))
+		consumer, err := search.New(search.Params{
+			Query: lazy.New(func() (*dao.Query, error) { return q, nil }), ServingPolicy: pol,
+		}).ServingSearch.Get()
+		require.NoError(t, err)
+		find := func(date model.Date) []search.TorrentContentResultItem {
+			t.Helper()
+			results, err := consumer.TorrentContent(ctx,
+				query.Where(search.TorrentContentTypeCriteria(model.ContentTypeTvShow)),
+				query.Where(search.TorrentContentReleaseDateCriteria(date)))
+			require.NoError(t, err)
+			return results.Items
+		}
+		found := find(model.NewDateFromParts(2024, 2, 29))
+		require.Len(t, found, 1)
+		require.Equal(t, meta.Identities.Canonical(), found[0].InfoHash)
+		require.Empty(t, find(model.NewDateFromParts(2023, 11, 30)))
+	})
 
 	// 2. Rejected audio (TRUEFRENCH conflict): entire tx rolls back -> ZERO rows in torrents!
 	badVal := makeValidatedTorrent(702, "Some.Movie.2025.TRUEFRENCH.1080p.mkv", false, nil, 2_000_000_000)

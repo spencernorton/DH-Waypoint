@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Preserve a single full calendar date in unnumbered TV release names during mapped admission. Daily searches can find newly admitted episodes by air date. Year-only TV metadata no longer produces a spurious November 30 match. Existing rows are unchanged.
+
 ## 7.3.2 — 2026-12-13
 
 - DH-TMS ID lookups (`IMDb`, `TVDB`, `TMDB`, and type-agnostic queries) now resolve every verified matching catalog entity across both base and live L0 catalogs, merging and deduplicating linked hits before ranking and pagination, with per-entity `(content_type, title, year)` unlinked fallback pairing.

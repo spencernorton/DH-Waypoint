@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/spencernorton/DH-Waypoint/internal/anime"
@@ -42,6 +44,37 @@ func NewPGCommitter(
 		requireEnglishAudio: requireEnglishAudio,
 		skipAppJSON:         skipAppJSON,
 	}
+}
+
+var dailyDateToken = regexp.MustCompile(`\b(?:1[89]|2[0-9])[0-9]{2}[. -][0-9]{2}[. -][0-9]{2}\b`)
+
+// mappedReleaseDate keeps a TV air date separate from the year used to
+// match a series. A year alone would normalize to November 30 of the
+// previous year when model.Date.Value calls time.Date with month/day zero.
+func mappedReleaseDate(mapped *MappedResult, name string) model.Date {
+	attrs := &mapped.Attributes
+	if mapped.Content.Type != model.ContentTypeTvShow || attrs.Date.IsValid() {
+		return attrs.Date
+	}
+	if len(attrs.Episodes) != 0 {
+		return model.Date{}
+	}
+
+	// Only infer dates for unnumbered releases with one unambiguous,
+	// year-first calendar token. Never interpret short locale-specific dates.
+	matches := dailyDateToken.FindAllStringIndex(strings.ReplaceAll(name, "_", " "), 2)
+	if len(matches) != 1 {
+		return model.Date{}
+	}
+	token := name[matches[0][0]:matches[0][1]]
+	if token[4] != token[7] {
+		return model.Date{}
+	}
+	date, err := model.NewDateFromIsoString(token[:4] + "-" + token[5:7] + "-" + token[8:])
+	if err != nil {
+		return model.Date{}
+	}
+	return date
 }
 
 func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) error {
@@ -117,7 +150,7 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 		Size:            tor.Size,
 		FilesCount:      tor.FilesCount,
 		IsAnime:         deriveIsAnime(tor.Name, rel.ProcessorResult.Trace),
-		ReleaseDate:     attrs.Date,
+		ReleaseDate:     mappedReleaseDate(&rel.Mapped, tor.Name),
 		Seeders:         srcRow.Seeders,
 		Leechers:        srcRow.Leechers,
 		Torrent:         rel.Torrent, // retain bounded file paths for UpdateTsv
