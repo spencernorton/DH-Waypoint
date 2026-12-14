@@ -244,10 +244,14 @@ func TestPGCommitterDirectAudioGUCAndRollbackPostgres(t *testing.T) {
 		proposal.ContentType = "tv_show"
 		result.Proposal = &proposal
 		result.Trace = json.RawMessage(`{"audio_language":"english","anime":false,"neural_heads":{"category":"tv_show"}}`)
-		require.NoError(t, committer.CommitMapped(ctx, AdmittedRelease{
-			Identity: meta.Identities.Canonical(), Validated: meta, Torrent: torrent, Mapped: mapped,
-			Target: target, ProcessorResult: result, Source: "dht",
-		}))
+		commitTV := func() {
+			t.Helper()
+			require.NoError(t, committer.CommitMapped(ctx, AdmittedRelease{
+				Identity: meta.Identities.Canonical(), Validated: meta, Torrent: torrent, Mapped: mapped,
+				Target: target, ProcessorResult: result, Source: "dht",
+			}))
+		}
+		commitTV()
 		consumer, err := search.New(search.Params{
 			Query: lazy.New(func() (*dao.Query, error) { return q, nil }), ServingPolicy: pol,
 		}).ServingSearch.Get()
@@ -264,6 +268,40 @@ func TestPGCommitterDirectAudioGUCAndRollbackPostgres(t *testing.T) {
 		require.Len(t, found, 1)
 		require.Equal(t, meta.Identities.Canonical(), found[0].InfoHash)
 		require.Empty(t, find(model.NewDateFromParts(2023, 11, 30)))
+
+		// A later pass can add episode metadata, leaving only the series
+		// year as date evidence. The first pass already established the air date.
+		mapped.Attributes.Episodes = model.Episodes{2: {5: {}}}
+		result.JobID = strings.Repeat("4", 64)
+		commitTV()
+		var updated bool
+		require.NoError(t, gdb.Raw(`SELECT jsonb_exists(episodes->'2', '5')
+			FROM torrent_contents WHERE info_hash = ?`, meta.Identities.Canonical().Bytes()).Scan(&updated).Error)
+		require.True(t, updated, "the second pass must add the episode number")
+		found = find(model.NewDateFromParts(2024, 2, 29))
+		require.Len(t, found, 1, "a partial date must not erase an established air date")
+		require.Equal(t, meta.Identities.Canonical(), found[0].InfoHash)
+
+		// More specific evidence still replaces the stored value.
+		mapped.Attributes.Date = model.NewDateFromParts(2024, 3, 1)
+		result.JobID = strings.Repeat("5", 64)
+		commitTV()
+		require.Empty(t, find(model.NewDateFromParts(2024, 2, 29)))
+		found = find(mapped.Attributes.Date)
+		require.Len(t, found, 1)
+		require.Equal(t, meta.Identities.Canonical(), found[0].InfoHash)
+
+		// A new numbered release with only a series year has no air date.
+		meta = makeValidatedTorrent(704, "Synthetic.Nightly.S02E06.1080p.WEB.mkv", false, nil, 900_000_000)
+		torrent = model.TorrentFromMetadata(meta, "dht", false, 256)
+		mapped.Attributes.Episodes = model.Episodes{2: {6: {}}}
+		mapped.Attributes.Date = model.Date{Year: 2024}
+		result.JobID = strings.Repeat("6", 64)
+		commitTV()
+		var undated bool
+		require.NoError(t, gdb.Raw(`SELECT release_date IS NULL FROM torrent_contents WHERE info_hash = ?`,
+			meta.Identities.Canonical().Bytes()).Scan(&undated).Error)
+		require.True(t, undated)
 	})
 
 	// 2. Rejected audio (TRUEFRENCH conflict): entire tx rolls back -> ZERO rows in torrents!

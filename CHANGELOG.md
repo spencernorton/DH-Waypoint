@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Preserve a single full calendar date in unnumbered TV release names during mapped admission. Daily searches can find newly admitted episodes by air date. Year-only TV metadata no longer produces a spurious November 30 match. Existing rows are unchanged.
+- Preserve a single full calendar date in unnumbered TV release names during mapped admission. Daily searches can find newly admitted episodes by air date. A partial TV date leaves new records undated and preserves an existing air date on repeat admission. No bulk update runs.
 
 ## 7.3.2 — 2026-12-13
 

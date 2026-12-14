@@ -232,10 +232,15 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 		}
 
 		// 4. Upsert mapped torrent_contents row (content_id IS NOT NULL guaranteed).
+		omit := []string{clause.Associations}
+		if content.Type == model.ContentTypeTvShow && tc.ReleaseDate.IsNil() {
+			// Incomplete evidence leaves a new date NULL and a previously stored date intact.
+			omit = append(omit, "ReleaseDate")
+		}
 		if err := newDB().Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "id"}},
 			UpdateAll: true,
-		}).Omit(clause.Associations).Create(&tc).Error; err != nil {
+		}).Omit(omit...).Create(&tc).Error; err != nil {
 			return fmt.Errorf("commit torrent_contents: %w", err)
 		}
 
