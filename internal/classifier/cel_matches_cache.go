@@ -18,7 +18,7 @@ import (
 // without changing match semantics; compile errors are not cached and
 // surface exactly as the stdlib returns them.
 //
-// ponytail: 512-entry LRU; raise only if a workflow legitimately uses
+// A 512-entry LRU; raise the size only if a workflow legitimately uses
 // more distinct patterns than that.
 var matchesCache, _ = lru.New[string, *regexp.Regexp](512)
 
