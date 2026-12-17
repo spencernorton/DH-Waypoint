@@ -32,4 +32,9 @@ func TestResolveBootstrapAddrsFamilyFiltering(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, addrs6, 1)
 	require.True(t, addrs6[0].Addr().Is6())
+
+	// Known IPv6-only bootstrap hostname skipped cleanly without DNS error when IPv6 is disabled.
+	skippedHost, err := resolveBootstrapAddrs(context.Background(), "router.silotis.us:6881", false)
+	require.NoError(t, err)
+	require.Empty(t, skippedHost)
 }

@@ -16,8 +16,11 @@ type Config struct {
 	// EnableUTP allows a bounded uTP (BEP 29) transport fallback within the same
 	// RequestTimeout budget when a peer is unreachable or fails metadata exchange
 	// over TCP. When combined with EnableMSE, falls back sequentially:
-	// tcp_plain -> tcp_mse -> utp_plain -> utp_mse. Off by default.
+	// tcp_plain -> tcp_mse -> utp_plain -> utp_mse (unless DisableUtpMse is set). Off by default.
 	EnableUTP bool
+	// DisableUtpMse skips the final utp_mse fallback while keeping tcp_plain,
+	// tcp_mse, and utp_plain active. Env: METAINFO_REQUESTER_DISABLE_UTP_MSE.
+	DisableUtpMse bool `yaml:"disable_utp_mse"`
 }
 
 func NewDefaultConfig() Config {

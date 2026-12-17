@@ -148,3 +148,70 @@ func TestStoreSeedFromReaderAndConcurrentAccess(t *testing.T) {
 	wg.Wait()
 	require.GreaterOrEqual(t, s.Stats().Hits, uint64(1600))
 }
+
+func TestStorePurgeReasonAndReasonCounts(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "negcache.bin")
+	tOld := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	tNew := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+
+	cfg := Config{
+		Enabled:     true,
+		Path:        path,
+		MaxEntries:  16_384,
+		RejectTTL:   90 * 24 * time.Hour,
+		UnmappedTTL: 14 * 24 * time.Hour,
+	}
+	s, err := Open(cfg, NewMetrics())
+	require.NoError(t, err)
+
+	oldUnsafe := synthHash(10)
+	newUnsafe := synthHash(11)
+	adult := synthHash(12)
+	legacy := synthHash(13)
+	expiredHash := synthHash(14)
+
+	s.Put(oldUnsafe, ReasonUnsafePayload, 90*24*time.Hour, tOld)
+	s.Put(newUnsafe, ReasonUnsafePayload, 90*24*time.Hour, tNew)
+	s.Put(adult, ReasonAdult, 90*24*time.Hour, tNew)
+	s.Put(legacy, ReasonLegacyPruned, 90*24*time.Hour, tOld)
+	s.Put(expiredHash, ReasonUnmapped, time.Hour, tOld)
+
+	counts, expired := s.ReasonCounts(now)
+	require.Equal(t, int64(2), counts[ReasonUnsafePayload])
+	require.Equal(t, int64(1), counts[ReasonAdult])
+	require.Equal(t, int64(1), counts[ReasonLegacyPruned])
+	require.Equal(t, int64(1), expired)
+
+	// Targeted purge: only unsafe_payload written on/after Dec 9 (expiry >= Dec 9 + 90d).
+	cutoffExp := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC).Add(90 * 24 * time.Hour)
+	purged, err := s.PurgeReason(ReasonUnsafePayload, cutoffExp)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), purged)
+
+	_, hit := s.Contains(newUnsafe, now)
+	require.False(t, hit, "new unsafe_payload entry should be purged")
+	_, hit = s.Contains(oldUnsafe, now)
+	require.True(t, hit, "older unsafe_payload entry should remain")
+	_, hit = s.Contains(adult, now)
+	require.True(t, hit, "unrelated reason must remain")
+	_, hit = s.Contains(legacy, now)
+	require.True(t, hit, "legacy_pruned entry must remain")
+
+	// Purge remaining unsafe_payload entries regardless of expiry and verify across reopen.
+	purged, err = s.PurgeReason(ReasonUnsafePayload, time.Time{})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), purged)
+	require.NoError(t, s.Close())
+
+	s2, err := Open(cfg, nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, s2.Close()) }()
+	_, hit = s2.Contains(oldUnsafe, now)
+	require.False(t, hit)
+	_, hit = s2.Contains(adult, now)
+	require.True(t, hit)
+	_, hit = s2.Contains(legacy, now)
+	require.True(t, hit)
+}

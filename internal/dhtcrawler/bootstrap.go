@@ -5,10 +5,17 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/ktable"
 )
+
+// ipv6OnlyBootstrapHosts names default bootstrap routers that only serve IPv6
+// so IPv4-only crawlers skip them cleanly without periodic DNS warning noise.
+var ipv6OnlyBootstrapHosts = map[string]bool{
+	"router.silotis.us": true,
+}
 
 func resolveBootstrapAddrs(ctx context.Context, strAddr string, includeIPv6 bool) ([]netip.AddrPort, error) {
 	if ap, err := netip.ParseAddrPort(strAddr); err == nil {
@@ -21,6 +28,9 @@ func resolveBootstrapAddrs(ctx context.Context, strAddr string, includeIPv6 bool
 	host, portStr, err := net.SplitHostPort(strAddr)
 	if err != nil {
 		return nil, err
+	}
+	if !includeIPv6 && ipv6OnlyBootstrapHosts[strings.ToLower(strings.TrimSpace(host))] {
+		return nil, nil
 	}
 	portNum, err := strconv.ParseUint(portStr, 10, 16)
 	if err != nil {

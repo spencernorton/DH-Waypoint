@@ -21,6 +21,22 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// ReleaseAudioRejectedError carries the exact SQL publication_release_audio_v1
+// verdict alongside whether the torrent exceeded the stored file-list threshold,
+// while unwrapping to ErrReleaseAudioRejected for callers using errors.Is.
+type ReleaseAudioRejectedError struct {
+	Verdict       string
+	OverThreshold bool
+}
+
+func (e *ReleaseAudioRejectedError) Error() string {
+	return fmt.Sprintf("%s: got %q", ErrReleaseAudioRejected, e.Verdict)
+}
+
+func (e *ReleaseAudioRejectedError) Unwrap() error {
+	return ErrReleaseAudioRejected
+}
+
 // PGCommitter atomically commits a Stage 0->1->2 verified mapped release in one
 // PostgreSQL transaction, validates release_audio_v1 via PG's own trigger using
 // transaction-local GUC `dh_waypoint.direct_audio_receipt` (skipping 3 KB
@@ -319,7 +335,10 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 			ra := releaseAudio.String
 			if ra != "english_main" && ra != "english_dub" {
 				// Roll back the entire transaction so unsearchable rows never land in PG!
-				return fmt.Errorf("%w: got %q", ErrReleaseAudioRejected, ra)
+				return &ReleaseAudioRejectedError{
+					Verdict:       ra,
+					OverThreshold: tor.FilesStatus == model.FilesStatusOverThreshold,
+				}
 			}
 		}
 		return nil

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 7.3.4 — 2026-12-17
+
+- Fix Stage 0 admission rejecting BitTorrent v1 single-file torrents as `unsafe_media_path`: `ParseDiscoveredInfo` populates a synthetic single-element `Files` slice with `Path == nil`, so Stage 0 now validates v1 single-file layouts against `info.BestName()` (including root unsafe-attribute checks), skips BEP-47 padding files (`.pad` / `attr="p"`), and uses `BestPath()` for multi-file torrents.
+- Add `negcache purge --reason <reason> [--min-expiry <rfc3339>]` and per-reason occupancy reporting in `negcache stats` for targeted negative-cache recovery without clearing unrelated entries.
+- Persist crawler `policy_drop` rejections (`name_policy`, banned keywords, banning checks, and hash blocks) to the negative hash cache so rejected swarms are dropped in O(1) at hash discovery instead of re-fetched after bloom-filter rotation, skip IPv6-only `router.silotis.us` on IPv4-only crawlers, and add `METAINFO_REQUESTER_DISABLE_UTP_MSE` to opt out of the low-yield `utp_mse` fallback.
+- Add an immediate fast-lane tracker scrape queue wired from Stage 3 admission commits to `seeds.Runner` (waking DH-TMS immediately on commit) and an opt-in monotonic `TORZNAB_RSS_SETTLE_DELAY` cutoff so chronological RSS feeds let fast-lane tracker scrapes settle zero-seeder swarms before `*arr` RSS polling without affecting interactive searches or watermark monotonicity.
+- Emit granular `dh_waypoint_admission_stage3_audio_reject_total{verdict=...}` counters for Stage 3 `release_audio_v1` rollbacks while preserving the existing rejection contract.
+
 ## 7.3.3 — 2026-12-14
 
 - Preserve a single full calendar date in unnumbered TV release names during mapped admission. Daily searches can find newly admitted episodes by air date. A partial TV date leaves new records undated and preserves an existing air date on repeat admission. No bulk update runs.

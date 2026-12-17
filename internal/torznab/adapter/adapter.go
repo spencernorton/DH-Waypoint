@@ -97,12 +97,18 @@ type FreshnessConfig struct {
 	// while any source row is recent, aged out by the staleness
 	// window, and reported with no seeders attr (see search_result.go).
 	AuthoritativeZeroOnly bool
+
+	// RSSSettleDelay holds items younger than this duration out of chronological
+	// RSS responses so fast-lane tracker scrapes settle authoritative zero-seeder
+	// verdicts before *arr RSS syncs grab them. Preserves monotonic published_at
+	// ordering for *arr watermarks. Interactive ID/text searches are unaffected.
+	RSSSettleDelay time.Duration
 }
 
-// IsZero reports whether the config disables both filters. Lets the
+// IsZero reports whether the config disables all freshness filters. Lets the
 // hot-path skip the post-search loop entirely.
 func (f FreshnessConfig) IsZero() bool {
-	return !f.HideZeroSeeders && f.HideUnknownSeedersAgeDays <= 0
+	return !f.HideZeroSeeders && f.HideUnknownSeedersAgeDays <= 0 && f.RSSSettleDelay <= 0
 }
 
 // FreshnessConfigFromTorznab translates the operator-facing
@@ -112,6 +118,7 @@ func FreshnessConfigFromTorznab(cfg torznab.Config) FreshnessConfig {
 		HideZeroSeeders:           cfg.HideZeroSeeders,
 		HideUnknownSeedersAgeDays: cfg.HideUnknownSeedersAgeDays,
 		AuthoritativeZeroOnly:     cfg.ZeroSeedersAuthoritativeOnly,
+		RSSSettleDelay:            cfg.RssSettleDelay,
 	}
 }
 
@@ -298,6 +305,7 @@ func (a Adapter) Search(ctx context.Context, req torznab.SearchRequest) (torznab
 		len(identifiers) == 0 && effectiveSearchQuery(req) == "" && !req.Season.Valid &&
 		!req.Episode.Valid && !req.AirDate.IsValid() && !req.Year.Valid && limit > 0 &&
 		(req.Type == torznab.FunctionSearch || req.Type == torznab.FunctionMovie || req.Type == torznab.FunctionTV)
+	isRSS := isChronologicalRSS(req, identifiers)
 	hasPostFilters := a.liveness != nil || a.verdicts != nil || !a.freshness.IsZero()
 	fetchFilteredPage := func(pageOffset uint) (search.TorrentContentResult, int, error) {
 		pageReq := req
@@ -347,7 +355,7 @@ func (a Adapter) Search(ctx context.Context, req torznab.SearchRequest) (torznab
 			}
 		}
 		if !a.freshness.IsZero() {
-			rawRes = a.applyFreshnessFilter(rawRes)
+			rawRes = a.applyFreshnessFilterForRSS(rawRes, isRSS)
 		}
 		return rawRes, rawCount, nil
 	}
@@ -402,6 +410,10 @@ func (a Adapter) Search(ctx context.Context, req torznab.SearchRequest) (torznab
 // zero-seeder rows, and unknown-seeder rows where every source is
 // older than the staleness window. Pure CPU — no DB round trip.
 func (a Adapter) applyFreshnessFilter(res search.TorrentContentResult) search.TorrentContentResult {
+	return a.applyFreshnessFilterForRSS(res, false)
+}
+
+func (a Adapter) applyFreshnessFilterForRSS(res search.TorrentContentResult, isRSS bool) search.TorrentContentResult {
 	if len(res.Items) == 0 {
 		return res
 	}
@@ -413,9 +425,16 @@ func (a Adapter) applyFreshnessFilter(res search.TorrentContentResult) search.To
 	if a.freshness.HideUnknownSeedersAgeDays > 0 {
 		staleCutoff = now.AddDate(0, 0, -a.freshness.HideUnknownSeedersAgeDays)
 	}
+	var settleCutoff time.Time
+	if isRSS && a.freshness.RSSSettleDelay > 0 {
+		settleCutoff = now.Add(-a.freshness.RSSSettleDelay)
+	}
 
 	kept := make([]search.TorrentContentResultItem, 0, len(res.Items))
 	for _, item := range res.Items {
+		if !settleCutoff.IsZero() && item.PublishedAt.After(settleCutoff) {
+			continue
+		}
 		if a.dropDeadConfidence(item, staleCutoff) {
 			if a.livenessMetrics != nil {
 				a.livenessMetrics.TorznabExcluded()

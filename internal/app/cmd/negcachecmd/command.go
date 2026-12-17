@@ -3,6 +3,8 @@ package negcachecmd
 import (
 	"fmt"
 	"os"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/spencernorton/DH-Waypoint/internal/negcache"
@@ -77,7 +79,7 @@ func New(p Params) Result {
 				},
 				{
 					Name:  "stats",
-					Usage: "Inspect geometry of an existing negative cache file",
+					Usage: "Inspect geometry and per-reason occupancy of an existing negative cache file",
 					Flags: []cli.Flag{
 						&cli.StringFlag{Name: "path", Value: p.Config.Path, Usage: "Negative cache file path", Required: true},
 						&cli.Uint64Flag{Name: "max-entries", Value: p.Config.MaxEntries, Usage: "Slot capacity if creating/inspecting a custom-sized cache"},
@@ -89,7 +91,57 @@ func New(p Params) Result {
 						}
 						defer func() { _ = store.Close() }()
 						st := store.Stats()
-						fmt.Printf("path=%s buckets=%d slots=%d size_bytes=%d\n", st.Path, st.Buckets, st.Slots, st.SizeBytes)
+						counts, expired := store.ReasonCounts(time.Now())
+						var totalActive int64
+						reasons := make([]negcache.Reason, 0, len(counts))
+						for r, n := range counts {
+							totalActive += n
+							reasons = append(reasons, r)
+						}
+						sort.Slice(reasons, func(i, j int) bool { return reasons[i] < reasons[j] })
+						parts := make([]string, 0, len(reasons))
+						for _, r := range reasons {
+							parts = append(parts, fmt.Sprintf("%s=%d", r.String(), counts[r]))
+						}
+						fmt.Printf("path=%s buckets=%d slots=%d size_bytes=%d active=%d expired=%d reasons=[%s]\n",
+							st.Path, st.Buckets, st.Slots, st.SizeBytes, totalActive, expired, strings.Join(parts, " "))
+						return nil
+					},
+				},
+				{
+					Name:  "purge",
+					Usage: "Purge negative cache entries matching a specific rejection reason while preserving all other entries",
+					Flags: []cli.Flag{
+						&cli.StringFlag{Name: "path", Value: p.Config.Path, Usage: "Negative cache file path", Required: true},
+						&cli.StringFlag{Name: "reason", Usage: "Rejection reason label to purge (unsafe_payload, unmapped, ...)", Required: true},
+						&cli.StringFlag{Name: "min-expiry", Usage: "Optional RFC3339 minimum expiry timestamp; entries expiring earlier are retained"},
+						&cli.Uint64Flag{Name: "max-entries", Value: p.Config.MaxEntries, Usage: "Slot capacity if opening a custom-sized cache"},
+					},
+					Action: func(c *cli.Context) error {
+						reason, err := negcache.ParseReason(c.String("reason"))
+						if err != nil {
+							return err
+						}
+						var minExp time.Time
+						if raw := strings.TrimSpace(c.String("min-expiry")); raw != "" {
+							parsed, perr := time.Parse(time.RFC3339, raw)
+							if perr != nil {
+								return fmt.Errorf("invalid --min-expiry (expected RFC3339): %w", perr)
+							}
+							minExp = parsed
+						}
+						store, err := negcache.Open(negcache.Config{Enabled: true, Path: c.String("path"), MaxEntries: c.Uint64("max-entries")}, nil)
+						if err != nil {
+							return err
+						}
+						defer func() { _ = store.Close() }()
+						t0 := time.Now()
+						purged, err := store.PurgeReason(reason, minExp)
+						if err != nil {
+							return err
+						}
+						fmt.Printf("purged=%d reason=%s min_expiry=%s elapsed=%s\n",
+							purged, reason.String(), minExp.Format(time.RFC3339), time.Since(t0).Round(time.Millisecond))
 						return nil
 					},
 				},

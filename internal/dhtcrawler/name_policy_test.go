@@ -6,10 +6,12 @@ import (
 	mi "github.com/anacrolix/torrent/metainfo"
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/spencernorton/DH-Waypoint/internal/blocking"
 	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
+	"github.com/spencernorton/DH-Waypoint/internal/negcache"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo/metainforequester"
@@ -145,4 +147,30 @@ func TestFactoryBuildCrawlerWiresNamePolicy(t *testing.T) {
 		require.Equal(t, 1, r.calls)
 		require.Zero(t, b.calls)
 	}
+}
+
+func TestNamePolicyDropWritesToNegCacheAndBlocksRediscovery(t *testing.T) {
+	p, err := namepolicy.New(namepolicy.Config{Enabled: true})
+	require.NoError(t, err)
+	nc, err := negcache.Open(negcache.Config{Enabled: true, MaxEntries: 16_384}, nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, nc.Close()) }()
+
+	wireHash := protocol.ID{0x11, 0x22, 0x33}
+	r := &policyRequester{info: metainfo.Info{Name: "Synthetic.Фильм.2026.mkv"}}
+	b := &policyBanning{}
+	c := crawler{
+		namePolicy:        p,
+		metainfoRequester: r,
+		banningChecker:    b,
+		csamBlocklist:     policyCsam{},
+		negCache:          nc,
+	}
+	_, err = c.doRequestMetaInfo(context.Background(), wireHash, []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:1")})
+	require.ErrorIs(t, err, namepolicy.ErrExcluded)
+
+	reason, hit := nc.Contains(protocol.InfoHashV1(wireHash), time.Now())
+	require.True(t, hit, "name-policy policy_drop must be written to negcache")
+	require.Equal(t, negcache.ReasonNamePolicy, reason)
+	require.False(t, c.acceptDiscoveredHash(wireHash, time.Now()), "re-discovered hash must be dropped in O(1) via negcache")
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/negcache"
 	"github.com/spencernorton/DH-Waypoint/internal/processors"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo/banning"
+	"github.com/spencernorton/DH-Waypoint/internal/seeds"
 	"github.com/spencernorton/DH-Waypoint/internal/serving"
 	"github.com/spencernorton/DH-Waypoint/internal/tmdb"
 	"go.uber.org/fx"
@@ -42,6 +43,7 @@ type pipelineParams struct {
 	AnimeResolver    *animedb.Resolver      `optional:"true"`
 	TMDBClient       lazy.Lazy[tmdb.Client] `optional:"true"`
 	SyncWaker        *dhtms.SyncWaker       `optional:"true"`
+	SeedRunner       *seeds.Runner          `optional:"true"`
 	Metrics          *admission.Metrics
 	Logger           *zap.SugaredLogger
 }
@@ -85,6 +87,10 @@ func New() fx.Option {
 					p.ServingConfig.RequireEnglishMainAudio,
 					p.Config.SkipApplicationJSON,
 				)
+				var seedQueuer admission.ImmediateSeedQueuer
+				if p.SeedRunner != nil {
+					seedQueuer = p.SeedRunner
+				}
 				pipe := admission.NewPipeline(admission.PipelineParams{
 					Config:              p.Config,
 					RequireEnglishAudio: p.ServingConfig.RequireEnglishMainAudio,
@@ -96,6 +102,7 @@ func New() fx.Option {
 					Processor:           procCaller,
 					Mapper:              mapper,
 					Committer:           committer,
+					SeedQueuer:          seedQueuer,
 					Metrics:             p.Metrics,
 					Logger:              p.Logger,
 					SavePieces:          false,

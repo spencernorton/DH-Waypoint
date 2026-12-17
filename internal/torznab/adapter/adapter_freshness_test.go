@@ -292,3 +292,33 @@ func TestLocalQuarantineRestoreDoesNotOverrideLivenessOrLedger(t *testing.T) {
 		t.Fatalf("restore provenance must not override either exclusion: %+v", res.Items)
 	}
 }
+
+func TestRSSSettleDelayMonotonicAndSearchUnaffected(t *testing.T) {
+	a := makeAdapter(FreshnessConfig{
+		HideZeroSeeders:       true,
+		AuthoritativeZeroOnly: true,
+		RSSSettleDelay:        30 * time.Second,
+	})
+	tooNew := makeItem(1, sourceWithSeeders("dht", 0, false, fixedNow.Add(-5*time.Second)))
+	tooNew.PublishedAt = fixedNow.Add(-5 * time.Second)
+
+	settledSeeded := makeItem(2, sourceWithSeeders(model.SourceKeyTracker, 8, true, fixedNow.Add(-35*time.Second)))
+	settledSeeded.PublishedAt = fixedNow.Add(-35 * time.Second)
+
+	settledZero := makeItem(3, sourceWithSeeders(model.SourceKeyTracker, 0, true, fixedNow.Add(-40*time.Second)))
+	settledZero.PublishedAt = fixedNow.Add(-40 * time.Second)
+
+	res := search.TorrentContentResult{Items: []search.TorrentContentResultItem{tooNew, settledSeeded, settledZero}}
+
+	// Chronological RSS holds tooNew (5s < 30s) and drops settledZero (authoritative 0).
+	rssOut := a.applyFreshnessFilterForRSS(res, true)
+	if len(rssOut.Items) != 1 || rssOut.Items[0].Torrent.InfoHash.String() != hexOf(2) {
+		t.Fatalf("RSS must hold items younger than RSSSettleDelay and drop tracker-zero, got %d items", len(rssOut.Items))
+	}
+
+	// Non-RSS interactive/ID/text search returns tooNew immediately while still dropping tracker-zero.
+	searchOut := a.applyFreshnessFilterForRSS(res, false)
+	if len(searchOut.Items) != 2 {
+		t.Fatalf("non-RSS search must not be delayed by RSSSettleDelay, got %d items", len(searchOut.Items))
+	}
+}

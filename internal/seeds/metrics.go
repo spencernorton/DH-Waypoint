@@ -26,6 +26,9 @@ type Metrics struct {
 	denormSynced     *dualemit.Counter // torrent_contents rows refreshed from sources
 	livenessRevived  *dualemit.Counter // suspect/dead liveness rows revived by positive scrapes
 	livenessSuspect  *dualemit.Counter // suspect observations recorded from authoritative zeros
+	immediateQueued  *dualemit.Counter // newly admitted hashes enqueued for immediate fast-lane scrape
+	immediateScraped *dualemit.Counter // newly admitted hashes scraped on the immediate fast-lane
+	immediateDropped *dualemit.Counter // newly admitted hashes dropped when immediate queue was full
 
 	trackerScrapes *dualemit.CounterVec // tracker, result: ok | error
 
@@ -73,6 +76,9 @@ func NewMetrics() *Metrics {
 		denormSynced:     c("denorm_synced_total", "torrent_contents rows whose denormalized seeders/leechers were refreshed."),
 		livenessRevived:  c("liveness_revived_total", "Suspect/dead liveness rows flipped alive by a positive tracker scrape."),
 		livenessSuspect:  c("liveness_suspect_total", "Suspect observations recorded from authoritative tracker zeros."),
+		immediateQueued:  c("immediate_queued_total", "Newly admitted info-hashes enqueued for immediate fast-lane tracker scrape."),
+		immediateScraped: c("immediate_scraped_total", "Newly admitted info-hashes scraped on the immediate fast-lane."),
+		immediateDropped: c("immediate_dropped_total", "Newly admitted info-hashes dropped because the immediate fast-lane queue was full."),
 		trackerScrapes:   cv("tracker_scrapes_total", "Per-tracker scrape packets by result.", []string{"tracker", "result"}),
 		ledgerRows:       g("ledger_rows", "Total rows in the tracker-seeds ledger (hashes checked at least once)."),
 		trackerKnown:     g("tracker_known_rows", "Ledger rows a tracker knows about (positive or known-zero)."),
@@ -87,6 +93,7 @@ func (m *Metrics) Collectors() []prometheus.Collector {
 		m.hashesSelected, m.positiveTotal, m.seededTotal, m.leecherOnlyTotal, m.knownZeroTotal, m.unknownTotal,
 		m.wavesPersisted, m.sourcesUpserted, m.sourcesCleared, m.denormSynced, m.trackerScrapes,
 		m.livenessRevived, m.livenessSuspect,
+		m.immediateQueued, m.immediateScraped, m.immediateDropped,
 		m.ledgerRows, m.trackerKnown, m.positiveRows, m.batchConfidence,
 	}
 }
