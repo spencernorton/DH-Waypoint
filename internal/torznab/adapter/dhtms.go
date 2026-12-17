@@ -211,7 +211,7 @@ func (a Adapter) trySearchDHTMS(
 		}
 	}
 	if !a.freshness.IsZero() {
-		res = a.applyFreshnessFilter(res)
+		res = a.applyFreshnessFilterForRSS(res, isRSS)
 	}
 	if a.reranker != nil && !isRSS {
 		res.Items = rerankPreservingLinkedFirst(ctx, a.reranker, res.Items, isIDQuery)

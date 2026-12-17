@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	anacrolixmetainfo "github.com/anacrolix/torrent/metainfo"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
+	"github.com/spencernorton/DH-Waypoint/internal/negcache"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo/metainforequester"
@@ -324,6 +326,20 @@ func (c *crawler) doRequestMetaInfo(
 	return metainforequester.Response{}, errors.Join(all...)
 }
 
+func (c *crawler) putNegCache(reason negcache.Reason, wireHash protocol.ID, identities []protocol.InfoHash) {
+	if c.negCache == nil || reason == negcache.ReasonNone {
+		return
+	}
+	now := time.Now()
+	wireV1 := protocol.InfoHashV1(wireHash)
+	c.negCache.Put(wireV1, reason, 0, now)
+	for _, id := range identities {
+		if id != wireV1 {
+			c.negCache.Put(id, reason, 0, now)
+		}
+	}
+}
+
 func (c *crawler) validateFetchedMetaInfo(
 	ctx context.Context,
 	hash protocol.ID,
@@ -336,6 +352,7 @@ func (c *crawler) validateFetchedMetaInfo(
 	var identities []protocol.InfoHash
 	for _, h := range []*protocol.InfoHash{res.Validated.Identities.V1, res.Validated.Identities.V2} {
 		if h != nil && (c.namePolicy.ExcludesHash(*h) || c.csamBlocklist.IsBlocked(*h)) {
+			c.putNegCache(negcache.ReasonNamePolicy, hash, identities)
 			return namepolicy.ErrExcluded
 		}
 		if h != nil {
@@ -345,6 +362,7 @@ func (c *crawler) validateFetchedMetaInfo(
 	decision := c.namePolicy.Evaluate(identity, res.Info.BestName())
 	if !decision.Eligible {
 		c.namePolicy.Observe("crawler_acquisition", decision)
+		c.putNegCache(negcache.ReasonNamePolicy, hash, identities)
 		return namepolicy.ErrExcluded
 	}
 	// The built-in banned-keyword list applies in every processing mode,
@@ -360,6 +378,7 @@ func (c *crawler) validateFetchedMetaInfo(
 	}
 	if banned {
 		c.csamBlocklist.Observe(ctx, "crawler", append(identities, protocol.InfoHashV1(hash))...)
+		c.putNegCache(negcache.ReasonCSAM, hash, identities)
 		return errBannedKeyword
 	}
 	// Discovery triage knows only the 160-bit wire key. Recheck complete
@@ -371,6 +390,7 @@ func (c *crawler) validateFetchedMetaInfo(
 			return err
 		}
 		if len(kept) != len(identities) {
+			c.putNegCache(negcache.ReasonScopeExcluded, hash, identities)
 			return namepolicy.ErrExcluded
 		}
 	}
@@ -382,6 +402,7 @@ func (c *crawler) validateFetchedMetaInfo(
 		if c.blockingManager != nil {
 			c.blockingManager.Ignore(append(identities, protocol.InfoHashV1(hash)))
 		}
+		c.putNegCache(negcache.ReasonScopeExcluded, hash, identities)
 		// Phase-C: dual-write a blocking verdict for the ban-driven
 		// block. Recording-only, after the block (never rolls it back).
 		c.recordBlockingVerdict(ctx, identity)

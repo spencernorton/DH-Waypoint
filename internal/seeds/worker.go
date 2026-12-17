@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/spencernorton/DH-Waypoint/internal/database/dhtms"
 	"github.com/spencernorton/DH-Waypoint/internal/evidence/liveness"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
@@ -15,16 +16,20 @@ import (
 	"go.uber.org/zap"
 )
 
-const workerKey = "seeds"
+const (
+	workerKey            = "seeds"
+	immediateBatchLinger = 3 * time.Second
+)
 
 type Params struct {
 	fx.In
-	Config   Config
-	Pool     lazy.Lazy[*pgxpool.Pool]
-	Metrics  *Metrics
-	Liveness *liveness.Store    `optional:"true"`
-	Names    *namepolicy.Policy `optional:"true"`
-	Logger   *zap.SugaredLogger
+	Config    Config
+	Pool      lazy.Lazy[*pgxpool.Pool]
+	Metrics   *Metrics
+	Liveness  *liveness.Store    `optional:"true"`
+	Names     *namepolicy.Policy `optional:"true"`
+	SyncWaker *dhtms.SyncWaker   `optional:"true"`
+	Logger    *zap.SugaredLogger
 }
 
 type Result struct {
@@ -40,7 +45,8 @@ func New(p Params) Result {
 	if p.Liveness != nil {
 		livenessRec = p.Liveness
 	}
-	runner := NewRunner(p.Config, p.Pool, p.Metrics, livenessRec, p.Logger.Named("seeds"), p.Names)
+	runner := NewRunner(p.Config, p.Pool, p.Metrics, livenessRec, p.Logger.Named("seeds"), p.Names).
+		WithSyncWaker(p.SyncWaker)
 	w := &seedsWorker{
 		cfg:     p.Config,
 		runner:  runner,
@@ -82,9 +88,70 @@ func (w *seedsWorker) start(context.Context) error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	w.cancel = cancel
-	w.wg.Add(1)
+	w.wg.Add(2)
 	go w.loop(ctx)
+	go w.immediateLoop(ctx)
 	return nil
+}
+
+func (w *seedsWorker) immediateLoop(ctx context.Context) {
+	defer w.wg.Done()
+	maxBatch := w.cfg.MaxHashesPerPacket
+	if maxBatch <= 0 || maxBatch > 70 {
+		maxBatch = 70
+	}
+	timeout := max(30*time.Second, 2*w.cfg.ScrapeTimeout)
+	batch := make([][]byte, 0, maxBatch)
+	seen := make(map[[20]byte]struct{}, maxBatch)
+	timer := time.NewTimer(immediateBatchLinger)
+	timer.Stop()
+	defer timer.Stop()
+
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		batchCtx, cancel := context.WithTimeout(ctx, timeout)
+		st, err := w.runner.RunImmediate(batchCtx, batch, w.cfg.EnableWrite)
+		cancel()
+		if err != nil {
+			w.logger.Debugw("seeds: immediate fast-lane scrape error", "count", len(batch), "err", err)
+		} else if st.Selected > 0 {
+			w.logger.Debugw("seeds: immediate fast-lane scrape complete",
+				"selected", st.Selected,
+				"seeded", st.Seeded,
+				"leecher_only", st.LeecherOnly,
+				"known_zero", st.KnownZero,
+				"unknown", st.Unknown,
+				"denorm_synced", st.DenormSynced,
+			)
+		}
+		batch = batch[:0]
+		clear(seen)
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case key := <-w.runner.immediateCh:
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			cp := make([]byte, 20)
+			copy(cp, key[:])
+			batch = append(batch, cp)
+			if len(batch) >= maxBatch {
+				timer.Stop()
+				flush()
+			} else if len(batch) == 1 {
+				timer.Reset(immediateBatchLinger)
+			}
+		case <-timer.C:
+			flush()
+		}
+	}
 }
 
 func (w *seedsWorker) stop(context.Context) error {

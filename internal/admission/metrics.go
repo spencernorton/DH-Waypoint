@@ -8,11 +8,12 @@ import (
 
 // Metrics exposes ingest funnel counters, stage latencies, and retry backlog.
 type Metrics struct {
-	stageTotal  *prometheus.CounterVec
-	stageLat    *prometheus.HistogramVec
-	retryDepth  prometheus.Gauge
-	tapDropped  prometheus.Counter
-	tapWritten  prometheus.Counter
+	stageTotal        *prometheus.CounterVec
+	stageLat          *prometheus.HistogramVec
+	stage3AudioReject *prometheus.CounterVec
+	retryDepth        prometheus.Gauge
+	tapDropped        prometheus.Counter
+	tapWritten        prometheus.Counter
 }
 
 func NewMetrics() *Metrics {
@@ -30,6 +31,12 @@ func NewMetrics() *Metrics {
 			Help:      "Latency of pre-DB admission pipeline stages.",
 			Buckets:   []float64{0.001, 0.005, 0.015, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0},
 		}, []string{"stage"}),
+		stage3AudioReject: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "dh_waypoint",
+			Subsystem: "admission",
+			Name:      "stage3_audio_reject_total",
+			Help:      "Stage 3 release_audio_v1 rollbacks partitioned by verdict.",
+		}, []string{"verdict"}),
 		retryDepth: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: "dh_waypoint",
 			Subsystem: "admission",
@@ -52,7 +59,17 @@ func NewMetrics() *Metrics {
 }
 
 func (m *Metrics) Collectors() []prometheus.Collector {
-	return []prometheus.Collector{m.stageTotal, m.stageLat, m.retryDepth, m.tapDropped, m.tapWritten}
+	return []prometheus.Collector{m.stageTotal, m.stageLat, m.stage3AudioReject, m.retryDepth, m.tapDropped, m.tapWritten}
+}
+
+func (m *Metrics) ObserveStage3AudioReject(verdict string) {
+	if m == nil {
+		return
+	}
+	if verdict == "" {
+		verdict = "unknown"
+	}
+	m.stage3AudioReject.WithLabelValues(verdict).Inc()
 }
 
 func (m *Metrics) ObserveStage(stage, outcome, reason string) {

@@ -7,6 +7,7 @@ import (
 
 	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/curation"
+	"github.com/spencernorton/DH-Waypoint/internal/model"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
 	"github.com/spencernorton/DH-Waypoint/internal/negcache"
 	"github.com/spencernorton/DH-Waypoint/internal/processors"
@@ -112,10 +113,15 @@ func EvaluateStage0WithCuration(
 	}
 
 	// File inventory & payload safety checks mirroring processors.publicationPayloadReason.
+	// Note: ParseDiscoveredInfo populates validated.Files via UpvertedV1Files(), which
+	// emits a synthetic 1-element slice with Path == nil for v1 single-file torrents
+	// (len(info.Files) == 0 && !info.HasV2()). Detect single-file layout explicitly so
+	// v1 single-file releases validate against info.BestName() instead of an empty path.
 	files := validated.Files
 	if len(files) == 0 && !info.HasV2() {
 		files = info.Files
 	}
+	isSingleFile := len(files) == 0 || (!info.HasV2() && len(info.Files) == 0)
 
 	if len(allowedFamilies) == 0 {
 		allowedFamilies = []string{"video"}
@@ -138,11 +144,12 @@ func EvaluateStage0WithCuration(
 	}
 
 	var (
-		totalSize    int64
-		mediaBytes   int64
-		primaryExt   string
-		primaryBytes int64
-		filesCount   int
+		totalSize     int64
+		mediaBytes    int64
+		primaryExt    string
+		primaryBytes  int64
+		filesCount    int
+		realFilePaths []string
 	)
 
 	checkFile := func(path string, size int64, unsafeAttr bool) (negcache.Reason, string) {
@@ -170,7 +177,7 @@ func EvaluateStage0WithCuration(
 		return negcache.ReasonNone, ""
 	}
 
-	if len(files) == 0 {
+	if isSingleFile {
 		// Single-file torrent.
 		if info.Length <= 0 {
 			return Stage0Result{
@@ -181,7 +188,7 @@ func EvaluateStage0WithCuration(
 		}
 		totalSize = info.Length
 		filesCount = 1
-		reason, detail := checkFile(bestName, info.Length, false)
+		reason, detail := checkFile(bestName, info.Length, validated.HasUnsafeFileAttributes())
 		if reason != negcache.ReasonNone {
 			return Stage0Result{
 				Allowed:    false,
@@ -193,8 +200,12 @@ func EvaluateStage0WithCuration(
 			}
 		}
 	} else {
-		filesCount = len(files)
+		realFilePaths = make([]string, 0, len(files))
 		for _, f := range files {
+			parts := f.BestPath()
+			if model.IsPaddingFile(f.Attr, parts) {
+				continue
+			}
 			if f.Length < 0 {
 				return Stage0Result{
 					Allowed: false,
@@ -202,9 +213,10 @@ func EvaluateStage0WithCuration(
 					Detail:  "negative_file_size",
 				}
 			}
+			filesCount++
 			totalSize += f.Length
-			p := filepath.Join(f.Path...)
-			unsafeAttr := strings.ContainsAny(f.Attr, "xl")
+			p := filepath.Join(parts...)
+			unsafeAttr := strings.ContainsAny(f.Attr, "xl") || len(f.SymlinkPath) > 0
 			reason, detail := checkFile(p, f.Length, unsafeAttr)
 			if reason != negcache.ReasonNone {
 				return Stage0Result{
@@ -215,6 +227,9 @@ func EvaluateStage0WithCuration(
 					TotalSize:  totalSize,
 					FilesCount: filesCount,
 				}
+			}
+			if p != "" {
+				realFilePaths = append(realFilePaths, p)
 			}
 		}
 	}
@@ -231,13 +246,7 @@ func EvaluateStage0WithCuration(
 	}
 
 	if curationPolicy != nil {
-		filePaths := make([]string, 0, len(files))
-		for _, f := range files {
-			if len(f.Path) > 0 {
-				filePaths = append(filePaths, filepath.Join(f.Path...))
-			}
-		}
-		if dec := curationPolicy.EvaluatePreMap(bestName, filePaths); !dec.Allowed {
+		if dec := curationPolicy.EvaluatePreMap(bestName, realFilePaths); !dec.Allowed {
 			return Stage0Result{
 				Allowed:    false,
 				Reason:     dec.NegCache,

@@ -97,6 +97,13 @@ type StageOutcome struct {
 	Content  *model.Content
 }
 
+// ImmediateSeedQueuer schedules newly committed public v1 info-hashes for
+// fast-lane tracker scraping so authoritative seeder/leecher counts land
+// before RSS consumers poll the release.
+type ImmediateSeedQueuer interface {
+	EnqueueImmediate(hash []byte)
+}
+
 // Pipeline executes Stage 0 -> Stage 1 -> Stage 2 -> Stage 3 in memory before PG.
 type Pipeline struct {
 	cfg                 Config
@@ -109,6 +116,7 @@ type Pipeline struct {
 	processor           ProcessorCaller
 	mapper              CatalogMapper
 	committer           AdmitCommitter
+	seedQueuer          ImmediateSeedQueuer
 	tap                 *TelemetryTap
 	metrics             *Metrics
 	logger              *zap.SugaredLogger
@@ -136,6 +144,7 @@ type PipelineParams struct {
 	Processor           ProcessorCaller
 	Mapper              CatalogMapper
 	Committer           AdmitCommitter
+	SeedQueuer          ImmediateSeedQueuer
 	Metrics             *Metrics
 	Logger              *zap.SugaredLogger
 	SavePieces          bool
@@ -168,6 +177,7 @@ func NewPipeline(p PipelineParams) *Pipeline {
 		processor:           p.Processor,
 		mapper:              p.Mapper,
 		committer:           p.Committer,
+		seedQueuer:          p.SeedQueuer,
 		tap:                 NewTelemetryTap(p.Config.TelemetrySinkDir, p.Config.TelemetryMaxBytes, p.Metrics),
 		metrics:             p.Metrics,
 		logger:              log,
@@ -683,6 +693,12 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 		if err != nil {
 			if errors.Is(err, ErrReleaseAudioRejected) {
 				p.metrics.ObserveStage("stage3", "drop", "release_audio_rejected")
+				var raErr *ReleaseAudioRejectedError
+				if errors.As(err, &raErr) {
+					p.metrics.ObserveStage3AudioReject(classifyStage3AudioVerdict(raErr))
+				} else {
+					p.metrics.ObserveStage3AudioReject("unknown")
+				}
 				p.negCache.Put(c.identity, negcache.ReasonNonEnglish, 0, time.Now())
 				outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage3", Reason: negcache.ReasonNonEnglish, Detail: "release_audio_rejected"}
 			} else {
@@ -695,6 +711,11 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 		}
 
 		p.metrics.ObserveStage("stage3", "admit", mapped.Strategy)
+		if p.seedQueuer != nil {
+			if raw := c.identity.Bytes(); len(raw) == 20 {
+				p.seedQueuer.EnqueueImmediate(raw)
+			}
+		}
 		p.tap.Emit(TelemetryRecord{
 			Stage:        "stage3",
 			Outcome:      "admit",
@@ -723,6 +744,21 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 	}
 
 	return outcomes
+}
+
+func classifyStage3AudioVerdict(err *ReleaseAudioRejectedError) string {
+	if err == nil {
+		return "unknown"
+	}
+	if err.OverThreshold {
+		return "over_threshold"
+	}
+	switch err.Verdict {
+	case "conflict", "unknown", "unknown_dub", "unknown_pack_audio", "foreign", "missing_receipt", "unresolved_media_type":
+		return err.Verdict
+	default:
+		return "other"
+	}
 }
 
 func evaluateStage1Decision(res v1.Result, requireEnglishAudio bool) (model.ContentType, bool, negcache.Reason, string) {

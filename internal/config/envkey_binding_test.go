@@ -7,6 +7,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/eventprune"
 	"github.com/spencernorton/DH-Waypoint/internal/evidence"
+	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo/metainforequester"
 	"github.com/spencernorton/DH-Waypoint/internal/seeds"
 	"github.com/spencernorton/DH-Waypoint/internal/torznab"
 	"testing"
@@ -204,7 +205,8 @@ func resolveSectionFromEnv(t *testing.T, sectionKey string, defaultValue interfa
 
 func TestEnvBinding_TorznabMagnetTrackers(t *testing.T) {
 	env := map[string]string{
-		"TORZNAB_MAGNET_TRACKERS": "udp://a.example:1337/announce,udp://b.example:6969/announce",
+		"TORZNAB_MAGNET_TRACKERS":  "udp://a.example:1337/announce,udp://b.example:6969/announce",
+		"TORZNAB_RSS_SETTLE_DELAY": "30s",
 	}
 	resolved := resolveSectionFromEnv(t, "torznab", torznab.NewDefaultConfig(), env)
 	cfg, ok := resolved.(torznab.Config)
@@ -215,5 +217,21 @@ func TestEnvBinding_TorznabMagnetTrackers(t *testing.T) {
 		cfg.MagnetTrackers[0] != "udp://a.example:1337/announce" ||
 		cfg.MagnetTrackers[1] != "udp://b.example:6969/announce" {
 		t.Fatalf("TORZNAB_MAGNET_TRACKERS did not bind: MagnetTrackers=%v", cfg.MagnetTrackers)
+	}
+	if cfg.RssSettleDelay != 30*time.Second {
+		t.Fatalf("TORZNAB_RSS_SETTLE_DELAY did not bind: got %v, want 30s", cfg.RssSettleDelay)
+	}
+}
+
+func TestEnvBinding_MetainfoRequesterDisableUtpMse(t *testing.T) {
+	resolved := resolveSectionFromEnv(t, "metainfo_requester", metainforequester.NewDefaultConfig(), map[string]string{
+		"METAINFO_REQUESTER_DISABLE_UTP_MSE": "true",
+	})
+	cfg, ok := resolved.(metainforequester.Config)
+	if !ok {
+		t.Fatalf("resolved value is %T, want metainforequester.Config", resolved)
+	}
+	if !cfg.DisableUtpMse {
+		t.Fatalf("METAINFO_REQUESTER_DISABLE_UTP_MSE=true did not bind: DisableUtpMse=false")
 	}
 }

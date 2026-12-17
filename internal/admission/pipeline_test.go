@@ -82,6 +82,17 @@ func (s *stubProcessor) ProcessBatch(_ context.Context, _ ProcessorTarget, jobs 
 	return out, nil
 }
 
+type stubSeedQueuer struct {
+	mu     sync.Mutex
+	queued [][]byte
+}
+
+func (q *stubSeedQueuer) EnqueueImmediate(hash []byte) {
+	q.mu.Lock()
+	q.queued = append(q.queued, append([]byte(nil), hash...))
+	q.mu.Unlock()
+}
+
 type stubCommitter struct {
 	mu        sync.Mutex
 	committed []AdmittedRelease
@@ -211,6 +222,7 @@ func TestAdmissionPipelineEndToEndMappedOnlyInvariants(t *testing.T) {
 		},
 	}
 	committer := &stubCommitter{}
+	seedQ := &stubSeedQueuer{}
 
 	pipe := NewPipeline(PipelineParams{
 		Config: Config{
@@ -227,6 +239,7 @@ func TestAdmissionPipelineEndToEndMappedOnlyInvariants(t *testing.T) {
 		Processor:           proc,
 		Mapper:              mapper,
 		Committer:           committer,
+		SeedQueuer:          seedQ,
 		Metrics:             NewMetrics(),
 	})
 
@@ -268,6 +281,7 @@ func TestAdmissionPipelineEndToEndMappedOnlyInvariants(t *testing.T) {
 	require.Equal(t, "329865", outs[8].Content.ID)
 
 	require.Len(t, committer.committed, 2)
+	require.Len(t, seedQ.queued, 2, "fast-lane seed scraper must receive only the 2 admitted v1 hashes")
 
 	// Negative cache holds all 7 dropped hashes and NONE of the 2 admitted hashes.
 	now := time.Now().Add(time.Minute)

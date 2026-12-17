@@ -117,16 +117,16 @@ type Entry struct {
 
 // Stats summarizes negative cache geometry and lifetime counters.
 type Stats struct {
-	Enabled    bool
-	Path       string
-	Buckets    uint64
-	Slots      uint64
-	SizeBytes  int64
-	Hits       uint64
-	Misses     uint64
-	Expired    uint64
-	Writes     uint64
-	Evictions  uint64
+	Enabled   bool
+	Path      string
+	Buckets   uint64
+	Slots     uint64
+	SizeBytes int64
+	Hits      uint64
+	Misses    uint64
+	Expired   uint64
+	Writes    uint64
+	Evictions uint64
 }
 
 // Store is a fixed-capacity, 8-way set-associative, sharded-lock negative
@@ -572,6 +572,88 @@ func (s *Store) SeedFromReader(r io.Reader, reason Reason, ttl time.Duration, no
 		return count, fmt.Errorf("negcache: scan: %w", err)
 	}
 	return count, s.Sync()
+}
+
+// PurgeReason zeroes all slots matching reason (and optionally with expiry >= minExpiry
+// when !minExpiry.IsZero()) while preserving every other cached reason, then syncs the
+// backing mmap file. Intended for targeted recovery after a rule bug without dropping
+// unrelated negative-cache entries.
+func (s *Store) PurgeReason(reason Reason, minExpiry time.Time) (int64, error) {
+	if s == nil || s.closed.Load() {
+		return 0, errors.New("negcache: store is nil or closed")
+	}
+	if reason == ReasonNone {
+		return 0, errors.New("negcache: reason must not be none")
+	}
+	var minExpSec uint32
+	if !minExpiry.IsZero() {
+		minExpSec = unixSec(minExpiry)
+	}
+	var purged int64
+	for stripeIdx := uint64(0); stripeIdx < lockStripes; stripeIdx++ {
+		stripe := &s.stripes[stripeIdx]
+		stripe.Lock()
+		if s.closed.Load() {
+			stripe.Unlock()
+			return purged, errors.New("negcache: store closed during purge")
+		}
+		for b := stripeIdx; b < s.numBuckets; b += lockStripes {
+			base := int64(headerSize) + int64(b)*int64(bucketSize)
+			for i := 0; i < slotsPerBucket; i++ {
+				off := base + int64(i)*slotSize
+				exp := binary.LittleEndian.Uint32(s.data[off+16 : off+20])
+				if exp == 0 {
+					continue
+				}
+				if Reason(s.data[off+20]) != reason {
+					continue
+				}
+				if minExpSec > 0 && exp < minExpSec {
+					continue
+				}
+				clear(s.data[off : off+slotSize])
+				purged++
+			}
+		}
+		stripe.Unlock()
+	}
+	return purged, s.Sync()
+}
+
+// ReasonCounts scans the table and returns active (unexpired at now) slot counts
+// partitioned by Reason alongside the total expired-but-unreclaimed slot count.
+func (s *Store) ReasonCounts(now time.Time) (map[Reason]int64, int64) {
+	active := make(map[Reason]int64)
+	if s == nil || s.closed.Load() {
+		return active, 0
+	}
+	nowSec := unixSec(now)
+	var expired int64
+	for stripeIdx := uint64(0); stripeIdx < lockStripes; stripeIdx++ {
+		stripe := &s.stripes[stripeIdx]
+		stripe.RLock()
+		if s.closed.Load() {
+			stripe.RUnlock()
+			return active, expired
+		}
+		for b := stripeIdx; b < s.numBuckets; b += lockStripes {
+			base := int64(headerSize) + int64(b)*int64(bucketSize)
+			for i := 0; i < slotsPerBucket; i++ {
+				off := base + int64(i)*slotSize
+				exp := binary.LittleEndian.Uint32(s.data[off+16 : off+20])
+				if exp == 0 {
+					continue
+				}
+				if exp <= nowSec {
+					expired++
+					continue
+				}
+				active[Reason(s.data[off+20])]++
+			}
+		}
+		stripe.RUnlock()
+	}
+	return active, expired
 }
 
 // Sync flushes dirty mmap pages to storage.

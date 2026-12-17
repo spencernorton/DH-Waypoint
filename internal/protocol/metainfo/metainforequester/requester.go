@@ -32,6 +32,7 @@ type requester struct {
 	allowPrivateAddrs bool
 	enableMSE         bool
 	enableUTP         bool
+	disableUTPMSE     bool
 	transportTotal    *dualemit.CounterVec
 }
 
@@ -192,7 +193,7 @@ func (r requester) tryUTP(timeoutCtx context.Context, infoHash protocol.ID, addr
 	}
 	r.observeTransport("utp_plain", "error")
 
-	if !r.enableMSE || !shouldFallbackToMSE(timeoutCtx, plainErr) {
+	if !r.enableMSE || r.disableUTPMSE || !shouldFallbackToMSE(timeoutCtx, plainErr) {
 		return Response{}, plainErr
 	}
 

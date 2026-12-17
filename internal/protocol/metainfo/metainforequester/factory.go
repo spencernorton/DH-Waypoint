@@ -28,15 +28,15 @@ type Params struct {
 
 type Result struct {
 	fx.Out
-	Requester           Requester
-	RequestDuration     prometheus.Collector   `group:"prometheus_collectors"`
-	RequestSuccessTotal prometheus.Collector   `group:"prometheus_collectors"`
+	Requester             Requester
+	RequestDuration       prometheus.Collector   `group:"prometheus_collectors"`
+	RequestSuccessTotal   prometheus.Collector   `group:"prometheus_collectors"`
 	RequestErrorTotal     prometheus.Collector   `group:"prometheus_collectors"`
 	RequestErrorsByReason prometheus.Collector   `group:"prometheus_collectors"`
 	RequestConcurrency    prometheus.Collector   `group:"prometheus_collectors"`
 	RequestTransportTotal prometheus.Collector   `group:"prometheus_collectors"`
-	PeerRepCollectors   []prometheus.Collector `group:"prometheus_collectors,flatten"`
-	AppHook             fx.Hook                `group:"app_hooks"`
+	PeerRepCollectors     []prometheus.Collector `group:"prometheus_collectors,flatten"`
+	AppHook               fx.Hook                `group:"app_hooks"`
 }
 
 // refuseNonPublic keeps the dialer away from addresses no DHT peer can have,
@@ -79,6 +79,7 @@ func New(p Params) Result {
 		allowPrivateAddrs: p.Config.AllowPrivateAddrs,
 		enableMSE:         p.Config.EnableMSE,
 		enableUTP:         p.Config.EnableUTP,
+		disableUTPMSE:     p.Config.DisableUtpMse,
 		transportTotal:    transportTotal,
 	})
 
@@ -112,14 +113,14 @@ func New(p Params) Result {
 	)
 
 	return Result{
-		Requester:           chained,
-		RequestDuration:     collector.requestDuration,
-		RequestSuccessTotal: collector.requestSuccessTotal,
+		Requester:             chained,
+		RequestDuration:       collector.requestDuration,
+		RequestSuccessTotal:   collector.requestSuccessTotal,
 		RequestErrorTotal:     collector.requestErrorTotal,
 		RequestErrorsByReason: collector.requestErrorsByReason,
 		RequestConcurrency:    collector.requestConcurrency,
 		RequestTransportTotal: transportTotal,
-		PeerRepCollectors:   peerRepMet.collectors(),
+		PeerRepCollectors:     peerRepMet.collectors(),
 		AppHook: fx.Hook{
 			OnStop: func(context.Context) error {
 				if utpD != nil {

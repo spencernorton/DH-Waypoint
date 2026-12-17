@@ -7,12 +7,15 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/spencernorton/DH-Waypoint/internal/database/dhtms"
 	"github.com/spencernorton/DH-Waypoint/internal/database/swarm"
 	"github.com/spencernorton/DH-Waypoint/internal/evidence/liveness"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
 	"go.uber.org/zap"
 )
+
+const immediateQueueCapacity = 2048
 
 // LivenessRecorder is the slice of *liveness.Store the runner feeds scrape
 // evidence into. nil disables the hook entirely (CLI dry-runs, tests).
@@ -55,12 +58,14 @@ func quorumMet(responded, configured int) bool {
 // Runner is the shared select→scrape→persist engine used by both the periodic
 // worker and the refresh-seeds CLI command.
 type Runner struct {
-	cfg      Config
-	store    *Store
-	scraper  *Scraper
-	metrics  *Metrics
-	liveness LivenessRecorder
-	logger   *zap.SugaredLogger
+	cfg         Config
+	store       *Store
+	scraper     *Scraper
+	metrics     *Metrics
+	liveness    LivenessRecorder
+	waker       *dhtms.SyncWaker
+	logger      *zap.SugaredLogger
+	immediateCh chan [20]byte
 	// persistChunk caps the hashes committed per write transaction. Each one
 	// holds the admission SHARE lock on label_evidence, which stalls every
 	// evidence writer until it commits.
@@ -86,7 +91,38 @@ func NewRunner(cfg Config, pool lazy.Lazy[*pgxpool.Pool], metrics *Metrics, live
 		metrics:      metrics,
 		liveness:     livenessRec,
 		logger:       logger,
+		immediateCh:  make(chan [20]byte, immediateQueueCapacity),
 		persistChunk: 50,
+	}
+}
+
+// WithSyncWaker attaches an optional DH-TMS sync waker so committed seed
+// updates reach the live search index immediately after persistence.
+func (r *Runner) WithSyncWaker(w *dhtms.SyncWaker) *Runner {
+	if r != nil {
+		r.waker = w
+	}
+	return r
+}
+
+// EnqueueImmediate schedules a newly admitted 20-byte v1 info-hash for
+// fast-lane tracker scraping ahead of the periodic background batch. Non-blocking;
+// drops cleanly if the bounded queue is saturated so admission never stalls.
+func (r *Runner) EnqueueImmediate(hash []byte) {
+	if r == nil || !r.cfg.Enabled || len(hash) != 20 || r.immediateCh == nil {
+		return
+	}
+	var key [20]byte
+	copy(key[:], hash)
+	select {
+	case r.immediateCh <- key:
+		if r.metrics != nil {
+			r.metrics.immediateQueued.Inc()
+		}
+	default:
+		if r.metrics != nil {
+			r.metrics.immediateDropped.Inc()
+		}
 	}
 }
 
@@ -127,6 +163,43 @@ func (r *Runner) RunBatch(ctx context.Context, write bool) (Stats, error) {
 		r.incErr("select")
 		return st, err
 	}
+	if len(hashes) == 0 {
+		return st, nil
+	}
+	return r.scrapeAndPersist(ctx, hashes, write, true)
+}
+
+// RunImmediate scrapes and persists a small fast-lane batch of newly admitted
+// hashes using the same admission, quorum, persistence, and liveness rules as
+// RunBatch, without touching the periodic batchConfidence gauge.
+func (r *Runner) RunImmediate(ctx context.Context, hashes [][]byte, write bool) (Stats, error) {
+	if len(hashes) == 0 {
+		return Stats{}, nil
+	}
+	seen := make(map[string]struct{}, len(hashes))
+	dedup := make([][]byte, 0, len(hashes))
+	for _, h := range hashes {
+		if len(h) != 20 {
+			continue
+		}
+		if _, ok := seen[string(h)]; ok {
+			continue
+		}
+		seen[string(h)] = struct{}{}
+		dedup = append(dedup, h)
+	}
+	if len(dedup) == 0 {
+		return Stats{}, nil
+	}
+	st, err := r.scrapeAndPersist(ctx, dedup, write, false)
+	if err == nil && r.metrics != nil {
+		r.metrics.immediateScraped.Add(float64(len(dedup)))
+	}
+	return st, err
+}
+
+func (r *Runner) scrapeAndPersist(ctx context.Context, hashes [][]byte, write bool, updateBatchConfidence bool) (Stats, error) {
+	var st Stats
 	if len(hashes) == 0 {
 		return st, nil
 	}
@@ -189,6 +262,7 @@ func (r *Runner) RunBatch(ctx context.Context, write bool) (Stats, error) {
 		// Recheck and commit each chunk's seed ledger, source projection, derived
 		// counts and existing liveness observations together.
 		now := time.Now()
+		waveMutated := false
 		for start := 0; start < len(admitted); start += r.persistChunk {
 			chunk := admitted[start:min(start+r.persistChunk, len(admitted))]
 			var c Stats
@@ -223,6 +297,9 @@ func (r *Runner) RunBatch(ctx context.Context, write bool) (Stats, error) {
 				persistErr = true
 				return err
 			}
+			if c.SourcesUpserted > 0 || c.SourcesCleared > 0 || c.DenormSynced > 0 {
+				waveMutated = true
+			}
 			st.Denied += c.Denied
 			st.SourcesUpserted += c.SourcesUpserted
 			st.SourcesCleared += c.SourcesCleared
@@ -237,6 +314,9 @@ func (r *Runner) RunBatch(ctx context.Context, write bool) (Stats, error) {
 				r.metrics.livenessSuspect.Add(float64(c.LivenessSuspect))
 			}
 		}
+		if waveMutated && r.waker != nil {
+			r.waker.Wake()
+		}
 		st.WavesPersisted++
 		if r.metrics != nil {
 			r.metrics.wavesPersisted.Inc()
@@ -248,7 +328,7 @@ func (r *Runner) RunBatch(ctx context.Context, write bool) (Stats, error) {
 	st.RespondedTrackers = res.RespondedTrackers
 	if confCount > 0 {
 		st.MeanConfidence = confSum / float64(confCount)
-		if r.metrics != nil {
+		if updateBatchConfidence && r.metrics != nil {
 			r.metrics.batchConfidence.Set(st.MeanConfidence)
 		}
 	}

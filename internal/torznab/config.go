@@ -69,6 +69,14 @@ type Config struct {
 	// Set via env TORZNAB_ZERO_SEEDERS_AUTHORITATIVE_ONLY.
 	ZeroSeedersAuthoritativeOnly bool `yaml:"zero_seeders_authoritative_only"`
 
+	// RssSettleDelay optionally holds brand-new releases from chronological RSS
+	// polls until published_at is at least this old so the immediate fast-lane
+	// tracker scrape can establish authoritative seeders before *arr RSS grabs
+	// them. Because every item crosses the cutoff in strict published_at order,
+	// RSS watermark pagination stays monotonic. Interactive ID and text searches
+	// are unaffected. Zero disables. Env: TORZNAB_RSS_SETTLE_DELAY.
+	RssSettleDelay time.Duration `yaml:"rss_settle_delay"`
+
 	// DefaultOrder controls default free-text query ordering on the built-in
 	// default profile when not overridden per profile ("newest" or "relevance").
 	DefaultOrder string `yaml:"default_order"`
