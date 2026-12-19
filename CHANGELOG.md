@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Read `Season 2 - 04` as season 2 episode 4. It was stored as seasons 2 to 4, so an episode search could miss it and a season search could return it for the wrong season. `Season 1 - 3` is still a range.
+- Read `Season 2 - 04` as season 2 episode 4. It was stored as seasons 2 to 4, so an episode search could miss it and a season search could return it for the wrong season. `Season 1 - 3` is still a range. `S2 - 01-12` and `Season 2 - 01 ~ 12` now list all twelve episodes, not only the first.
 - Releases already typed TV now get a clean title when the episode is written `Show - 04`, `Show Ep 12`, `Show Episode 12`, `Show.E05` or `Show (01-12)`. The number and the tags after it used to stay in the title and went into the catalog search. These numbers carry no season, so `episodes` stays empty as before. `2nd Season - 04` keeps its season words in the title, because some groups use absolute numbers with them.
 - Add a test that scores title, season and episode over the common release-name styles. No stored row changes until a release is processed again.
 

@@ -449,6 +449,10 @@ var xFormatAheadRegex = regexp.MustCompile(`^[xX]\d`)
 // bare-season rejection does not drop an explicit fansub episode marker.
 var fansubBareEpRegex = regexp.MustCompile(`^[sS]\d{1,2}\s-\s\d{2,3}(?:\D|$)`)
 
+// fansubRangeTailRegex matches the end of a fansub episode range, after its
+// first number: "-12" or " ~ 12".
+var fansubRangeTailRegex = regexp.MustCompile(`^\s?[-~]\s?(\d{2,3})(?:[\s.\[\](){}]|$)`)
+
 // bareSeasonTechTokenRegex matches video technical tokens that appear in movie
 // release metadata after a release year or inside parenthesized encoder blocks
 // (e.g. "Get Out 2017  (1080p x265 10bit S91 Joy).mkv").
@@ -708,7 +712,17 @@ func parseTitleYearEpisodes(input string) (string, model.Year, model.Episodes, s
 			title = cleanTitle(title)
 		}
 
-		return title, year, model.EpisodesMatchToEpisodes(match), rest, nil
+		episodes := model.EpisodesMatchToEpisodes(match)
+		// The marker in "S2 - 01-12" stops at the first number, which alone
+		// would name one episode of a pack. A season range has no episodes.
+		season, _ := strconv.Atoi(match[5])
+		if tail := fansubRangeTailRegex.FindStringSubmatch(rest); tail != nil && match[6] != "" && len(episodes[season]) == 1 {
+			if pack := model.ParseEpisodes("S" + match[5] + "E" + match[6] + "-" + tail[1]); pack != nil {
+				episodes = pack
+			}
+		}
+
+		return title, year, episodes, rest, nil
 	}
 
 	return "", 0, nil, "", classification.ErrUnmatched
