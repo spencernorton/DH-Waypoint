@@ -168,6 +168,73 @@ func TestNoiseV2AbsoluteEpisode(t *testing.T) {
 	}
 }
 
+// The episode styles seen in real release names, scored for title, season and
+// episode on a release already typed TV. A number with no season stays out of
+// Episodes, because absolute numbering has none; the title must still be clean.
+func TestNoiseV2TVEpisodeStyles(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ name, episodes string }{
+		{"Example.Show.S01E02.1080p.WEB-DL.x264-GRP.mkv", "S01E02"},
+		{"Example.Show.S01E02E03.720p.HDTV.x264-GRP", "S01E02-03"},
+		{"Example.Show.S01.1080p.BluRay.x265-GRP", "S01"},
+		{"Example Show Season 1 1080p WEB", "S01"},
+		{"Example Show Season 1 Episode 5 720p", "S01E05"},
+		{"Example.Show.1x05.HDTV.XviD-GRP.avi", "S01E05"},
+		{"[Group] Example Show S2 - 05 (1080p) [ABCDEF12].mkv", "S02E05"},
+		{"[Group] Example Show Season 2 - 04 [1080p].mkv", "S02E04"},
+		{"[Group] Example Show Season 2 - 13 (1920x1080 x265 AAC).mkv", "S02E13"},
+		{"[Group] Example Show Season 1 - 04 [1080p].mkv", "S01E04"},
+		{"[Group] Example Show - 04 [1080p].mkv", ""},
+		{"[Group] Example Show - 1071 [1080p].mkv", ""},
+		{"[Group] Example Show (01-12) [1080p]", ""},
+		{"Example.Show.E05.1080p.WEB-DL.x264-GRP", ""},
+		{"Example Show Ep 12 [720p]", ""},
+		{"Example Show Episode 12 1080p WEB", ""},
+		{"Example.Show.EP12.1080p.WEB-DL.x264-GRP", ""},
+	} {
+		attrs, err := ParseVideoContentWithOptions(
+			model.Torrent{Name: tc.name},
+			classification.Result{ContentAttributes: classification.ContentAttributes{
+				ContentType: model.NewNullContentType(model.ContentTypeTvShow),
+			}},
+			ParseOptions{NoiseV2: true},
+		)
+		require.NoError(t, err, tc.name)
+		require.Equal(t, "Example Show", attrs.BaseTitle.String, tc.name)
+		require.Equal(t, tc.episodes, attrs.Episodes.String(), tc.name)
+	}
+
+	// A number that starts a phrase is not an episode, so the title keeps it.
+	// A year in the name still leaves the title.
+	for name, want := range map[string]string{
+		"Example Name - 38 Weeks Later.mp4":         "Example Name 38 Weeks Later mp4",
+		"Example Show (2024) EP12 1080p WEB":        "Example Show",
+		"Example Show (2024) Episode 12 1080p WEB":  "Example Show",
+		"[Group] Example Show (2024) (01-12) 1080p": "Example Show",
+	} {
+		attrs, err := ParseVideoContentWithOptions(
+			model.Torrent{Name: name},
+			classification.Result{ContentAttributes: classification.ContentAttributes{
+				ContentType: model.NewNullContentType(model.ContentTypeTvShow),
+			}},
+			ParseOptions{NoiseV2: true},
+		)
+		require.NoError(t, err, name)
+		require.Equal(t, want, attrs.BaseTitle.String, name)
+		require.Empty(t, attrs.Episodes, name)
+	}
+
+	// Untyped, the loose styles prove nothing: a film, a record.
+	for _, name := range []string{
+		"Example Saga Episode 5 1980 1080p BluRay",
+		"Example Artist - Example Songs EP 3",
+	} {
+		attrs, _ := ParseVideoContentWithOptions(model.Torrent{Name: name}, classification.Result{}, ParseOptions{NoiseV2: true})
+		require.NotEqual(t, model.ContentTypeTvShow, attrs.ContentType.ContentType, name)
+	}
+}
+
 func TestLatinTitleAfterCJK(t *testing.T) {
 	t.Parallel()
 
@@ -193,7 +260,6 @@ func TestLatinTitleAfterCJK(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "South Park", attrs.BaseTitle.String)
 }
-
 
 func TestNoiseV2BracketSiteDashAndSingleWordBilingualCJK(t *testing.T) {
 	t.Parallel()

@@ -21,7 +21,11 @@ var numberRunRegex = regexp.MustCompile(`\d{1,4}`)
 // ("Show S2 - 05"): a short season marker, a spaced dash and a two- or
 // three-digit number with no S of its own. It names one episode. A season
 // range is written "S01-S05", "S1-5" or "Season 1 - 5".
-var fansubEpisodeRegex = regexp.MustCompile(`^[sS]\d{1,2}\s-\s\d{2,3}(?:\D|$)`)
+//
+// "Season 2 - 04" is the same shape spelled out. A range starts at season 1,
+// so after season 1 only a zero-padded number ("Season 1 - 04") is an episode.
+var fansubEpisodeRegex = regexp.MustCompile(
+	`^(?:[sS]\d{1,2}|(?i:season)\W?(?:[2-9]|[1-9]\d))\s-\s\d{2,3}(?:\D|$)|^(?i:season)\W?1\s-\s0\d(?:\D|$)`)
 
 // rangeSeasonRegex finds a season repeated inside an episode range or list
 // ("01-S01E03").
