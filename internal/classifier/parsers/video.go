@@ -453,6 +453,15 @@ var fansubBareEpRegex = regexp.MustCompile(`^[sS]\d{1,2}\s-\s\d{2,3}(?:\D|$)`)
 // first number: "-12" or " ~ 12".
 var fansubRangeTailRegex = regexp.MustCompile(`^\s?[-~]\s?(\d{2,3})(?:[\s.\[\](){}]|$)`)
 
+// episodeCountRegex: the number before it counts episodes ("Season 2 - 22
+// Episodes").
+var episodeCountRegex = regexp.MustCompile(`^(?i:episodes|eps)(?:\W|$)`)
+
+// seasonYearsRegex matches the years a run of seasons aired: "(1976 - 1981)",
+// which collapseYearRange may have cut to "1976 Complete", or "2002 thru 2003".
+var seasonYearsRegex = regexp.MustCompile(
+	`^\W*(?:19|20)\d{2}\W+(?i:complete|thru|through|to|(?:19|20)\d{2})(?:\W|$)`)
+
 // bareSeasonTechTokenRegex matches video technical tokens that appear in movie
 // release metadata after a release year or inside parenthesized encoder blocks
 // (e.g. "Get Out 2017  (1080p x265 10bit S91 Joy).mkv").
@@ -678,12 +687,16 @@ func parseTitleYearEpisodes(input string) (string, model.Year, model.Episodes, s
 		start, end := at+loc[2], at+loc[1]
 		title, rest := input[:start], input[end:]
 
-		// "Season 2 - 2160p": a season range whose end runs on into a longer
-		// number is one season followed by something else.
+		// "Season 2 - 2160p", "Season 2 - 22 Episodes": a season range whose end
+		// runs on into a longer number, or counts episodes, is one season
+		// followed by something else.
 		last, _ := utf8.DecodeLastRuneInString(match[0])
 		next, _ := utf8.DecodeRuneInString(rest)
 
-		if match[8] == "" && match[6] != "" && unicode.IsDigit(last) && unicode.IsDigit(next) {
+		runsOn := unicode.IsDigit(last) && unicode.IsDigit(next)
+		isCount := !strings.ContainsAny(match[4], "sS") && episodeCountRegex.MatchString(rest)
+
+		if match[8] == "" && match[6] != "" && (runsOn || isCount) {
 			const firstSeason = 5 // index in the model.EpisodesToken layout
 			end = at + loc[2*(firstSeason+1)+1]
 			rest = input[end:]
@@ -720,6 +733,11 @@ func parseTitleYearEpisodes(input string) (string, model.Year, model.Episodes, s
 			if pack := model.ParseEpisodes("S" + match[5] + "E" + match[6] + "-" + tail[1]); pack != nil {
 				episodes = pack
 			}
+		}
+
+		// "S01 - 04 (1976 - 1981)" names seasons, not episode 4.
+		if match[6] != "" && len(episodes[season]) == 1 && seasonYearsRegex.MatchString(rest) {
+			episodes = model.ParseEpisodes("S" + match[5] + "-S" + match[6])
 		}
 
 		return title, year, episodes, rest, nil
