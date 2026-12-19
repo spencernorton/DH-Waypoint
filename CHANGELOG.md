@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 7.3.6 — 2026-12-18
+
+- Reprocessing a release that keeps its stored match no longer replaces the language in its name with the original language of the show. An `[English Dub]` release of a Japanese show was relabelled `ja`, which hid it from the English language filter. New releases were not affected.
+- Read `Season 2 - 22 Episodes` as season 2. The episode count was read as episode 22, or as more seasons. `S01 - 04 (1976 - 1981)` and `Season 10 - 11 - 2002 thru 2003` are read as runs of seasons, not one episode.
+- No stored row changes until a release is processed again.
+
 ## 7.3.5 — 2026-12-18
 
 - Read `Season 2 - 04` as season 2 episode 4. It was stored as seasons 2 to 4, so an episode search could miss it and a season search could return it for the wrong season. `Season 1 - 3` is still a range. `S2 - 01-12` and `Season 2 - 01 ~ 12` now list all twelve episodes, not only the first.
