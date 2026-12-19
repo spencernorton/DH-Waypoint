@@ -200,6 +200,20 @@ var leadingBracketTagRegex = regexp.MustCompile(`^\s*\[[^\]]*\]\s*`)
 
 var absoluteEpisodeRegex = regexp.MustCompile(`(?i)^(.*?[\p{L}\p{N}])[\s._-]+EP(\d{2,4})(?:v\d)?(?:[\s._\-\[(]|$)`)
 
+// namedEpisodeRegex (v2) finds the looser episode names that are only safe to
+// read on a release already typed TV: "Show Ep 12", "Show Episode 12",
+// "Show.E05.…", "Show (01-12)". Elsewhere "Episode 5" can be a film and "EP 3" a
+// record.
+var namedEpisodeRegex = regexp.MustCompile(
+	`(?i)^(.*?[\p{L}\p{N}!?)])(?:[\s._-]+(?:EP[\s._-]?|Episodes?[\s._-]?|E\d)\d{1,3}|[\s._-]*[\[(]\d{2,3}\s?[-~]\s?\d{2,3}[\])])(?:v\d)?(?:[\s._\-\[(~]|$)`,
+)
+
+// absoluteNumberTailRegex (v2) is a dash number followed by a tag, a resolution,
+// the extension or nothing.
+var absoluteNumberTailRegex = regexp.MustCompile(
+	`(?i)\s-\s\d{1,4}(?:v\d)?\s*(?:$|[\[(]|\d{3,4}[pi]\b|\.[a-z][a-z0-9]{1,3}$)`,
+)
+
 // latinTitleAfterCJK (v2) keeps the English half of a bilingual title. CJK-market
 // releases name a work "<中文片名>.<English.Title>.<year>" ("范海辛.Van.Helsing",
 // "南方公园.South.Park"), and the whole string reaches BaseTitle, where it equals
@@ -434,6 +448,10 @@ var xFormatAheadRegex = regexp.MustCompile(`^[xX]\d`)
 // fansubBareEpRegex matches the fansub "S<season> - <episode>" shape so
 // bare-season rejection does not drop an explicit fansub episode marker.
 var fansubBareEpRegex = regexp.MustCompile(`^[sS]\d{1,2}\s-\s\d{2,3}(?:\D|$)`)
+
+// fansubRangeTailRegex matches the end of a fansub episode range, after its
+// first number: "-12" or " ~ 12".
+var fansubRangeTailRegex = regexp.MustCompile(`^\s?[-~]\s?(\d{2,3})(?:[\s.\[\](){}]|$)`)
 
 // bareSeasonTechTokenRegex matches video technical tokens that appear in movie
 // release metadata after a release year or inside parenthesized encoder blocks
@@ -694,7 +712,17 @@ func parseTitleYearEpisodes(input string) (string, model.Year, model.Episodes, s
 			title = cleanTitle(title)
 		}
 
-		return title, year, model.EpisodesMatchToEpisodes(match), rest, nil
+		episodes := model.EpisodesMatchToEpisodes(match)
+		// The marker in "S2 - 01-12" stops at the first number, which alone
+		// would name one episode of a pack. A season range has no episodes.
+		season, _ := strconv.Atoi(match[5])
+		if tail := fansubRangeTailRegex.FindStringSubmatch(rest); tail != nil && match[6] != "" && len(episodes[season]) == 1 {
+			if pack := model.ParseEpisodes("S" + match[5] + "E" + match[6] + "-" + tail[1]); pack != nil {
+				episodes = pack
+			}
+		}
+
+		return title, year, episodes, rest, nil
 	}
 
 	return "", 0, nil, "", classification.ErrUnmatched
@@ -812,7 +840,11 @@ func ParseVideoContentWithOptions(
 		(!result.ContentType.Valid || result.ContentType.ContentType == model.ContentTypeTvShow) {
 		// An EP inside a bracketed tag ("[1920x1080p.EP001-151.END]") is not an
 		// episode marker for the title before it.
-		if m := absoluteEpisodeRegex.FindStringSubmatch(parseName); m != nil &&
+		m := absoluteEpisodeRegex.FindStringSubmatch(parseName)
+		if m == nil && result.ContentType.Valid {
+			m = namedEpisodeRegex.FindStringSubmatch(parseName)
+		}
+		if m != nil &&
 			strings.Count(m[1], "[") == strings.Count(m[1], "]") {
 			before := strings.TrimSpace(leadingBracketTagRegex.ReplaceAllString(m[1], ""))
 			if t, y, _, yerr := parseTitleYear(before + " "); yerr == nil {
@@ -923,6 +955,17 @@ func ParseVideoContentWithOptions(
 			title = ""
 		} else {
 			title = anime.CleanTitle(name, animeSignals)
+		}
+	}
+
+	// Typed TV never takes the fansub branch, so "[Group] Show - 04 [1080p].mkv"
+	// kept its number and tags in the title. The number must end the name or sit
+	// before tags: "Artist - 38 Weeks Later.mp4" is not episode 38 of "Artist".
+	if opts.NoiseV2 && !epNumbered && len(episodes) == 0 && year.IsNil() &&
+		result.ContentType.Valid && ct.ContentType == model.ContentTypeTvShow &&
+		animeSignals.AbsoluteEpisode > 0 && absoluteNumberTailRegex.MatchString(parseName) {
+		if t := anime.CleanTitle(parseName, animeSignals); t != "" {
+			title = t
 		}
 	}
 
