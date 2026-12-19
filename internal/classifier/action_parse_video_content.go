@@ -38,6 +38,13 @@ func (parseVideoContentAction) compileAction(ctx compilerContext) (action, error
 			}
 			cl.Merge(parsed)
 
+			// A stored match is attached before the name is read. Languages the
+			// name states still win over the content's original language.
+			if cl.Content != nil && len(ctx.torrent.Hint.Languages) == 0 {
+				cl.Languages = parsed.Languages
+				cl.AttachContent(cl.Content)
+			}
+
 			// Season-pack size backstop: a season-only parse (season key present
 			// but no episode numbers) on a small torrent is almost certainly a
 			// single episode mis-classified as a complete-season pack due to an

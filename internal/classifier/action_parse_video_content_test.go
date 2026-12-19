@@ -328,3 +328,41 @@ func TestSmallBareSeasonSingleFileWithYearRevertsToMovie(t *testing.T) {
 	assert.Equal(t, model.ContentTypeTvShow, doctorWho.ContentType.ContentType)
 	assert.Equal(t, model.Episodes{1: {}}, doctorWho.Episodes)
 }
+
+// A stored match is attached before the name is read; the languages must come
+// out the same as when the match is found after reading the name.
+func TestStoredMatchKeepsLanguagesFromName(t *testing.T) {
+	t.Parallel()
+
+	content := model.Content{
+		Type: model.ContentTypeTvShow, Source: "tmdb", ID: "1", Title: "Example Show",
+		OriginalLanguage: model.NullLanguage{Language: "ja", Valid: true},
+	}
+	for name, want := range map[string][]model.Language{
+		"[Group] Example Show S2 - 07 [English Dub] [WEB-DL 720p].mkv": {"en"},
+		"[Group] Example Show S2 - 07 [WEB-DL 720p].mkv":               {"ja"},
+	} {
+		c, search, _ := newBackstopTestClassifier(t, 0)
+		search.On("ContentByID", mock.Anything, mock.Anything).Return(content, nil)
+		source, err := yamlSourceProvider{rawSourceProvider: coreSourceProvider{}}.source()
+		if err != nil {
+			t.Fatal(err)
+		}
+		runner, err := c.Compile(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := runner.Run(context.Background(), "default", nil, model.Torrent{
+			Name: name, Size: testGiB, FilesStatus: model.FilesStatusSingle,
+			Extension: model.NewNullString("mkv"),
+			Hint: model.TorrentHint{
+				ContentType: model.ContentTypeTvShow, ContentSource: model.NewNullString("tmdb"), ContentID: model.NewNullString("1"),
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assert.ElementsMatch(t, want, result.Languages.Slice(), name)
+		assert.Equal(t, "1", result.Content.ID)
+	}
+}
