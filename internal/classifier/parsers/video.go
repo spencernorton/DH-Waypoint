@@ -208,10 +208,10 @@ var namedEpisodeRegex = regexp.MustCompile(
 	`(?i)^(.*?[\p{L}\p{N}!?)])(?:[\s._-]+(?:EP[\s._-]?|Episodes?[\s._-]?|E\d)\d{1,3}|[\s._-]*[\[(]\d{2,3}\s?[-~]\s?\d{2,3}[\])])(?:v\d)?(?:[\s._\-\[(~]|$)`,
 )
 
-// absoluteNumberTailRegex (v2) is a dash number followed by a tag, a resolution,
+// absoluteNumberTailRegex (v2) is a dash number or range followed by a tag, a resolution,
 // the extension or nothing.
 var absoluteNumberTailRegex = regexp.MustCompile(
-	`(?i)\s-\s\d{1,4}(?:v\d)?\s*(?:$|[\[(]|\d{3,4}[pi]\b|\.[a-z][a-z0-9]{1,3}$)`,
+	`(?i)\s-\s\d{1,4}(?:v\d)?(?:\s?[-~]\s?\d{1,4})?\s*(?:$|[\[(]|\d{3,4}[pi]\b|\.[a-z][a-z0-9]{1,3}$)`,
 )
 
 // latinTitleAfterCJK (v2) keeps the English half of a bilingual title. CJK-market
@@ -980,10 +980,15 @@ func ParseVideoContentWithOptions(
 	// kept its number and tags in the title. The number must end the name or sit
 	// before tags: "Artist - 38 Weeks Later.mp4" is not episode 38 of "Artist".
 	if opts.NoiseV2 && !epNumbered && len(episodes) == 0 && year.IsNil() &&
-		result.ContentType.Valid && ct.ContentType == model.ContentTypeTvShow &&
-		animeSignals.AbsoluteEpisode > 0 && absoluteNumberTailRegex.MatchString(parseName) {
-		if t := anime.CleanTitle(parseName, animeSignals); t != "" {
-			title = t
+		ct.ContentType == model.ContentTypeTvShow &&
+		(animeSignals.AbsoluteEpisode > 0 || anime.IsBatch(parseName, animeSignals)) {
+		if tail := absoluteNumberTailRegex.FindStringIndex(parseName); tail != nil {
+			if t := anime.CleanTitle(parseName[:tail[0]], animeSignals); result.ContentType.Valid && t != "" {
+				title = t
+			}
+
+			// The title took the tags too, so "[English Dub]" was never read.
+			rest = parseName[tail[0]:]
 		}
 	}
 

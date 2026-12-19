@@ -168,6 +168,33 @@ func TestNoiseV2AbsoluteEpisode(t *testing.T) {
 	}
 }
 
+// The tags after a dash number are read whether or not the type is known.
+func TestNoiseV2DashNumberTags(t *testing.T) {
+	t.Parallel()
+
+	tv := classification.Result{}
+	tv.ContentType = model.NewNullContentType(model.ContentTypeTvShow)
+
+	for _, tc := range []struct {
+		name string
+		want []model.Language
+	}{
+		{"[Erai-raws] Example Show - 08 [English Dub] [WEB-DL 1080p] [ABCDEF12].mkv", []model.Language{"en"}},
+		{"[Erai-raws] Example Show - 01-13 [English Dub] [WEB-DL 1080p]", []model.Language{"en"}},
+		{"[Erai-raws] Example Show - 08 [WEB-DL 1080p] [ABCDEF12].mkv", nil},
+		{"[Erai-raws] The French Example - 08 [WEB-DL 1080p] [ABCDEF12].mkv", nil},
+	} {
+		for _, in := range []classification.Result{{}, tv} {
+			attrs, err := ParseVideoContentWithOptions(model.Torrent{Name: tc.name}, in, ParseOptions{NoiseV2: true})
+			require.NoError(t, err, tc.name)
+			require.ElementsMatch(t, tc.want, attrs.Languages.Slice(), tc.name)
+			require.Equal(t, "WEBDL", attrs.VideoSource.VideoSource.Label(), tc.name)
+			require.NotContains(t, attrs.BaseTitle.String, "[", tc.name)
+			require.Empty(t, attrs.Episodes, tc.name)
+		}
+	}
+}
+
 // The episode styles seen in real release names, scored for title, season and
 // episode on a release already typed TV. A number with no season stays out of
 // Episodes, because absolute numbering has none; the title must still be clean.
