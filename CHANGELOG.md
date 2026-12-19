@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 7.3.7 — 2026-12-19
+
+- Read the tags after a dash number. `[Group] Show - 08 [English Dub] [WEB-DL 1080p]` lost its language, source and codec because the title took the whole name. A range such as `- 01-13 [1080p]` also leaves its number and tags out of the title now. Seasons and episodes are read as before.
+- No stored row changes until a release is processed again.
+
 ## 7.3.6 — 2026-12-18
 
 - Reprocessing a release that keeps its stored match no longer replaces the language in its name with the original language of the show. An `[English Dub]` release of a Japanese show was relabelled `ja`, which hid it from the English language filter. New releases were not affected.
