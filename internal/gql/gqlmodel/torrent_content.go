@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/model"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/serving"
+	"github.com/vektah/gqlparser/v2/ast"
 )
 
 type TorrentContentQuery struct {
@@ -170,11 +172,15 @@ func (t TorrentContentQuery) Search(
 	if res, ok := t.trySearchDHTMS(ctx, input); ok {
 		return res, nil
 	}
+	hydrateContent := search.HydrateTorrentContentContentWithoutAttributes
+	if contentAttributesSelected(ctx) {
+		hydrateContent = search.HydrateTorrentContentContent
+	}
 	options := []q.Option{
 		q.Where(search.LegacyTorrentIdentityCriteria("torrent_contents")),
 		q.DefaultOption(),
 		search.TorrentContentCoreJoins(),
-		search.HydrateTorrentContentContent(),
+		hydrateContent(),
 		search.HydrateTorrentContentTorrent(),
 	}
 	options = append(options, input.Option())
@@ -265,6 +271,28 @@ func (t TorrentContentQuery) Search(
 	}
 
 	return transformTorrentContentSearchResult(result)
+}
+
+// contentAttributesSelected reports whether the query shows anything that is
+// read from a title's attributes.
+func contentAttributesSelected(ctx context.Context) bool {
+	if !graphql.HasOperationContext(ctx) {
+		return true
+	}
+	fields := graphql.CollectFieldsCtx(ctx, nil)
+	for _, name := range []string{"items", "content"} {
+		var inside ast.SelectionSet
+		for _, f := range fields {
+			if f.Name == name {
+				inside = append(inside, f.Selections...)
+			}
+		}
+		fields = graphql.CollectFields(graphql.GetOperationContext(ctx), inside, nil)
+	}
+
+	return slices.ContainsFunc(fields, func(f graphql.CollectedField) bool {
+		return f.Name == "attributes" || f.Name == "externalLinks"
+	})
 }
 
 func torrentContentFacetsOption(input gen.TorrentContentFacetsInput) q.Option {

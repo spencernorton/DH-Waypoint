@@ -1,8 +1,12 @@
 package dashstats
 
 import (
+	"context"
+	"os"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func TestDefaultConfig(t *testing.T) {
@@ -52,6 +56,38 @@ func TestAltTitleQueryScope(t *testing.T) {
 		if !strings.Contains(altTitleQuery, want) {
 			t.Errorf("alt-title query missing %q", want)
 		}
+	}
+}
+
+func TestAltTitleQueryPostgresCounts(t *testing.T) {
+	dsn := os.Getenv("DH_WAYPOINT_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("disposable PostgreSQL not configured")
+	}
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	if _, err = conn.Exec(ctx, `
+CREATE TEMP TABLE content (type text, source text, id text);
+CREATE TEMP TABLE content_attributes (content_type text, content_source text, content_id text, source text, key text);
+INSERT INTO content VALUES ('movie', 'tmdb', '1'), ('tv_show', 'tmdb', '1'), ('movie', 'tmdb', '2'),
+ ('xxx', 'tmdb', '3'), ('movie', 'imdb', '2'), ('ebook', 'tmdb', '5');
+INSERT INTO content_attributes VALUES ('movie', 'tmdb', '1', 'tmdb', 'alt_titles_checked'),
+ ('tv_show', 'tmdb', '1', 'tmdb', 'alt_titles_checked'), ('tv_show', 'tmdb', '1', 'tmdb', 'alt_title:0'),
+ ('tv_show', 'tmdb', '1', 'tmdb', 'alt_title:1'), ('movie', 'tmdb', '2', 'imdb', 'id'),
+ ('xxx', 'tmdb', '3', 'tmdb', 'alt_title:0'), ('movie', 'imdb', '2', 'tmdb', 'alt_title:0'),
+ ('ebook', 'tmdb', '5', 'tmdb', 'alt_title:0')`); err != nil {
+		t.Fatal(err)
+	}
+	var total, checked, withAlt int
+	if err = conn.QueryRow(ctx, altTitleQuery).Scan(&total, &checked, &withAlt); err != nil {
+		t.Fatal(err)
+	}
+	if total != 4 || checked != 3 || withAlt != 2 {
+		t.Errorf("got %d titles, %d checked, %d with alternate titles, want 4, 3, 2", total, checked, withAlt)
 	}
 }
 

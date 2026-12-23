@@ -3,28 +3,34 @@ package search
 import (
 	"context"
 
-	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
 	"github.com/spencernorton/DH-Waypoint/internal/database/query"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
-	"gorm.io/gen/field"
 )
 
 func HydrateTorrentContentContent() query.Option {
-	return query.HydrateHasOne[TorrentContentResultItem, model.Content, model.ContentRef](
-		torrentContentContentHydrator{},
-	)
+	return hydrateTorrentContentContent(ContentDefaultPreload(), ContentDefaultHydrate())
+}
+
+// HydrateTorrentContentContentWithoutAttributes skips the attributes, which are
+// most of the rows behind a page of releases.
+func HydrateTorrentContentContentWithoutAttributes() query.Option {
+	return hydrateTorrentContentContent(ContentDefaultPreload(), HydrateContentCollections())
 }
 
 // HydrateTorrentContentContentAttributesOnly preloads Content and its external
 // identifier Attributes without querying MetadataSource or Collections.
 func HydrateTorrentContentContentAttributesOnly() query.Option {
+	return hydrateTorrentContentContent(ContentAttributesOnly())
+}
+
+func hydrateTorrentContentContent(contentOptions ...query.Option) query.Option {
 	return query.HydrateHasOne[TorrentContentResultItem, model.Content, model.ContentRef](
-		torrentContentContentHydrator{attributesOnly: true},
+		torrentContentContentHydrator{contentOptions},
 	)
 }
 
 type torrentContentContentHydrator struct {
-	attributesOnly bool
+	contentOptions []query.Option
 }
 
 func (torrentContentContentHydrator) RootToSubID(root TorrentContentResultItem) (model.ContentRef, bool) {
@@ -37,15 +43,8 @@ func (h torrentContentContentHydrator) GetSubs(
 	dbCtx query.DBContext,
 	ids []model.ContentRef,
 ) ([]model.Content, error) {
-	opts := []query.Option{query.Where(ContentCanonicalIdentifierCriteria(ids...))}
-	if h.attributesOnly {
-		opts = append(opts, query.Preload(func(q *dao.Query) []field.RelationField {
-			return []field.RelationField{q.Content.Attributes.RelationField}
-		}))
-	} else {
-		opts = append(opts, ContentDefaultPreload(), ContentDefaultHydrate())
-	}
-	contentResult, contentErr := search{q: dbCtx.Query()}.Content(ctx, opts...)
+	contentResult, contentErr := search{q: dbCtx.Query()}.Content(ctx, append(
+		[]query.Option{query.Where(ContentCanonicalIdentifierCriteria(ids...))}, h.contentOptions...)...)
 	if contentErr != nil {
 		return nil, contentErr
 	}
