@@ -2,6 +2,7 @@
 package serving
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -26,6 +27,9 @@ type Config struct {
 	ProcessorExclusions                   bool   `yaml:"-"`
 	ExcludeAdult                          bool   `yaml:"exclude_adult"`
 	RequireEnglishMainAudio               bool   `yaml:"require_english_main_audio"`
+	RequireBookEnglishText                bool   `yaml:"require_book_english_text"`
+	GamePCMinPinAgeHours                  int    `yaml:"game_pc_min_pin_age_hours"`
+	MemberAuthToken                       string `yaml:"member_auth_token"`
 	RequiredProcessor                     string `yaml:"required_processor"`
 	RequiredProcessorArtifactDigest       string `yaml:"required_processor_artifact_digest"`
 	PreviousProcessorArtifactDigest       string `yaml:"previous_processor_artifact_digest"`
@@ -40,6 +44,9 @@ type Policy struct {
 	excludeAdult              bool
 	processorExclusions       bool
 	requireEnglishMainAudio   bool
+	requireBookEnglishText    bool
+	gamePCMinPinAgeHours      int
+	memberAuthToken           string
 	requiredProcessor         string
 	requiredArtifact          string
 	previousProcessorArtifact string
@@ -57,6 +64,18 @@ type Policy struct {
 func NewPolicy(cfg Config, strongKeywords, mediaExtensions []string, names ...*namepolicy.Policy) (*Policy, error) {
 	if cfg.RequireEnglishMainAudio && cfg.RequiredProcessor == "" {
 		return nil, fmt.Errorf("English main-audio review needs a pinned publication processor")
+	}
+	if cfg.RequireBookEnglishText && cfg.RequiredProcessor == "" {
+		return nil, fmt.Errorf("book English text review needs a pinned publication processor")
+	}
+	if strings.TrimSpace(cfg.MemberAuthToken) != "" && cfg.RequiredProcessor == "" {
+		return nil, fmt.Errorf("member audience authentication needs a pinned publication processor")
+	}
+	if cfg.GamePCMinPinAgeHours > 0 && cfg.RequiredProcessor == "" {
+		return nil, fmt.Errorf("game_pc minimum pin age needs a pinned publication processor")
+	}
+	if cfg.GamePCMinPinAgeHours < 0 || cfg.GamePCMinPinAgeHours > 720 {
+		return nil, fmt.Errorf("game_pc minimum pin age hours must be between 0 and 720")
 	}
 	if cfg.RequiredProcessor != "" {
 		if !regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$`).MatchString(cfg.RequiredProcessor) ||
@@ -98,6 +117,14 @@ func NewPolicy(cfg Config, strongKeywords, mediaExtensions []string, names ...*n
 	p.previousProcessorArtifact = cfg.PreviousProcessorArtifactDigest
 	p.allowCapabilityContinuity = cfg.AllowCapabilityContinuity
 	p.requireEnglishMainAudio = cfg.RequireEnglishMainAudio
+	p.requireBookEnglishText = cfg.RequireBookEnglishText
+	p.gamePCMinPinAgeHours = cfg.GamePCMinPinAgeHours
+	if p.gamePCMinPinAgeHours == 0 {
+		p.gamePCMinPinAgeHours = 24
+	} else if p.gamePCMinPinAgeHours < 24 {
+		p.gamePCMinPinAgeHours = 24
+	}
+	p.memberAuthToken = strings.TrimSpace(cfg.MemberAuthToken)
 	p.requiredPayloadArtifact = cfg.RequiredPayloadVerifierArtifactDigest
 	p.previousPayloadArtifact = cfg.PreviousPayloadVerifierArtifactDigest
 	p.candidateNeedles = candidateForPattern(r.String()).needles
@@ -174,19 +201,48 @@ func postgresLetterRanges() string {
 }
 
 // TorrentCondition is applied to the base query before client filtering, counts,
-// grouping or pagination. A source-complete quarantine cannot reappear after
-// recrawl. Snapshot expiry does not confer or revoke its visibility authority.
+// grouping or pagination. Defaults strictly to AudiencePublic so callers that do
+// not explicitly propagate a server-verified member context can NEVER expose
+// member_only records.
 func (p *Policy) TorrentCondition(table string) clause.Expr {
-	return p.torrentCondition(table, p.PublicationGateCondition)
+	return p.TorrentConditionForAudience(table, AudiencePublic)
 }
 
-// CandidateTorrentCondition applies the full policy to a query already
-// walking an index, such as a bounded page in publication order.
+// TorrentConditionForContext enforces the full serving policy for the caller
+// audience bound on ctx (defaulting fail-closed to AudiencePublic).
+func (p *Policy) TorrentConditionForContext(ctx context.Context, table string) clause.Expr {
+	return p.TorrentConditionForAudience(table, CallerAudienceFromContext(ctx))
+}
+
+// TorrentConditionForAudience applies the full serving policy scoped to audience.
+func (p *Policy) TorrentConditionForAudience(table string, audience Audience) clause.Expr {
+	aud := NormalizeAudience(audience)
+	return p.torrentCondition(table, aud, func(tbl string) (clause.Expr, bool) {
+		return p.PublicationGateConditionForAudience(tbl, aud)
+	})
+}
+
+// CandidateTorrentCondition applies the full policy (defaulting strictly to
+// AudiencePublic) to a query already walking an index.
 func (p *Policy) CandidateTorrentCondition(table string) clause.Expr {
-	return p.torrentCondition(table, p.PublicationCandidateGate)
+	return p.CandidateTorrentConditionForAudience(table, AudiencePublic)
 }
 
-func (p *Policy) torrentCondition(table string, publicationGate func(string) (clause.Expr, bool)) clause.Expr {
+// CandidateTorrentConditionForContext applies the candidate serving policy for
+// the caller audience bound on ctx (defaulting fail-closed to AudiencePublic).
+func (p *Policy) CandidateTorrentConditionForContext(ctx context.Context, table string) clause.Expr {
+	return p.CandidateTorrentConditionForAudience(table, CallerAudienceFromContext(ctx))
+}
+
+// CandidateTorrentConditionForAudience applies the candidate serving policy scoped to audience.
+func (p *Policy) CandidateTorrentConditionForAudience(table string, audience Audience) clause.Expr {
+	aud := NormalizeAudience(audience)
+	return p.torrentCondition(table, aud, func(tbl string) (clause.Expr, bool) {
+		return p.PublicationCandidateGateForAudience(tbl, aud)
+	})
+}
+
+func (p *Policy) torrentCondition(table string, audience Audience, publicationGate func(string) (clause.Expr, bool)) clause.Expr {
 	validateServingTable(table)
 	// Keep positive-review joins ahead of the many anti-joins. PostgreSQL's
 	// bounded join-order search otherwise starts with the catalogue and can
@@ -197,11 +253,11 @@ func (p *Policy) torrentCondition(table string, publicationGate func(string) (cl
 		sql += " AND " + gate.SQL
 		args = append(args, gate.Vars...)
 	}
-	if gate, ok := p.PayloadGateCondition(table); ok {
+	if gate, ok := p.PayloadGateConditionForAudience(table, audience); ok {
 		sql += " AND " + gate.SQL
 		args = append(args, gate.Vars...)
 	}
-	base := p.BaseCondition(table)
+	base := p.BaseConditionForAudience(table, audience)
 	sql += strings.TrimPrefix(base.SQL, "TRUE")
 	args = append(args, base.Vars...)
 	return clause.Expr{SQL: sql, Vars: args}
@@ -216,10 +272,17 @@ func validateServingTable(table string) {
 }
 
 // BaseCondition enforces all mandatory negative serving visibility guards
-// (quarantine, privacy, processor exclusions, publication holds, optional
-// adult exclusion, and optional name policy) without positive publication or
-// payload review gates.
+// (quarantine, privacy, processor exclusions, publication holds, member_only
+// audience isolation for public callers, optional adult exclusion, and optional
+// name policy) without positive publication or payload review gates.
 func (p *Policy) BaseCondition(table string) clause.Expr {
+	return p.BaseConditionForAudience(table, AudiencePublic)
+}
+
+// BaseConditionForAudience applies BaseCondition scoped to audience. Public
+// callers (including dh-tmsd exports) ALWAYS exclude any torrent carrying a
+// member_only publication review, even when RequiredProcessor is unset.
+func (p *Policy) BaseConditionForAudience(table string, audience Audience) clause.Expr {
 	validateServingTable(table)
 	root := table + ".info_hash"
 	sql := "TRUE"
@@ -266,6 +329,11 @@ func (p *Policy) BaseCondition(table string) clause.Expr {
 		sql += " AND NOT EXISTS(SELECT 1 FROM processor_exclusions serving_processor WHERE " + catalogueguard.IdentityMatchSQL("serving_processor.info_hash", root) + ")"
 	}
 	sql += " AND NOT EXISTS(SELECT 1 FROM processor_publication_holds serving_hold WHERE " + catalogueguard.IdentityMatchSQL("serving_hold.info_hash", root) + " AND serving_hold.held)"
+	if NormalizeAudience(audience) == AudiencePublic {
+		// Defense-in-depth: even if RequiredProcessor is unset or changed, public
+		// callers and dh-tmsd can NEVER read a torrent marked member_only.
+		sql += " AND NOT EXISTS(SELECT 1 FROM processor_publication_reviews serving_aud WHERE serving_aud.info_hash = " + root + " AND serving_aud.audience = 'member_only')"
+	}
 	args = append(args, catalogueguard.TagWhitespace, catalogueguard.TagWhitespace,
 		catalogueguard.TagWhitespace, catalogueguard.TagWhitespace, catalogueguard.TagWhitespace,
 		catalogueguard.TagWhitespace)
@@ -339,8 +407,26 @@ func (p *Policy) RequiredProcessor() string {
 	return p.requiredProcessor
 }
 
+// HasMemberAuth reports whether a server-side member authentication token is configured.
+func (p *Policy) HasMemberAuth() bool {
+	return p != nil && p.memberAuthToken != ""
+}
+
+// AllowsMemberToken reports whether presented matches the configured
+// server-side member authentication token in constant time.
+func (p *Policy) AllowsMemberToken(presented string) bool {
+	if p == nil {
+		return false
+	}
+	return MatchMemberToken(p.memberAuthToken, presented)
+}
+
 // RequiresEnglishMainAudio selects the bound release-level audio decision.
 func (p *Policy) RequiresEnglishMainAudio() bool { return p != nil && p.requireEnglishMainAudio }
+
+// RequiresBookEnglishText reports whether approved book releases must carry
+// release_text_lang_v1 = 'english'.
+func (p *Policy) RequiresBookEnglishText() bool { return p != nil && p.requireBookEnglishText }
 
 func (p *Policy) reviewedAudioSQL() string {
 	if p.RequiresEnglishMainAudio() {
@@ -349,19 +435,70 @@ func (p *Policy) reviewedAudioSQL() string {
 	return ""
 }
 
-// PublicationApprovedSQL returns a correlated EXISTS predicate for table.info_hash
-// matching PublicationGateCondition. Suitable for SELECT-list evaluation on small
-// or filtered batches without forcing PostgreSQL to materialize an unhashed
-// semi-join SubPlan over all approved reviews on every row.
-func (p *Policy) PublicationApprovedSQL(table string) (clause.Expr, bool) {
-	return p.publicationApprovedSQL(table, false)
+func reviewAudienceSQL(alias string, audience Audience) string {
+	if NormalizeAudience(audience) == AudienceMemberOnly {
+		return " AND " + alias + ".audience IN ('public','member_only')"
+	}
+	return " AND " + alias + ".audience = 'public'"
 }
 
-// PublicationCandidateGate checks the same review policy using a correlated
-// hash lookup. The subquery boundary prevents PostgreSQL from turning a
-// bounded search into a scan of the entire publication review set.
+// reviewedFamilyGateSQL enforces per-family review-bound visibility invariants
+// keyed directly off review.info_hash (no outer torrent_contents alias needed):
+//   - video (or NULL legacy): preserves exact audio contract, enforces
+//     lockContentType when approved_content_type is set, and blocks legacy NULL
+//     reviews from serving ebook/game rows as video.
+//   - book: requires single-type torrent_contents = 'ebook' + optional English text check.
+//   - game_rom: requires single-type torrent_contents = 'game' (member_only enforced by trigger & audience gate).
+//   - game_pc: requires single-type torrent_contents = 'game' AND live active origin_pins join
+//     bound to review.info_hash (plus matching info_hash_v2 on hybrid torrents),
+//     origin_enabled=true, and first_seen_utc <= CURRENT_TIMESTAMP - minPinAgeHours.
+func (p *Policy) reviewedFamilyGateSQL() string {
+	bookLang := ""
+	if p.RequiresBookEnglishText() {
+		bookLang = " AND review.release_text_lang_v1 = 'english'"
+	}
+	minPinHours := p.gamePCMinPinAgeHours
+	if minPinHours < 24 {
+		minPinHours = 24
+	}
+	const lockContentType = ` AND EXISTS (SELECT 1 FROM torrent_contents tc WHERE tc.info_hash=review.info_hash AND tc.content_type=review.approved_content_type)` +
+		` AND NOT EXISTS (SELECT 1 FROM torrent_contents tc2 WHERE tc2.info_hash=review.info_hash AND tc2.content_type IS DISTINCT FROM review.approved_content_type)`
+	const videoTypeGuard = ` AND ((review.approved_content_type IS NULL AND NOT EXISTS (SELECT 1 FROM torrent_contents tc_nv WHERE tc_nv.info_hash=review.info_hash AND tc_nv.content_type IN ('ebook','game')))` +
+		` OR (review.approved_content_type IN ('movie','tv_show')` + lockContentType + `))`
+
+	return fmt.Sprintf(` AND (
+  (COALESCE(review.approved_family, 'video') = 'video'%s%s)
+  OR (review.approved_family = 'book' AND review.approved_content_type = 'ebook'%s%s)
+  OR (review.approved_family = 'game_rom' AND review.approved_content_type = 'game'%s)
+  OR (review.approved_family = 'game_pc' AND review.approved_content_type = 'game'%s
+      AND EXISTS (SELECT 1 FROM origin_pins op
+                  WHERE op.id = review.origin_pin_id
+                    AND (op.info_hash_v1 = review.info_hash OR op.info_hash_v2 = review.info_hash)
+                    AND NOT EXISTS (SELECT 1 FROM torrents op_t
+                                    WHERE op_t.info_hash = review.info_hash
+                                      AND op_t.info_hash_v2 IS NOT NULL
+                                      AND (op.info_hash_v2 IS NULL OR op.info_hash_v2 IS DISTINCT FROM op_t.info_hash_v2))
+                    AND op.status = 'active'
+                    AND op.origin_enabled IS TRUE
+                    AND op.first_seen_utc <= CURRENT_TIMESTAMP - interval '%d hours'))
+ )`, p.reviewedAudioSQL(), videoTypeGuard, lockContentType, bookLang, lockContentType, lockContentType, minPinHours)
+}
+
+// PublicationApprovedSQL returns a correlated EXISTS predicate for table.info_hash
+// matching PublicationGateCondition (strictly AudiencePublic).
+func (p *Policy) PublicationApprovedSQL(table string) (clause.Expr, bool) {
+	return p.publicationApprovedSQLForAudience(table, false, AudiencePublic)
+}
+
+// PublicationCandidateGate checks the same review policy (strictly AudiencePublic)
+// using a correlated hash lookup.
 func (p *Policy) PublicationCandidateGate(table string) (clause.Expr, bool) {
-	return p.publicationApprovedSQL(table, true)
+	return p.publicationApprovedSQLForAudience(table, true, AudiencePublic)
+}
+
+// PublicationCandidateGateForAudience checks the same review policy scoped to audience.
+func (p *Policy) PublicationCandidateGateForAudience(table string, audience Audience) (clause.Expr, bool) {
+	return p.publicationApprovedSQLForAudience(table, true, audience)
 }
 
 // AllowCapabilityContinuity reports whether pure core/MMGL processor upgrades
@@ -422,7 +559,7 @@ func (p *Policy) publicationIdentitySQL() (string, []any) {
 	return "\n AND reviewer.manifest->'processor'->>'artifact_digest'=?" + "\n AND (" + strings.Join(branches, " OR ") + ")", vars
 }
 
-func (p *Policy) publicationApprovedSQL(table string, correlated bool) (clause.Expr, bool) {
+func (p *Policy) publicationApprovedSQLForAudience(table string, correlated bool, audience Audience) (clause.Expr, bool) {
 	if !p.RequiresPublicationReview() {
 		return clause.Expr{}, false
 	}
@@ -443,12 +580,18 @@ func (p *Policy) publicationApprovedSQL(table string, correlated bool) (clause.E
  AND review.policy_contract=?
  AND review.source_revision=reviewed_t.revision
  AND reviewer.mode='apply' AND reviewer.state='active'` + idSQL + `
- AND jsonb_exists(reviewer.manifest->'capabilities','policy')` + p.reviewedAudioSQL() + boundary + `)`,
+ AND jsonb_exists(reviewer.manifest->'capabilities','policy')` + reviewAudienceSQL("review", audience) + p.reviewedFamilyGateSQL() + boundary + `)`,
 		Vars: vars,
 	}, true
 }
 
 func (p *Policy) PublicationGateCondition(table string) (clause.Expr, bool) {
+	return p.PublicationGateConditionForAudience(table, AudiencePublic)
+}
+
+// PublicationGateConditionForAudience returns the positive publication-review
+// semi-join clause scoped to audience.
+func (p *Policy) PublicationGateConditionForAudience(table string, audience Audience) (clause.Expr, bool) {
 	if !p.RequiresPublicationReview() {
 		return clause.Expr{}, false
 	}
@@ -467,7 +610,7 @@ func (p *Policy) PublicationGateCondition(table string) (clause.Expr, bool) {
  AND review.policy_contract=?
  AND review.source_revision=reviewed_t.revision
  AND reviewer.mode='apply' AND reviewer.state='active'` + idSQL + `
- AND jsonb_exists(reviewer.manifest->'capabilities','policy')` + p.reviewedAudioSQL() + `)`,
+ AND jsonb_exists(reviewer.manifest->'capabilities','policy')` + reviewAudienceSQL("review", audience) + p.reviewedFamilyGateSQL() + `)`,
 		Vars: vars,
 	}, true
 }
@@ -483,57 +626,101 @@ func (p *Policy) RequiresPayloadEvidence() bool {
 
 // PayloadExpirySQL returns a scalar SQL expression yielding the Unix epoch
 // expiry (BIGINT, 0 if none) of an active piece-bound payload verification for
-// table.info_hash.
+// table.info_hash (or a bounded synthetic expiry for fully eligible public book
+// releases verified against the pinned processor registry, content_type lock,
+// and book language gate).
 func (p *Policy) PayloadExpirySQL(table string) (clause.Expr, bool) {
 	if !p.RequiresPayloadEvidence() {
 		return clause.Expr{}, false
 	}
 	validateServingTable(table)
 	root := table + ".info_hash"
+	idSQL, idVars := p.publicationIdentitySQL()
+	bookLang := ""
+	if p.RequiresBookEnglishText() {
+		bookLang = " AND review.release_text_lang_v1 = 'english'"
+	}
+	nonAVPublicBookSQL := `CASE WHEN EXISTS (
+  SELECT 1 FROM processor_publication_reviews review
+  JOIN processor_publication_sources reviewed_t ON reviewed_t.info_hash=review.info_hash
+  JOIN processor_registry reviewer ON reviewer.id=review.processor_id
+  WHERE review.info_hash=` + root + ` AND review.processor_id=? AND review.approved
+    AND review.policy_contract=? AND review.source_revision=reviewed_t.revision
+    AND reviewer.mode='apply' AND reviewer.state='active'` + idSQL + `
+    AND jsonb_exists(reviewer.manifest->'capabilities','policy')
+    AND review.approved_family='book' AND review.approved_content_type='ebook'
+    AND review.audience='public'` + bookLang + `
+    AND EXISTS (SELECT 1 FROM torrent_contents tc WHERE tc.info_hash=review.info_hash AND tc.content_type='ebook')
+    AND NOT EXISTS (SELECT 1 FROM torrent_contents tc2 WHERE tc2.info_hash=review.info_hash AND tc2.content_type IS DISTINCT FROM 'ebook')
+ ) THEN FLOOR(EXTRACT(EPOCH FROM CURRENT_TIMESTAMP + interval '365 days'))::bigint ELSE 0::bigint END`
+
+	bookVars := append([]any{p.requiredProcessor, PublicationReviewPolicy}, idVars...)
 	if p.previousPayloadArtifact != "" && p.previousPayloadArtifact != p.requiredPayloadArtifact {
+		vars := append([]any{p.requiredPayloadArtifact, p.previousPayloadArtifact, PayloadEvidenceContract, PayloadEvidenceContractV2}, bookVars...)
 		return clause.Expr{
-			SQL: `COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM payload.expires_at))::bigint
+			SQL: `GREATEST(COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM payload.expires_at))::bigint
  FROM processor_payload_reviews payload
  JOIN processor_publication_sources payload_source ON payload_source.info_hash=payload.info_hash
  WHERE payload.info_hash=` + root + ` AND payload.approved AND payload.source_revision=payload_source.revision
  AND payload.verifier_artifact IN (?,?) AND payload.policy IN (?,?) AND payload.expires_at>CURRENT_TIMESTAMP
- LIMIT 1), 0)`,
-			Vars: []any{p.requiredPayloadArtifact, p.previousPayloadArtifact, PayloadEvidenceContract, PayloadEvidenceContractV2},
+ AND NOT EXISTS (SELECT 1 FROM processor_publication_reviews payload_aud WHERE payload_aud.info_hash=payload.info_hash AND payload_aud.audience='member_only')
+ LIMIT 1), 0), ` + nonAVPublicBookSQL + `)`,
+			Vars: vars,
 		}, true
 	}
+	vars := append([]any{p.requiredPayloadArtifact, PayloadEvidenceContract, PayloadEvidenceContractV2}, bookVars...)
 	return clause.Expr{
-		SQL: `COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM payload.expires_at))::bigint
+		SQL: `GREATEST(COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM payload.expires_at))::bigint
  FROM processor_payload_reviews payload
  JOIN processor_publication_sources payload_source ON payload_source.info_hash=payload.info_hash
  WHERE payload.info_hash=` + root + ` AND payload.approved AND payload.source_revision=payload_source.revision
  AND payload.verifier_artifact=? AND payload.policy IN (?,?) AND payload.expires_at>CURRENT_TIMESTAMP
- LIMIT 1), 0)`,
-		Vars: []any{p.requiredPayloadArtifact, PayloadEvidenceContract, PayloadEvidenceContractV2},
+ AND NOT EXISTS (SELECT 1 FROM processor_publication_reviews payload_aud WHERE payload_aud.info_hash=payload.info_hash AND payload_aud.audience='member_only')
+ LIMIT 1), 0), ` + nonAVPublicBookSQL + `)`,
+		Vars: vars,
 	}, true
 }
 
 // PayloadGateCondition returns the positive payload-evidence semi-join clause
-// for table when required payload verification is active. Candidate-prefix
-// query planners use this to select ordered candidate IDs before re-evaluating
-// the complete TorrentCondition verbatim on every returned row.
+// for table scoped strictly to AudiencePublic.
 func (p *Policy) PayloadGateCondition(table string) (clause.Expr, bool) {
+	return p.PayloadGateConditionForAudience(table, AudiencePublic)
+}
+
+// PayloadGateConditionForContext returns the positive payload-evidence semi-join
+// clause scoped to the caller audience bound on ctx.
+func (p *Policy) PayloadGateConditionForContext(ctx context.Context, table string) (clause.Expr, bool) {
+	return p.PayloadGateConditionForAudience(table, CallerAudienceFromContext(ctx))
+}
+
+// PayloadGateConditionForAudience enforces video PayloadProof evidence on video
+// releases while allowing approved non-video families (book, game_rom, game_pc)
+// governed by PublicationGateConditionForAudience and audience scope.
+func (p *Policy) PayloadGateConditionForAudience(table string, audience Audience) (clause.Expr, bool) {
 	if !p.RequiresPayloadEvidence() {
 		return clause.Expr{}, false
 	}
-	switch table {
-	case "torrents", "torrent_contents", "torrent_files", "torrent_tags":
-	default:
-		panic("invalid serving torrent table")
-	}
+	validateServingTable(table)
 	root := table + ".info_hash"
+	payloadAudienceGuard := ""
+	if NormalizeAudience(audience) == AudiencePublic {
+		payloadAudienceGuard = " AND NOT EXISTS (SELECT 1 FROM processor_publication_reviews payload_aud WHERE payload_aud.info_hash=payload.info_hash AND payload_aud.audience='member_only')"
+	}
+	nonAVUnion := `
+ UNION
+ SELECT non_av_pub.info_hash FROM processor_publication_reviews non_av_pub
+ JOIN processor_publication_sources non_av_src ON non_av_src.info_hash=non_av_pub.info_hash
+ WHERE non_av_pub.processor_id=? AND non_av_pub.approved
+ AND non_av_pub.policy_contract=? AND non_av_pub.source_revision=non_av_src.revision
+ AND non_av_pub.approved_family IN ('book','game_rom','game_pc')` + reviewAudienceSQL("non_av_pub", audience)
 	if p.previousPayloadArtifact != "" && p.previousPayloadArtifact != p.requiredPayloadArtifact {
 		return clause.Expr{
 			SQL: root + ` IN (
  SELECT payload.info_hash FROM processor_payload_reviews payload
  JOIN processor_publication_sources payload_source ON payload_source.info_hash=payload.info_hash
  WHERE payload.approved AND payload.source_revision=payload_source.revision
- AND payload.verifier_artifact IN (?,?) AND payload.policy IN (?,?) AND payload.expires_at>CURRENT_TIMESTAMP)`,
-			Vars: []any{p.requiredPayloadArtifact, p.previousPayloadArtifact, PayloadEvidenceContract, PayloadEvidenceContractV2},
+ AND payload.verifier_artifact IN (?,?) AND payload.policy IN (?,?) AND payload.expires_at>CURRENT_TIMESTAMP` + payloadAudienceGuard + nonAVUnion + `)`,
+			Vars: []any{p.requiredPayloadArtifact, p.previousPayloadArtifact, PayloadEvidenceContract, PayloadEvidenceContractV2, p.requiredProcessor, PublicationReviewPolicy},
 		}, true
 	}
 	return clause.Expr{
@@ -541,8 +728,8 @@ func (p *Policy) PayloadGateCondition(table string) (clause.Expr, bool) {
  SELECT payload.info_hash FROM processor_payload_reviews payload
  JOIN processor_publication_sources payload_source ON payload_source.info_hash=payload.info_hash
  WHERE payload.approved AND payload.source_revision=payload_source.revision
- AND payload.verifier_artifact=? AND payload.policy IN (?,?) AND payload.expires_at>CURRENT_TIMESTAMP)`,
-		Vars: []any{p.requiredPayloadArtifact, PayloadEvidenceContract, PayloadEvidenceContractV2},
+ AND payload.verifier_artifact=? AND payload.policy IN (?,?) AND payload.expires_at>CURRENT_TIMESTAMP` + payloadAudienceGuard + nonAVUnion + `)`,
+		Vars: []any{p.requiredPayloadArtifact, PayloadEvidenceContract, PayloadEvidenceContractV2, p.requiredProcessor, PublicationReviewPolicy},
 	}, true
 }
 
@@ -579,6 +766,8 @@ func (p *Policy) Fingerprint() string {
 	writeBool("exclude_adult", p.excludeAdult)
 	writeBool("processor_exclusions", p.processorExclusions)
 	writeBool("require_english_main_audio", p.requireEnglishMainAudio)
+	writeBool("require_book_english_text", p.requireBookEnglishText)
+	writeField("game_pc_min_pin_age_hours", fmt.Sprintf("%d", p.gamePCMinPinAgeHours))
 	writeField("required_processor", p.requiredProcessor)
 	writeField("required_artifact", p.requiredArtifact)
 	writeField("previous_processor_artifact", p.previousProcessorArtifact)

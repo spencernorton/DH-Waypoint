@@ -80,6 +80,7 @@ func (c *RegistryProcessorCaller) ActiveProcessor(ctx context.Context) (Processo
 		AuthEnv:             selected.AuthEnv,
 		Identity:            selected.Manifest.Processor,
 		Capabilities:        slices.Clone(selected.Manifest.Capabilities),
+		Features:            slices.Clone(selected.Manifest.Features),
 		Configuration:       selected.Configuration,
 		ExecutionGeneration: selected.ExecutionGeneration,
 		SafetyGeneration:    selected.SafetyGeneration,

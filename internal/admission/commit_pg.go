@@ -17,6 +17,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/database/filebundles"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
+	"github.com/spencernorton/DH-Waypoint/internal/processors"
 	"github.com/spencernorton/DH-Waypoint/internal/serving"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -43,10 +44,11 @@ func (e *ReleaseAudioRejectedError) Unwrap() error {
 // transaction-local GUC `dh_waypoint.direct_audio_receipt` (skipping 3 KB
 // processor_applications JSON bloat), and wakes dhtms_sync immediately.
 type PGCommitter struct {
-	dao                 lazy.Lazy[*dao.Query]
-	waker               *dhtms.SyncWaker
-	requireEnglishAudio bool
-	skipAppJSON         bool
+	dao                    lazy.Lazy[*dao.Query]
+	waker                  *dhtms.SyncWaker
+	requireEnglishAudio    bool
+	requireBookEnglishText bool
+	skipAppJSON            bool
 }
 
 func NewPGCommitter(
@@ -61,6 +63,13 @@ func NewPGCommitter(
 		requireEnglishAudio: requireEnglishAudio,
 		skipAppJSON:         skipAppJSON,
 	}
+}
+
+// WithRequireBookEnglishText enables fail-closed Stage 3 rollback for book
+// releases whose bound release_text_lang_v1 is not "english".
+func (c *PGCommitter) WithRequireBookEnglishText(require bool) *PGCommitter {
+	c.requireBookEnglishText = require
+	return c
 }
 
 var dailyDateToken = regexp.MustCompile(`\b(?:1[89]|2[0-9])[0-9]{2}[. -][0-9]{2}[. -][0-9]{2}\b`)
@@ -292,22 +301,63 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 			sourceRev = 1
 		}
 
-		// 7. Pass exact processor receipt JSON via transaction-local GUC so PG's own
-		//    publication_record_audio_v1() trigger computes release_audio_v1 without
-		//    persisting 3 KB processor_applications rows.
-		if c.skipAppJSON {
-			if err := newDB().Exec(`SELECT set_config('dh_waypoint.direct_audio_receipt', ?, true)`, string(receiptJSON)).Error; err != nil {
-				return fmt.Errorf("set direct audio receipt: %w", err)
-			}
+		// 7. Always pass the exact bound processor receipt JSON via transaction-local
+		//    GUC so PG's own publication_record_audio_v1() trigger computes
+		//    release_audio_v1 / release_text_lang_v1 reliably regardless of skipAppJSON.
+		if err := newDB().Exec(`SELECT set_config('dh_waypoint.direct_audio_receipt', ?, true)`, string(receiptJSON)).Error; err != nil {
+			return fmt.Errorf("set direct audio receipt: %w", err)
 		}
 
-		// 8. Insert bound processor_publication_reviews row and verify release_audio_v1.
-		var releaseAudio sql.NullString
+		// 8. Insert bound processor_publication_reviews row with review-bound family,
+		//    content_type, audience, optional origin_pin_id, and Stage-0 file-list
+		//    receipt, then verify release_audio_v1 for video releases.
+		approvedFamily := strings.TrimSpace(rel.ApprovedFamily)
+		if approvedFamily == "" {
+			switch content.Type {
+			case model.ContentTypeMovie, model.ContentTypeTvShow:
+				approvedFamily = processors.FamilyVideo
+			case model.ContentTypeEbook:
+				approvedFamily = processors.FamilyBook
+			case model.ContentTypeGame:
+				approvedFamily = processors.FamilyGameROM
+			default:
+				return fmt.Errorf("admission: unsupported commit content_type %q", content.Type)
+			}
+		}
+		audience := rel.Audience
+		if audience != serving.AudienceMemberOnly {
+			audience = serving.AudiencePublic
+		}
+		if approvedFamily == processors.FamilyGameROM || approvedFamily == processors.FamilyGamePC {
+			audience = serving.AudienceMemberOnly
+		}
+		if approvedFamily == processors.FamilyGamePC && rel.OriginPinID == nil {
+			return errors.New("admission: refusing to commit game_pc release without origin_pin_id")
+		}
+
+		var (
+			fullListDigest sql.NullString
+			scannerVersion sql.NullString
+		)
+		if rel.FullFileSummary.FullFileListSHA256 != "" {
+			fullListDigest = sql.NullString{Valid: true, String: rel.FullFileSummary.FullFileListSHA256}
+		}
+		if rel.FullFileSummary.ScannerVersion != "" {
+			scannerVersion = sql.NullString{Valid: true, String: rel.FullFileSummary.ScannerVersion}
+		}
+
+		var (
+			releaseAudio    sql.NullString
+			releaseTextLang sql.NullString
+			approvedOut     bool
+		)
 		row := newDB().Raw(`INSERT INTO processor_publication_reviews(
 			info_hash, processor_id, source_revision,
 			execution_generation, safety_generation, policy_generation, core_generation, mmgl_generation,
-			processor_identity, approved, reason, job_id, policy_contract
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, true, 'approved', ?, ?)
+			processor_identity, approved, reason, job_id, policy_contract,
+			approved_family, approved_content_type, audience, origin_pin_id,
+			full_file_list_sha256, scanner_version
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, true, 'approved', ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(info_hash, processor_id) DO UPDATE SET
 			source_revision = EXCLUDED.source_revision,
 			execution_generation = EXCLUDED.execution_generation,
@@ -320,8 +370,14 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 			reason = 'approved',
 			job_id = EXCLUDED.job_id,
 			policy_contract = EXCLUDED.policy_contract,
+			approved_family = EXCLUDED.approved_family,
+			approved_content_type = EXCLUDED.approved_content_type,
+			audience = EXCLUDED.audience,
+			origin_pin_id = EXCLUDED.origin_pin_id,
+			full_file_list_sha256 = EXCLUDED.full_file_list_sha256,
+			scanner_version = EXCLUDED.scanner_version,
 			evaluated_at = clock_timestamp()
-		RETURNING release_audio_v1`,
+		RETURNING release_audio_v1, release_text_lang_v1, approved`,
 			rel.Identity,
 			rel.Target.ID,
 			sourceRev,
@@ -333,12 +389,21 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 			string(identityJSON),
 			rel.ProcessorResult.JobID,
 			serving.PublicationReviewPolicy,
+			approvedFamily,
+			string(content.Type),
+			string(audience),
+			rel.OriginPinID,
+			fullListDigest,
+			scannerVersion,
 		).Row()
-		if err := row.Scan(&releaseAudio); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		if err := row.Scan(&releaseAudio, &releaseTextLang, &approvedOut); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return fmt.Errorf("commit publication review: %w", err)
 		}
+		if !approvedOut {
+			return errors.New("admission: publication review trigger rejected approval")
+		}
 
-		if c.requireEnglishAudio {
+		if c.requireEnglishAudio && approvedFamily == processors.FamilyVideo {
 			ra := releaseAudio.String
 			if ra != "english_main" && ra != "english_dub" {
 				// Roll back the entire transaction so unsearchable rows never land in PG!
@@ -347,6 +412,9 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 					OverThreshold: tor.FilesStatus == model.FilesStatusOverThreshold,
 				}
 			}
+		}
+		if c.requireBookEnglishText && approvedFamily == processors.FamilyBook && releaseTextLang.String != "english" {
+			return fmt.Errorf("%w: got %q", ErrReleaseTextLangRejected, releaseTextLang.String)
 		}
 		return nil
 	})

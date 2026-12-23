@@ -31,7 +31,7 @@ func (s search) TorrentFiles(ctx context.Context, options ...query.Option) (Torr
 				return d
 			})
 			if s.adultPolicy != nil {
-				predicate := s.adultPolicy.TorrentCondition(model.TableNameTorrentFile)
+				predicate := s.adultPolicy.TorrentConditionForContext(ctx, model.TableNameTorrentFile)
 				base = base.Scopes(func(d gen.Dao) gen.Dao {
 					do := d.(*gen.DO)
 					do.ReplaceDB(do.UnderlyingDB().Where(predicate))

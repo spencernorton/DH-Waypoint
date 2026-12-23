@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/spencernorton/DH-Waypoint/internal/serving"
 	"github.com/spencernorton/DH-Waypoint/internal/slice"
 )
 
@@ -39,6 +40,13 @@ type Config struct {
 	// silently rather than failing config-load — typos in one entry
 	// shouldn't take down the indexer for everyone else.
 	APIKeys string `yaml:"api_keys"`
+
+	// MemberAPIKeys is a comma-separated list of named server-verified keys
+	// (`name1:value1,name2:value2`) authorized to read member_only releases
+	// (such as console ROMs and origin-pinned PC games) in addition to public
+	// releases. Standard APIKey / APIKeys and open-mode callers ALWAYS remain
+	// restricted strictly to AudiencePublic. Set via env TORZNAB_MEMBER_API_KEYS.
+	MemberAPIKeys string `yaml:"member_api_keys"`
 
 	// HideZeroSeeders drops items from the response when every tracker
 	// source has scraped Seeders=0. *arrs treat seeders=0 as "queue it
@@ -112,7 +120,19 @@ func (c Config) ParseNamedAPIKeys() []NamedAPIKey {
 	if c.APIKey != "" {
 		out = append(out, NamedAPIKey{Name: "default", Value: c.APIKey})
 	}
-	for _, raw := range strings.Split(c.APIKeys, ",") {
+	out = append(out, parseNamedKeyList(c.APIKeys)...)
+	return out
+}
+
+// ParseMemberAPIKeys returns the parsed list of member-scoped (name, value)
+// pairs from Config.MemberAPIKeys.
+func (c Config) ParseMemberAPIKeys() []NamedAPIKey {
+	return parseNamedKeyList(c.MemberAPIKeys)
+}
+
+func parseNamedKeyList(rawList string) []NamedAPIKey {
+	out := make([]NamedAPIKey, 0)
+	for _, raw := range strings.Split(rawList, ",") {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
 			continue
@@ -132,6 +152,26 @@ func (c Config) ParseNamedAPIKeys() []NamedAPIKey {
 	return out
 }
 
+// LookupAPIKeyWithAudience returns the matched key name and server-verified
+// audience. MemberAPIKeys grant AudienceMemberOnly; standard APIKey/APIKeys
+// grant AudiencePublic. Comparison is constant-time per entry.
+func (c Config) LookupAPIKeyWithAudience(presented string) (string, serving.Audience, bool) {
+	if presented == "" {
+		return "", serving.AudiencePublic, false
+	}
+	for _, nk := range c.ParseMemberAPIKeys() {
+		if subtle.ConstantTimeCompare([]byte(presented), []byte(nk.Value)) == 1 {
+			return nk.Name, serving.AudienceMemberOnly, true
+		}
+	}
+	for _, nk := range c.ParseNamedAPIKeys() {
+		if subtle.ConstantTimeCompare([]byte(presented), []byte(nk.Value)) == 1 {
+			return nk.Name, serving.AudiencePublic, true
+		}
+	}
+	return "", serving.AudiencePublic, false
+}
+
 // LookupAPIKey returns the name of the matching key when `presented`
 // matches any configured key. Comparison is constant-time per entry
 // to avoid leaking length / prefix info via timing.
@@ -139,25 +179,23 @@ func (c Config) ParseNamedAPIKeys() []NamedAPIKey {
 // Returns ("", false) when no key is configured (open mode) or no
 // match is found. Callers distinguish via Config.AnyAPIKeyConfigured.
 func (c Config) LookupAPIKey(presented string) (string, bool) {
-	if presented == "" {
-		return "", false
-	}
-	for _, nk := range c.ParseNamedAPIKeys() {
-		if subtle.ConstantTimeCompare([]byte(presented), []byte(nk.Value)) == 1 {
-			return nk.Name, true
-		}
-	}
-	return "", false
+	name, _, ok := c.LookupAPIKeyWithAudience(presented)
+	return name, ok
 }
 
 // AnyAPIKeyConfigured reports whether the operator has set ANY key
-// (legacy APIKey or APIKeys). Used to gate "open mode" — when no key
-// is configured, all requests pass for backward compat.
+// (legacy APIKey, APIKeys, or MemberAPIKeys). Used to gate "open mode" —
+// when no key is configured, all requests pass as AudiencePublic.
 func (c Config) AnyAPIKeyConfigured() bool {
 	if c.APIKey != "" {
 		return true
 	}
 	for _, raw := range strings.Split(c.APIKeys, ",") {
+		if strings.TrimSpace(raw) != "" {
+			return true
+		}
+	}
+	for _, raw := range strings.Split(c.MemberAPIKeys, ",") {
 		if strings.TrimSpace(raw) != "" {
 			return true
 		}

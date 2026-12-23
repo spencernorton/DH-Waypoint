@@ -142,6 +142,24 @@ func (cp *CompiledPolicy) HasEnglishDubEvidence(releaseName string, filePaths []
 	return false
 }
 
+// EvaluatePreMapAdultOnly performs zero-I/O explicit adult/hentai filtering for
+// non-video media families (book, game_rom, game_pc) without applying
+// video-specific foreign-dub or anime audio heuristics.
+func (cp *CompiledPolicy) EvaluatePreMapAdultOnly(releaseName string, filePaths []string) Decision {
+	if cp == nil || !cp.Policy.Enabled {
+		return Decision{Allowed: true}
+	}
+	if pat, ok := cp.matchesExplicitAdult(releaseName, filePaths); ok {
+		return Decision{
+			Allowed:       false,
+			Reason:        "explicit_adult_pattern",
+			NegCache:      negcache.ReasonAdult,
+			MatchedDetail: pat,
+		}
+	}
+	return Decision{Allowed: true}
+}
+
 // EvaluatePreMap performs zero-I/O curation checks in Stage 0 before calling
 // external processors or TMDB.
 func (cp *CompiledPolicy) EvaluatePreMap(releaseName string, filePaths []string) Decision {

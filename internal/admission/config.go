@@ -35,6 +35,16 @@ type Config struct {
 	// media extensions (v1 default: ["video"]).
 	AllowedMediaFamilies []string `yaml:"allowed_media_families"`
 
+	// AllowedContentTypes restricts Stage 1 admission to the configured
+	// content types (default: ["movie", "tv_show"]). Predicted types must also
+	// intersect Stage 0's independently matched media families.
+	AllowedContentTypes []string `yaml:"allowed_content_types"`
+
+	// GameSaveFilesThreshold caps stored file-list entries for admitted game
+	// releases (game_rom / game_pc) so multi-thousand-file game trees persist
+	// their complete compressed file bundle instead of truncating at 256 files.
+	GameSaveFilesThreshold uint `yaml:"game_save_files_threshold"`
+
 	// BatchSize bounds micro-batches sent to /v1/process_batch (1..32).
 	BatchSize int `yaml:"batch_size"`
 
@@ -69,18 +79,37 @@ type Config struct {
 
 func NewDefaultConfig() Config {
 	return Config{
-		Mode:                 ModeLegacy,
-		AllowedMediaFamilies: []string{"video"},
-		BatchSize:            32,
-		BatchLinger:          25 * time.Millisecond,
-		Workers:              2,
-		QueueCapacity:        1024,
-		RetryQueueCapacity:   4096,
-		MaxRetries:           3,
-		TelemetrySinkDir:     "",
-		TelemetryMaxBytes:    2 * 1024 * 1024 * 1024, // 2 GiB
-		SkipApplicationJSON:  true,
+		Mode:                   ModeLegacy,
+		AllowedMediaFamilies:   []string{"video"},
+		AllowedContentTypes:    []string{"movie", "tv_show"},
+		GameSaveFilesThreshold: 8192,
+		BatchSize:              32,
+		BatchLinger:            25 * time.Millisecond,
+		Workers:                2,
+		QueueCapacity:          1024,
+		RetryQueueCapacity:     4096,
+		MaxRetries:             3,
+		TelemetrySinkDir:       "",
+		TelemetryMaxBytes:      2 * 1024 * 1024 * 1024, // 2 GiB
+		SkipApplicationJSON:    true,
 	}
+}
+
+func (c Config) EffectiveAllowedContentTypes() []string {
+	if len(c.AllowedContentTypes) == 0 {
+		return []string{"movie", "tv_show"}
+	}
+	return c.AllowedContentTypes
+}
+
+func (c Config) EffectiveGameSaveFilesThreshold() uint {
+	if c.GameSaveFilesThreshold == 0 {
+		return 8192
+	}
+	if c.GameSaveFilesThreshold > 32768 {
+		return 32768
+	}
+	return c.GameSaveFilesThreshold
 }
 
 func (c Config) IsMappedOnly() bool {

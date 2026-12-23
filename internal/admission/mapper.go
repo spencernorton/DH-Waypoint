@@ -46,6 +46,44 @@ type CatalogMapper interface {
 	Map(ctx context.Context, cand MapCandidate) (MappedResult, error)
 }
 
+// ErrFamilyMapperUnconfigured indicates that Stage 2 received a content type
+// whose domain-specific CatalogMapper has not been wired.
+var ErrFamilyMapperUnconfigured = errors.New("admission: family catalog mapper unconfigured")
+
+// CompositeCatalogMapper routes Stage 2 mapping requests strictly by content
+// type to the owning family mapper, failing closed when a mapper is nil or a
+// content type is unsupported.
+type CompositeCatalogMapper struct {
+	Video CatalogMapper
+	Book  CatalogMapper
+	Game  CatalogMapper
+}
+
+func (m *CompositeCatalogMapper) Map(ctx context.Context, cand MapCandidate) (MappedResult, error) {
+	if m == nil {
+		return MappedResult{}, ErrFamilyMapperUnconfigured
+	}
+	switch cand.ContentType {
+	case model.ContentTypeMovie, model.ContentTypeTvShow:
+		if m.Video == nil {
+			return MappedResult{}, fmt.Errorf("%w: video", ErrFamilyMapperUnconfigured)
+		}
+		return m.Video.Map(ctx, cand)
+	case model.ContentTypeEbook:
+		if m.Book == nil {
+			return MappedResult{}, fmt.Errorf("%w: book", ErrFamilyMapperUnconfigured)
+		}
+		return m.Book.Map(ctx, cand)
+	case model.ContentTypeGame:
+		if m.Game == nil {
+			return MappedResult{}, fmt.Errorf("%w: game", ErrFamilyMapperUnconfigured)
+		}
+		return m.Game.Map(ctx, cand)
+	default:
+		return MappedResult{}, fmt.Errorf("%w: %s", ErrFamilyMapperUnconfigured, cand.ContentType)
+	}
+}
+
 // VideoCatalogMapper resolves Movie, TV, and Anime releases via:
 //   - Pass 0: Explicit external ID extraction & reconciliation (IMDb/TMDB/TVDB)
 //   - Pass 1: Enhanced Go NoiseV2 parser (including generic-folder primary-file fallback)

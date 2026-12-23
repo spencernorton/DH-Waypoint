@@ -42,17 +42,45 @@ type SeedDemandRecorder interface {
 }
 
 type API struct {
-	search        lazy.Lazy[search.ServingSearch]
-	logger        *zap.SugaredLogger
-	dhtms         *dhtms.Client
-	servingPolicy *serving.Policy
-	dhtmsMetrics  *dhtms.Metrics
-	leanStore     *leanmode.Store
-	seedDemand    SeedDemandRecorder
+	search          lazy.Lazy[search.ServingSearch]
+	logger          *zap.SugaredLogger
+	dhtms           *dhtms.Client
+	servingPolicy   *serving.Policy
+	dhtmsMetrics    *dhtms.Metrics
+	leanStore       *leanmode.Store
+	seedDemand      SeedDemandRecorder
+	memberAuthToken string
 }
 
 func New(s lazy.Lazy[search.ServingSearch], logger *zap.SugaredLogger) *API {
 	return &API{search: s, logger: logger}
+}
+
+// WithMemberAuthToken configures a server-side member token directly for tests
+// or callers that construct API without WithDHTMS/ServingPolicy.
+func (a *API) WithMemberAuthToken(token string) *API {
+	a.memberAuthToken = strings.TrimSpace(token)
+	return a
+}
+
+func (a *API) audienceMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		hasMemberAuth := (a.servingPolicy != nil && a.servingPolicy.HasMemberAuth()) || a.memberAuthToken != ""
+		if hasMemberAuth {
+			c.Writer.Header().Add("Vary", "Authorization")
+			c.Writer.Header().Add("Vary", serving.HeaderMemberToken)
+		}
+		presented := serving.ExtractMemberTokenFromHTTP(c.Request)
+		isMember := (a.servingPolicy != nil && a.servingPolicy.AllowsMemberToken(presented)) ||
+			serving.MatchMemberToken(a.memberAuthToken, presented)
+		if isMember {
+			c.Request = c.Request.WithContext(serving.WithCallerAudience(c.Request.Context(), serving.AudienceMemberOnly))
+			c.Header("Cache-Control", "private, no-store")
+		} else {
+			c.Request = c.Request.WithContext(serving.WithCallerAudience(c.Request.Context(), serving.AudiencePublic))
+		}
+		c.Next()
+	}
 }
 
 func (a *API) WithSeedDemand(rec SeedDemandRecorder) *API {
@@ -80,12 +108,13 @@ func (a *API) recordSearchDemandTC(items []model.TorrentContent) {
 func (a *API) Key() string { return "rest_api" }
 
 func (a *API) Apply(e *gin.Engine) error {
-	v2 := e.Group("/api/v2", httpserver.QueryBudget(30*time.Second))
+	audMW := a.audienceMiddleware()
+	v2 := e.Group("/api/v2", httpserver.QueryBudget(30*time.Second), audMW)
 	v2.GET("/search", a.handleV2Search)
 	v2.GET("/torrents/:hash", a.handleV2Detail)
 	v2.GET("/torrents/:hash/files", a.handleV2Files)
 	v2.GET("/openapi.yaml", func(c *gin.Context) { c.Data(200, "application/yaml", openAPIV2Spec) })
-	g := e.Group("/api/v1", httpserver.QueryBudget(30*time.Second))
+	g := e.Group("/api/v1", httpserver.QueryBudget(30*time.Second), audMW)
 	g.GET("/search", a.handleSearch)
 	g.GET("/torrents/:hash", a.handleDetail)
 	g.GET("/torrents/:hash/files", a.handleFiles)

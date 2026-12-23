@@ -84,11 +84,13 @@ func New() fx.Option {
 					if animeRes == nil {
 						animeRes = animedb.NewSeedResolver()
 					}
-					return &admission.VideoCatalogMapper{
-						Local:         localSearch,
-						AnimeResolver: animeRes,
-						TMDB:          tmdbClient,
-						AllowLiveTMDB: allowLiveTMDB,
+					return &admission.CompositeCatalogMapper{
+						Video: &admission.VideoCatalogMapper{
+							Local:         localSearch,
+							AnimeResolver: animeRes,
+							TMDB:          tmdbClient,
+							AllowLiveTMDB: allowLiveTMDB,
+						},
 					}
 				}))
 				procCaller := admission.NewRegistryProcessorCaller(p.ProcessorStore, p.ServingConfig)
@@ -97,7 +99,7 @@ func New() fx.Option {
 					p.SyncWaker,
 					p.ServingConfig.RequireEnglishMainAudio,
 					p.Config.SkipApplicationJSON,
-				)
+				).WithRequireBookEnglishText(p.ServingConfig.RequireBookEnglishText)
 				var seedQueuer admission.ImmediateSeedQueuer
 				if p.SeedRunner != nil {
 					seedQueuer = p.SeedRunner

@@ -66,6 +66,13 @@ func (a Adapter) trySearchDHTMS(
 	identifiers []model.ContentRef,
 	limit, offset uint,
 ) (search.TorrentContentResult, bool) {
+	// dh-tmsd strictly serves AudiencePublic records; member-authenticated
+	// queries bypass to PostgreSQL so member_only releases are never stored in
+	// or exposed through the public sidecar index.
+	if serving.CallerAudienceFromContext(ctx) == serving.AudienceMemberOnly {
+		a.dhtmsMetrics.RecordRead("torznab", "bypass")
+		return search.TorrentContentResult{}, false
+	}
 	tier := dhtms.TierForPolicy(a.servingPolicy)
 	isIDQuery := len(identifiers) > 0
 	query := effectiveSearchQuery(req)

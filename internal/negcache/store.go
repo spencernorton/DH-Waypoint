@@ -146,6 +146,7 @@ type Store struct {
 	mmapped    bool
 	numBuckets uint64
 	stripes    [lockStripes]sync.RWMutex
+	mmapMu     sync.RWMutex
 	closed     atomic.Bool
 
 	hits      atomic.Uint64
@@ -574,6 +575,89 @@ func (s *Store) SeedFromReader(r io.Reader, reason Reason, ttl time.Duration, no
 	return count, s.Sync()
 }
 
+// IsProtectedReason reports whether reason represents a safety, privacy, or
+// policy block that must NEVER be cleared by selective family-expansion purges.
+func IsProtectedReason(reason Reason) bool {
+	switch reason {
+	case ReasonPrivate, ReasonCSAM, ReasonNamePolicy, ReasonAdult, ReasonJunkMalware:
+		return true
+	default:
+		return false
+	}
+}
+
+// PurgeReasons atomically zeroes all slots matching any reason in reasons (and
+// optionally with expiry >= minExpiry when !minExpiry.IsZero()) while refusing
+// to purge protected safety/privacy reasons (private, csam, name_policy, adult,
+// junk_malware).
+func (s *Store) PurgeReasons(reasons []Reason, minExpiry time.Time) (int64, error) {
+	if s == nil || s.closed.Load() {
+		return 0, errors.New("negcache: store is nil or closed")
+	}
+	if len(reasons) == 0 {
+		return 0, errors.New("negcache: at least one reason is required")
+	}
+	var want [256]bool
+	for _, r := range reasons {
+		if r < ReasonPrivate || r > ReasonLegacyPruned {
+			return 0, fmt.Errorf("negcache: invalid reason %d", r)
+		}
+		if IsProtectedReason(r) {
+			return 0, fmt.Errorf("negcache: refusing to purge protected reason %q", r.String())
+		}
+		want[r] = true
+	}
+	var minExpSec uint32
+	if !minExpiry.IsZero() {
+		minExpSec = unixSec(minExpiry)
+	}
+	var purged int64
+	for stripeIdx := uint64(0); stripeIdx < lockStripes; stripeIdx++ {
+		stripe := &s.stripes[stripeIdx]
+		stripe.Lock()
+		if s.closed.Load() {
+			stripe.Unlock()
+			return purged, errors.New("negcache: store closed during purge")
+		}
+		for b := stripeIdx; b < s.numBuckets; b += lockStripes {
+			base := int64(headerSize) + int64(b)*int64(bucketSize)
+			for i := 0; i < slotsPerBucket; i++ {
+				off := base + int64(i)*slotSize
+				exp := binary.LittleEndian.Uint32(s.data[off+16 : off+20])
+				if exp == 0 {
+					continue
+				}
+				if !want[s.data[off+20]] {
+					continue
+				}
+				if minExpSec > 0 && exp < minExpSec {
+					continue
+				}
+				clear(s.data[off : off+slotSize])
+				purged++
+			}
+		}
+		stripe.Unlock()
+	}
+	return purged, s.Sync()
+}
+
+// PurgeForFamilyExpansion clears only the non-safety negative-cache reasons
+// eligible for recrawl when enabling a new media family ("book", "game_rom",
+// or "game_pc"). Protected safety/privacy reasons are never cleared.
+// Because game_rom still forbids every dangerousMediaExt, only game_pc clears
+// ReasonUnsafePayload.
+func (s *Store) PurgeForFamilyExpansion(family string, minExpiry time.Time) (int64, error) {
+	switch strings.ToLower(strings.TrimSpace(family)) {
+	case "book", "game_rom":
+		return s.PurgeReasons([]Reason{ReasonNoAllowedMedia, ReasonScopeExcluded}, minExpiry)
+	case "game_pc":
+		return s.PurgeReasons([]Reason{ReasonNoAllowedMedia, ReasonScopeExcluded, ReasonUnsafePayload}, minExpiry)
+	default:
+		return 0, fmt.Errorf("negcache: unsupported family expansion %q", family)
+	}
+}
+
 // PurgeReason zeroes all slots matching reason (and optionally with expiry >= minExpiry
 // when !minExpiry.IsZero()) while preserving every other cached reason, then syncs the
 // backing mmap file. Intended for targeted recovery after a rule bug without dropping
@@ -656,9 +740,14 @@ func (s *Store) ReasonCounts(now time.Time) (map[Reason]int64, int64) {
 	return active, expired
 }
 
-// Sync flushes dirty mmap pages to storage.
+// Sync flushes dirty mmap pages to storage safely under mmapMu.
 func (s *Store) Sync() error {
-	if s == nil || !s.mmapped || s.closed.Load() {
+	if s == nil {
+		return nil
+	}
+	s.mmapMu.RLock()
+	defer s.mmapMu.RUnlock()
+	if !s.mmapped || s.closed.Load() || s.data == nil {
 		return nil
 	}
 	return unix.Msync(s.data, unix.MS_SYNC)
@@ -669,7 +758,9 @@ func (s *Store) Close() error {
 	if s == nil || !s.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	// Acquire every stripe exclusively so no concurrent reader/writer dereferences s.data after munmap.
+	// Acquire mmapMu and every stripe exclusively so no concurrent reader,
+	// writer, or Sync call dereferences s.data after munmap.
+	s.mmapMu.Lock()
 	for i := range s.stripes {
 		s.stripes[i].Lock()
 	}
@@ -693,6 +784,7 @@ func (s *Store) Close() error {
 	for i := range s.stripes {
 		s.stripes[i].Unlock()
 	}
+	s.mmapMu.Unlock()
 	return firstErr
 }
 

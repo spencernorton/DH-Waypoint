@@ -9,6 +9,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/database/dhtms"
 	"github.com/spencernorton/DH-Waypoint/internal/database/search"
 	"github.com/spencernorton/DH-Waypoint/internal/gql/gqlmodel/gen"
+	"github.com/spencernorton/DH-Waypoint/internal/serving"
 )
 
 func (t TorrentContentQuery) trySearchDHTMS(
@@ -16,6 +17,13 @@ func (t TorrentContentQuery) trySearchDHTMS(
 	input TorrentContentSearchQueryInput,
 ) (TorrentContentSearchResult, bool) {
 	if t.DHTMS == nil || !t.DHTMS.Config().ShouldServe() {
+		return TorrentContentSearchResult{}, false
+	}
+	// dh-tmsd strictly stores AudiencePublic records; member-authenticated
+	// queries bypass to PostgreSQL so member_only records are served without
+	// ever placing them into the public sidecar index.
+	if serving.CallerAudienceFromContext(ctx) == serving.AudienceMemberOnly {
+		t.DHTMSMetrics.RecordRead("graphql", "bypass")
 		return TorrentContentSearchResult{}, false
 	}
 	if t.LeanStore != nil {

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/spencernorton/DH-Waypoint/internal/serving"
 	"github.com/spencernorton/DH-Waypoint/internal/torznab"
 	"github.com/stretchr/testify/assert"
 )
@@ -253,6 +254,43 @@ func TestRequireAPIKey_MultiKey_OpenModeWhenAllMalformed(t *testing.T) {
 	w, ctx := doRequest(h, "/torznab/api?t=caps", nil)
 	assert.False(t, h.requireAPIKey(ctx),
 		"any non-empty TORZNAB_API_KEYS must require auth even if all entries are malformed")
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+}
+
+func TestRequireAPIKey_MemberKeysAndAudienceIsolation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	h := handler{
+		config: torznab.Config{
+			APIKeys:       "pub-client:pub-secret",
+			MemberAPIKeys: "member-client:member-secret",
+			Profiles: []torznab.Profile{
+				(torznab.Profile{ID: "default", Title: "default"}).MergeDefaults(),
+			},
+		},
+	}
+
+	// Standard API key MUST remain AudiencePublic.
+	_, pubCtx := doRequest(h, "/torznab/api?t=search&apikey=pub-secret", nil)
+	assert.True(t, h.requireAPIKey(pubCtx))
+	assert.Equal(t, "pub-client", resolvedAPIKeyName(pubCtx))
+	assert.Equal(t, serving.AudiencePublic, resolvedAudience(pubCtx))
+
+	// Member API key grants AudienceMemberOnly.
+	_, memCtx := doRequest(h, "/torznab/api?t=search&apikey=member-secret", nil)
+	assert.True(t, h.requireAPIKey(memCtx))
+	assert.Equal(t, "member-client", resolvedAPIKeyName(memCtx))
+	assert.Equal(t, serving.AudienceMemberOnly, resolvedAudience(memCtx))
+
+	// Open mode MUST stay AudiencePublic.
+	hOpen := authTestHandler("")
+	_, openCtx := doRequest(hOpen, "/torznab/api?t=search", nil)
+	assert.True(t, hOpen.requireAPIKey(openCtx))
+	assert.Equal(t, serving.AudiencePublic, resolvedAudience(openCtx))
+
+	// Configuring ONLY MemberAPIKeys still closes open mode.
+	hMemberOnly := handler{config: torznab.Config{MemberAPIKeys: "member-client:member-secret"}}
+	w, noKeyCtx := doRequest(hMemberOnly, "/torznab/api?t=search", nil)
+	assert.False(t, hMemberOnly.requireAPIKey(noKeyCtx))
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
 }
 
