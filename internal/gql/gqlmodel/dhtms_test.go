@@ -191,6 +191,7 @@ func TestGraphQLNewestListingWalksPublicationOrder(t *testing.T) {
 		"text":    {TorrentContentSearchQueryInput{SearchParams: q.SearchParams{QueryString: model.NewNullString("title")}}, false},
 		"seeders": {TorrentContentSearchQueryInput{OrderBy: order(gen.TorrentContentOrderByFieldSeeders)}, false},
 		"grouped": {TorrentContentSearchQueryInput{GroupByContent: model.NewNullBool(true)}, false},
+		"total":   {TorrentContentSearchQueryInput{SearchParams: q.SearchParams{TotalCount: model.NewNullBool(true)}}, false},
 		"genre":   {TorrentContentSearchQueryInput{Facets: &gen.TorrentContentFacetsInput{Genre: graphql.OmittableOf(&gen.GenreFacetInput{})}}, false},
 	} {
 		t.Run(name, func(t *testing.T) {

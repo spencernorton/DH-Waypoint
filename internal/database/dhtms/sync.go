@@ -97,6 +97,7 @@ type Syncer struct {
 	lastRegistrySig           string
 	audioCatchupThrough       int64
 	lastSeenSeq               int64
+	undrained                 bool // the queue may hold changes the serving generation must have before it answers
 }
 
 // NewSyncer creates a Syncer bound to a PostgreSQL pool, DH-TMS client, and serving policy.
@@ -469,14 +470,10 @@ ORDER BY type, source, id`)
 			streamErrCh <- e
 		}
 
-		leaseMS := uint64(s.cfg.LeaseTTL / time.Millisecond)
-		if leaseMS == 0 {
-			leaseMS = uint64(defaultLeaseTTL / time.Millisecond)
-		}
 		if err := enc.Encode(BuildHeaderLine{
 			Kind:          "header",
 			PGLSN:         lsnU64,
-			LeaseTTLMS:    leaseMS,
+			LeaseTTLMS:    1, // the daemon makes it a second, in case the call that closes it is lost
 			PGLSNText:     lsnText,
 			IndexTrigrams: &indexTrigrams,
 			UniqueHashes:  true,
@@ -555,6 +552,7 @@ ORDER BY type, source, id`)
 	s.pendingRebuild = false
 	s.firstNewHashAt = time.Time{}
 	s.lastRegistrySig = regSig
+	s.undrained = true
 
 	// The new generation starts from the snapshot, so it still shows anything
 	// hidden since. Close it before writing the checkpoint or pruning the outbox.
@@ -1197,7 +1195,6 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		s.metrics.RecordSync("incremental", "error")
 		return fmt.Errorf("dhtms sync: health check: %w", err)
 	}
-	recovered := false
 	daemonWALLSN := health.EffectivePolicyWALLSN()
 	walRolledBack := s.bootstrapped && s.lastDurablePolicyLSN > 0 && daemonWALLSN < s.lastDurablePolicyLSN
 	if !s.bootstrapped || health.GenerationID == 0 || health.GenerationID != s.lastGenerationID || walRolledBack {
@@ -1224,7 +1221,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 			}
 		}
 		if !s.bootstrapped && s.tryRecoverFromCheckpointLocked(ctx, health) {
-			recovered = true
+			s.undrained = true
 		} else {
 			// Whenever a cold boot or mismatch fails closed to FullBuild against
 			// an existing non-zero generation that still has an active default
@@ -1320,10 +1317,10 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		markRebuild()
 	}
 
-	// When the governance lease is currently closed or we just recovered from a
-	// persisted checkpoint, drain all queued outbox batches before renewing the
-	// lease so every pending revocation and mutation applies before serving.
-	morePending, err := s.drainOutboxLocked(ctx, &nextLSN, !health.LeaseActive || catchingUp || recovered, catchingUp, markRebuild)
+	// When the governance lease is currently closed, or the generation is new or
+	// recovered from a checkpoint, drain all queued outbox batches before renewing
+	// the lease so every pending revocation and mutation applies before serving.
+	morePending, err := s.drainOutboxLocked(ctx, &nextLSN, !health.LeaseActive || catchingUp || s.undrained, catchingUp, markRebuild)
 	if err != nil {
 		return err
 	}
@@ -1355,16 +1352,14 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		}
 	}
 
-	if catchingUp {
-		// A new reviewer or source policy may have committed while applying
-		// the fence. The next tick rebuilds before any consumer can use it.
-		sig, err := s.queryRegistrySignature(ctx, s.pool)
-		if err != nil {
-			return err
-		}
-		if sig != s.lastRegistrySig {
-			return nil
-		}
+	// A new reviewer or source policy may have committed during a build or the
+	// drain. The next tick rebuilds before any consumer can use it.
+	sig, err := s.queryRegistrySignature(ctx, s.pool)
+	if err != nil {
+		return err
+	}
+	if sig != s.lastRegistrySig {
+		return nil
 	}
 
 	if s.lastGenerationID != s.persistedGenerationID ||
@@ -1536,6 +1531,7 @@ func (s *Syncer) drainOutboxLocked(
 			return true, nil
 		}
 	}
+	s.undrained = false
 	return false, nil
 }
 

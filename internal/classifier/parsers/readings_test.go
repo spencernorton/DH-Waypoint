@@ -29,6 +29,7 @@ func TestAlternateReadings(t *testing.T) {
 			{Title: "Orbit of Synthetics, The"}, {Title: "The Orbit of Synthetics"}}},
 		// Without a year, half a title is too little.
 		"Synthetic Orbit - Part 13 - The Lamplighter": {ct: tv, want: []Reading{{Title: "Synthetic Orbit", Episodes: e(1, 13)}}},
+		"Synthetic Orbit Part 12 Lanterns Series 1-2": {ct: tv, want: []Reading{{Title: "Synthetic Orbit", Episodes: s(1).AddSeason(2)}}},
 		"Season 09": {ct: tv, files: []string{"Season 09/Synthetic.Orbit.S09E01.mkv", "Season 09/Synthetic.Orbit.S09E02.mkv"},
 			want: []Reading{{Title: "Synthetic Orbit", Episodes: s(9)}}},
 		"Orbita sintetica - Synthetic Orbit (2012) 1080p H265 ITA ENG.mkv": {ct: film, want: []Reading{

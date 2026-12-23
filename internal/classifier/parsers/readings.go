@@ -210,6 +210,7 @@ func wordedEpisodes(s string, pack bool) (int, model.Episodes) {
 	if err != nil {
 		at = len(s)
 	}
+	at = min(at, partAt) // s lost its part number, so a later offset is wrong
 	for n, named := range episodes {
 		if len(episodes) > 1 || len(named) > 0 {
 			return at, episodes
@@ -217,7 +218,7 @@ func wordedEpisodes(s string, pack bool) (int, model.Episodes) {
 		season = n
 	}
 	if part > 0 {
-		return min(at, partAt), model.Episodes{}.AddEpisode(season, part)
+		return at, model.Episodes{}.AddEpisode(season, part)
 	}
 	return at, episodes
 }

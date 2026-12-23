@@ -896,6 +896,103 @@ func TestSyncerRoutineFullBuildAppliesMidBuildRevocationsToTheServingGeneration(
 	require.Equal(t, uint32(12), swarmSeeders.Load())
 }
 
+// A new generation starts from a snapshot, so it must not answer before it has
+// what changed since, even if the call that closes it is lost.
+func TestSyncerNewGenerationAnswersOnlyOnceCurrent(t *testing.T) {
+	hash := bytes.Repeat([]byte{0xab}, 20)
+	policy, err := serving.NewPolicy(serving.Config{
+		RequiredProcessor:               "test-reviewer",
+		RequiredProcessorArtifactDigest: strings.Repeat("a", 64),
+	}, []string{"xxx"}, []string{"mkv"})
+	require.NoError(t, err)
+	for name, tc := range map[string]struct {
+		during func(db *fakeSyncDB, build uint64)
+		passes int
+		want   []string
+	}{
+		"hidden, behind a full batch": {func(db *fakeSyncDB, _ uint64) {
+			for i := range outboxBatchLimit {
+				db.outbox = append(db.outbox, fakeOutboxEntry{Seq: int64(i + 1), Op: "swarm", InfoHash: hash})
+			}
+			db.torrents[0].BaseOK = false
+			db.outbox = append(db.outbox, fakeOutboxEntry{Seq: outboxBatchLimit + 1, Op: "policy", InfoHash: hash})
+		}, 1, []string{"build 1s", "revoke", "renew"}},
+		"the reviewer changed twice": {func(db *fakeSyncDB, build uint64) {
+			db.registrySig = fmt.Sprintf("%d:shadow:active:digest-v1", min(build+1, 3))
+		}, 2, []string{"build 1s", "build 1s", "build 1s", "renew"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := newFakeSyncDB()
+			db.torrents = []fakeTorrentEntry{{InfoHash: hash, Name: "Synthetic Orbit", Size: 1 << 30, ContentType: "movie", BaseOK: true, PubOK: true}}
+			var (
+				mu       sync.Mutex
+				gen, lsn uint64
+				until    time.Time
+				events   []string
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				var reply any
+				in := json.NewDecoder(r.Body)
+				switch r.URL.Path {
+				case "/v1/health":
+					reply = HealthResponse{Status: "ok", GenerationID: gen, PGLSN: lsn, LeaseActive: time.Now().Before(until)}
+				case "/v1/generation/build":
+					var header BuildHeaderLine
+					_ = in.Decode(&header)
+					_, _ = io.Copy(io.Discard, r.Body)
+					gen++
+					db.mu.Lock()
+					tc.during(db, gen)
+					db.mu.Unlock()
+					lsn = max(lsn, header.PGLSN)
+					lease := time.Duration(max(header.LeaseTTLMS, 1000)) * time.Millisecond
+					until = time.Now().Add(lease)
+					events = append(events, "build "+lease.String())
+					reply = BuildGenerationResponse{OK: true, GenerationID: gen, NumDocs: 1, PGLSN: lsn}
+				case "/v1/policy/lease":
+					var req PolicyLeaseRequest
+					_ = in.Decode(&req)
+					if req.TTLMS == 0 {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					lsn = req.PGLSN
+					events = append(events, "renew")
+					reply = PolicyLeaseResponse{OK: true, PGLSN: lsn}
+				case "/v1/sync/resolve":
+					id := uint32(0)
+					reply = SyncResolveResponse{Docs: map[string]*uint32{hex.EncodeToString(hash): &id}}
+				case "/v1/swarm/update":
+					reply = SwarmUpdateResponse{OK: true}
+				case "/v1/policy/batch":
+					var req PolicyBatchRequest
+					_ = in.Decode(&req)
+					for _, op := range req.Ops {
+						events = append(events, op.Op)
+					}
+					lsn = max(lsn, req.PGLSN)
+					reply = PolicyBatchResponse{OK: true, PGLSN: lsn}
+				}
+				_ = json.NewEncoder(w).Encode(reply)
+			}))
+			defer srv.Close()
+			cfg := Config{Mode: ReadModeServe, Endpoint: srv.URL, Timeout: 2 * time.Second}
+			cli, err := NewClient(cfg)
+			require.NoError(t, err)
+			defer cli.Close()
+			syncer := newSyncerWithDB(db, cli, policy, cfg, NewMetrics(), nil)
+			for range tc.passes {
+				require.NoError(t, syncer.SyncOnce(t.Context()))
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, tc.want, events)
+		})
+	}
+}
+
 func TestSyncerIncrementalCatalogOverlayZeroFullBuild(t *testing.T) {
 	db := newFakeSyncDB()
 	now := time.Now().UTC()

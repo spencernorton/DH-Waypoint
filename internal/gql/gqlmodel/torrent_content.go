@@ -254,7 +254,8 @@ func (t TorrentContentQuery) Search(
 
 	var result search.TorrentContentResult
 	var resultErr error
-	if newest && t.ServingPolicy.RequiresPublicationReview() && !t.ServingPolicy.RequiresPayloadEvidence() {
+	// The walk suits a page: the planner cannot estimate a total through it.
+	if newest && !input.TotalCount.Bool && t.ServingPolicy.RequiresPublicationReview() && !t.ServingPolicy.RequiresPayloadEvidence() {
 		result, resultErr = search.NewestTorrentContent(ctx, t.TorrentContentSearch, options...)
 	} else {
 		result, resultErr = t.TorrentContentSearch.TorrentContent(ctx, options...)

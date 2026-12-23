@@ -4,6 +4,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spencernorton/DH-Waypoint/internal/model"
+	"github.com/spencernorton/DH-Waypoint/internal/processingstate"
+	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/stretchr/testify/require"
 )
 
@@ -38,6 +41,22 @@ func TestCatchUpFindsOnlyTorrentsWithoutCurrentResults(t *testing.T) {
 	require.Zero(t, due(), "the core settled it before the processor did")
 	exec(`UPDATE processor_core_receipts SET recorded_at=now()+interval '1 day' WHERE info_hash=$1`, h)
 	require.Equal(t, 1, due(), "the core settled it again")
+	exec(`DELETE FROM processor_core_receipts WHERE info_hash=$1`, h)
+
+	settle := func(outcome string) {
+		t.Helper()
+		torrent := model.Torrent{InfoHash: protocol.MustNewInfoHash(h), Name: "Synthetic.Amber"}
+		var id string
+		require.NoError(t, p.QueryRow(testContext, `SELECT id FROM torrent_contents WHERE info_hash=$1`, h).Scan(&id))
+		s.RecordCore(testContext, []processingstate.Receipt{{Torrent: torrent, ContentID: id, Outcome: outcome, Processing: "completed"}})
+	}
+	settle("completed_unmatched")
+	require.Equal(t, 1, due(), "a first receipt")
+	exec(`UPDATE processor_applications SET applied_at=clock_timestamp() WHERE info_hash=$1`, h)
+	settle("completed_unmatched")
+	require.Zero(t, due(), "the same receipt again")
+	settle("matched")
+	require.Equal(t, 1, due(), "another result")
 	exec(`DELETE FROM processor_core_receipts WHERE info_hash=$1`, h)
 
 	exec(`UPDATE processor_publication_sources SET revision=revision+1 WHERE info_hash=$1`, h)
