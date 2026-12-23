@@ -252,9 +252,9 @@ func (p *trackerPool) responded() (n int, down bool) {
 }
 
 // scrapeChunk asks every live tracker about one packet of hashes at the same
-// time and merges the answers. The second result counts the trackers that
-// answered; zero means there is no observation at all.
-func (p *trackerPool) scrapeChunk(ctx context.Context, hashes [][]byte) (map[string]*ScrapeOutcome, int) {
+// time and merges the answers. The second result lists the trackers that
+// answered; none means there is no observation at all.
+func (p *trackerPool) scrapeChunk(ctx context.Context, hashes [][]byte) (map[string]*ScrapeOutcome, []string) {
 	out := make(map[string]*ScrapeOutcome, len(hashes))
 	ihs := make([]infohash.T, len(hashes))
 	for i, h := range hashes {
@@ -269,19 +269,19 @@ func (p *trackerPool) scrapeChunk(ctx context.Context, hashes [][]byte) (map[str
 		}
 	}
 	wg.Wait()
-	responded := 0
+	var answered []string
 	for i, items := range answers {
 		if items == nil {
 			continue
 		}
-		responded++
+		answered = append(answered, p.conns[i].url)
 		for j := range min(len(items), len(hashes)) {
 			o := out[string(hashes[j])]
 			o.RespondedTrackers++
 			mergeResult(o, p.conns[i].url, items[j].Seeders, items[j].Leechers, items[j].Completed)
 		}
 	}
-	return out, responded
+	return out, answered
 }
 
 // ask sends one packet to one tracker and returns its answer, or nil when the

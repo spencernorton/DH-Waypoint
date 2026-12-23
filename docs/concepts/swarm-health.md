@@ -68,6 +68,8 @@ coverage: how much of your catalog public trackers know about at all.
 4. **Persist.** Write the ledger row for every hash in the packet, including the
    ones no tracker knew — `checked_at` advances regardless, so an unknown hash is
    not re-scraped every single cycle.
+   While the tracker a count came from is silent, the others can raise that count
+   but not lower or remove it, for up to a week. The hash then stays due.
 5. **Sync.** Recompute the denormalized `torrent_contents.seeders/leechers` for
    the packet. Without this step the columns that Torznab ordering, the
    zero-seeder filter and API consumers actually read stay frozen at classify

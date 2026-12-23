@@ -180,8 +180,8 @@ func TestScrapeChunkRetransmitsOnceAndMergesEveryTracker(t *testing.T) {
 	require.NoError(t, err)
 	defer pool.close()
 	h := testHashes(1)
-	out, responded := pool.scrapeChunk(context.Background(), h)
-	require.Equal(t, 3, responded)
+	out, answered := pool.scrapeChunk(context.Background(), h)
+	require.ElementsMatch(t, s.cfg.TrackerUrls, answered)
 	require.Equal(t, int32(2), lossyCalls.Load(), "one drop, one retransmit")
 	require.Equal(t, ScrapeOutcome{TrackerKnown: true, Seeders: 7, Leechers: 9, Completed: 3, BestTracker: "udp://lossy.invalid:80", RespondedTrackers: 3}, *out[string(h[0])])
 }

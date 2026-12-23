@@ -3,6 +3,7 @@ package seeds
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -312,8 +313,8 @@ func (r *Runner) refreshChunk(ctx context.Context, pool *trackerPool, chunk [][]
 		if len(allowed) == 0 {
 			return nil
 		}
-		outcomes, responded := pool.scrapeChunk(ctx, allowed)
-		if responded == 0 {
+		outcomes, answered := pool.scrapeChunk(ctx, allowed)
+		if len(answered) == 0 {
 			return ctx.Err() // no observation: count and write nothing
 		}
 		configured := len(r.cfg.TrackerUrls)
@@ -335,8 +336,9 @@ func (r *Runner) refreshChunk(ctx context.Context, pool *trackerPool, chunk [][]
 		if !write {
 			return nil
 		}
+		silent := slices.DeleteFunc(slices.Clone(r.cfg.TrackerUrls), func(u string) bool { return slices.Contains(answered, u) })
 		var e error
-		if st.SourcesUpserted, st.SourcesCleared, e = persist(ctx, tx, allowed, outcomes, configured); e != nil {
+		if st.SourcesUpserted, st.SourcesCleared, e = persist(ctx, tx, allowed, outcomes, configured, silent); e != nil {
 			return e
 		}
 		ct, e := tx.Exec(ctx, swarm.SyncCountsSQL, allowed)

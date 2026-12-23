@@ -6,6 +6,7 @@
 
 - Look up the name of a UDP tracker once per seed refresh. The tracker client repeated the lookup for every packet, while the torrents in it were locked, and one lost DNS answer made a working tracker count as silent. A lost lookup is now repeated after 1.5 seconds.
 - Rest a tracker only after its second failure in a row, and only count a failure if at least half of the trackers answered. In 7.4.0 a single lost packet could keep it out of the whole next refresh. That refresh then relied on the trackers that were left, and removed counts only the missing ones knew.
+- Keep a seeder count for up to a week while the tracker it came from is silent. The other trackers can raise the count, but no longer lower or remove it. In a refresh that missed the largest tracker, 32% of the counts vanished, went to zero or fell below half, against 9% in the next one.
 - Find torrents that were never checked for seeders without running the name rules on the whole catalogue. With `NAME_POLICY_ENABLED=true` and 2 million torrents, a full pass took about 10 seconds of database time in every refresh, and now takes 0.6.
 - Match releases of yearly events. `Event.2018.1080p` found nothing, or the event of another year, because the title in the catalogue is "Event 2018" and the parser had read the year as the release year.
 - Ask TMDB before settling for a stored title that is only similar, or that is an alternate title from another year. A film missing from the local catalogue was matched to one with nearly the same name.

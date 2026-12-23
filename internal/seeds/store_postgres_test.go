@@ -262,6 +262,62 @@ func TestPostgresHealthyCyclePersistsAndClearsUnknown(t *testing.T) {
 	require.Nil(t, unkContentSeeders)
 }
 
+// While the tracker that gave a count is silent, the others may raise the count
+// but not lower or clear it.
+func TestPostgresSilentTrackerKeepsItsCounts(t *testing.T) {
+	ctx := context.Background()
+	pool := seedsTestPool(t)
+	const quiet, other = "udp://t1.invalid:80", "udp://t2.invalid:80"
+	answers := map[string]scrapeItem{}
+	want := map[string]*int32{}
+	for i, tc := range []struct {
+		best          string
+		age           string
+		answer, count int32 // -1: unknown
+	}{
+		{quiet, "2 days", -1, 50},
+		{quiet, "2 days", 3, 50},
+		{quiet, "2 days", 80, 80},
+		{quiet, "8 days", -1, -1},
+		{other, "2 days", -1, -1},
+		{other, "2 days", 3, 3},
+	} {
+		h := insertStaleSeededTorrent(t, pool, uint32(i+1), 50)
+		_, err := pool.Exec(ctx, `update torrent_tracker_seeds set best_tracker=$2,last_positive_at=now()-$3::text::interval where info_hash=$1`, h, tc.best, tc.age)
+		require.NoError(t, err)
+		if tc.answer >= 0 {
+			answers[string(h)] = scrapeItem{Seeders: tc.answer}
+		}
+		if tc.count >= 0 {
+			want[string(h)] = &tc.count
+		} else {
+			want[string(h)] = nil
+		}
+	}
+	r := seedRunnerWithSeededRow(t, pool, []string{quiet, other, "udp://t3.invalid:80"})
+	r.scraper.scrape = func(_ context.Context, trackerURL string, chunk []infohash.T) ([]scrapeItem, error) {
+		if trackerURL == quiet {
+			return nil, errors.New("no answer")
+		}
+		items := make([]scrapeItem, len(chunk))
+		for i, h := range chunk {
+			items[i] = answers[string(h[:])]
+		}
+		return items, nil
+	}
+	st, err := r.RunBatch(ctx, true)
+	require.NoError(t, err)
+	require.Equal(t, 2, st.SourcesCleared)
+	require.Equal(t, 2, st.SourcesUpserted)
+	for h, n := range want {
+		for _, table := range []string{"torrent_tracker_seeds", "torrent_contents"} {
+			var got *int32
+			require.NoError(t, pool.QueryRow(ctx, `select seeders from `+table+` where info_hash=$1`, []byte(h)).Scan(&got))
+			require.Equal(t, n, got, "%s %x", table, h)
+		}
+	}
+}
+
 func TestPostgresPerHashQuorumPreservesFailedChunkUnknowns(t *testing.T) {
 	ctx := context.Background()
 	pool := seedsTestPool(t)
