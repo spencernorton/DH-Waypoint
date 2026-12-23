@@ -18,6 +18,8 @@ package admission
 import (
 	"strings"
 	"time"
+
+	"github.com/spencernorton/DH-Waypoint/internal/originpins"
 )
 
 const (
@@ -93,6 +95,13 @@ type Config struct {
 	// SteamEnabled opts in to live Steam Store HTTP lookups for PC game catalog mapping.
 	SteamEnabled bool   `yaml:"steam_enabled"`
 	SteamBaseURL string `yaml:"steam_base_url"`
+
+	// OriginPinningEnabled opts in to cryptographic origin-pinning verification
+	// for game_pc admission (OFF by default; game_pc fails closed when false).
+	OriginPinningEnabled  bool                      `yaml:"origin_pinning_enabled"`
+	OriginPinPublicKeyHex string                    `yaml:"origin_pin_public_key_hex"`
+	OriginPinShortHold    time.Duration             `yaml:"origin_pin_short_hold"`
+	OriginPinsOrigins     []originpins.OriginConfig `yaml:"origin_pins_origins"`
 }
 
 func NewDefaultConfig() Config {
@@ -112,6 +121,8 @@ func NewDefaultConfig() Config {
 		SkipApplicationJSON:    true,
 		OpenLibraryEnabled:     false,
 		OpenLibraryBaseURL:     "",
+		OriginPinningEnabled:   false,
+		OriginPinShortHold:     originpins.DefaultShortHoldTTL,
 	}
 }
 

@@ -17,6 +17,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/database/filebundles"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
+	"github.com/spencernorton/DH-Waypoint/internal/originpins"
 	"github.com/spencernorton/DH-Waypoint/internal/processors"
 	"github.com/spencernorton/DH-Waypoint/internal/serving"
 	"gorm.io/gorm"
@@ -186,6 +187,25 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 		Content:         content,
 	}
 	tc.ReleaseAttributes = attrs.ReleaseAttributes
+	if rel.ApprovedFamily == processors.FamilyGamePC && rel.OriginPinID != nil {
+		if tc.ReleaseAttributes == nil {
+			tc.ReleaseAttributes = model.NewGameReleaseAttributes(tor.Name, parsers.GamePlatformPC, parsers.GamePlatformLabel(parsers.GamePlatformPC), "", "", "", false)
+		} else {
+			cp := *tc.ReleaseAttributes
+			tc.ReleaseAttributes = &cp
+		}
+		tc.ReleaseAttributes.GamePlatform = parsers.GamePlatformPC
+		tc.ReleaseAttributes.GamePlatformLabel = parsers.GamePlatformLabel(parsers.GamePlatformPC)
+		tc.ReleaseAttributes.DATVerified = false
+		tc.ReleaseAttributes.OriginID = strings.TrimSpace(rel.OriginID)
+		if !rel.OriginCheckedAt.IsZero() {
+			tc.ReleaseAttributes.OriginCheckedAt = rel.OriginCheckedAt.UTC().Format(time.RFC3339)
+		}
+		prov := originpins.FormatProvenanceLabel(rel.OriginID, rel.OriginCheckedAt)
+		if prov != "" {
+			tc.ReleaseAttributes.OriginProvenance = prov
+		}
+	}
 	if rel.ProcessorResult.Proposal != nil && rel.ProcessorResult.Proposal.Language != nil {
 		ea := rel.ProcessorResult.Proposal.Language.EnglishAudio
 		if ea == "dub" || ea == "sub" || ea == "none" {
@@ -323,7 +343,11 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 			case model.ContentTypeEbook:
 				approvedFamily = processors.FamilyBook
 			case model.ContentTypeGame:
-				approvedFamily = processors.FamilyGameROM
+				if rel.OriginPinID != nil {
+					approvedFamily = processors.FamilyGamePC
+				} else {
+					return errors.New("admission: refusing to commit game release without explicit approved_family")
+				}
 			default:
 				return fmt.Errorf("admission: unsupported commit content_type %q", content.Type)
 			}
@@ -342,12 +366,16 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 		var (
 			fullListDigest sql.NullString
 			scannerVersion sql.NullString
+			matchDigest    sql.NullString
 		)
 		if rel.FullFileSummary.FullFileListSHA256 != "" {
 			fullListDigest = sql.NullString{Valid: true, String: rel.FullFileSummary.FullFileListSHA256}
 		}
 		if rel.FullFileSummary.ScannerVersion != "" {
 			scannerVersion = sql.NullString{Valid: true, String: rel.FullFileSummary.ScannerVersion}
+		}
+		if strings.TrimSpace(rel.MatchDigest) != "" {
+			matchDigest = sql.NullString{Valid: true, String: strings.TrimSpace(rel.MatchDigest)}
 		}
 
 		var (
@@ -359,9 +387,9 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 			info_hash, processor_id, source_revision,
 			execution_generation, safety_generation, policy_generation, core_generation, mmgl_generation,
 			processor_identity, approved, reason, job_id, policy_contract,
-			approved_family, approved_content_type, audience, origin_pin_id,
+			approved_family, approved_content_type, audience, origin_pin_id, match_digest,
 			full_file_list_sha256, scanner_version
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, true, 'approved', ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, true, 'approved', ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(info_hash, processor_id) DO UPDATE SET
 			source_revision = EXCLUDED.source_revision,
 			execution_generation = EXCLUDED.execution_generation,
@@ -378,6 +406,7 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 			approved_content_type = EXCLUDED.approved_content_type,
 			audience = EXCLUDED.audience,
 			origin_pin_id = EXCLUDED.origin_pin_id,
+			match_digest = EXCLUDED.match_digest,
 			full_file_list_sha256 = EXCLUDED.full_file_list_sha256,
 			scanner_version = EXCLUDED.scanner_version,
 			evaluated_at = clock_timestamp()
@@ -397,6 +426,7 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 			string(content.Type),
 			string(audience),
 			rel.OriginPinID,
+			matchDigest,
 			fullListDigest,
 			scannerVersion,
 		).Row()

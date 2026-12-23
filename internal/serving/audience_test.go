@@ -95,7 +95,12 @@ func TestPolicyAudienceSQLAndFingerprintIsolation(t *testing.T) {
 	require.Contains(t, pNoProc.TorrentCondition("torrents").SQL, "serving_aud.audience = 'member_only'")
 	require.NotContains(t, pNoProc.BaseConditionForAudience("torrents", AudienceMemberOnly).SQL, "serving_aud.audience = 'member_only'")
 
-	// P0-2: SQL gate binds origin_pins to review.info_hash and hybrid info_hash_v2.
+	// P0-2 / Stage 7 P0-3: SQL gate joins torrents op_t and binds origin_pins to
+	// review.info_hash + hybrid info_hash_v2 (both exact hash and torrent-bound match_digest).
+	require.Contains(t, pubExpr.SQL, "JOIN torrents op_t ON op_t.info_hash = review.info_hash")
 	require.Contains(t, pubExpr.SQL, "op.info_hash_v1 = review.info_hash OR op.info_hash_v2 = review.info_hash")
-	require.Contains(t, pubExpr.SQL, "op_t.info_hash_v2 IS NOT NULL")
+	require.Contains(t, pubExpr.SQL, "op.info_hash_v2 = op_t.info_hash_v2")
+	require.Contains(t, pubExpr.SQL, "'bound-sha256:'")
+	require.Contains(t, pubExpr.SQL, "op.pieces_digest IS NOT NULL")
+	require.Contains(t, pubExpr.SQL, "jsonb_typeof(op.v2_file_roots) = 'object'")
 }

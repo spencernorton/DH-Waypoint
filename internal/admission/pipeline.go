@@ -19,6 +19,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/model"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
 	"github.com/spencernorton/DH-Waypoint/internal/negcache"
+	"github.com/spencernorton/DH-Waypoint/internal/originpins"
 	"github.com/spencernorton/DH-Waypoint/internal/processors"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo"
@@ -77,22 +78,32 @@ type ProcessorCaller interface {
 	ProcessBatch(ctx context.Context, target ProcessorTarget, jobs []v1.Job) ([]processors.BatchOutcome, error)
 }
 
+// OriginPinVerifier verifies game_pc candidates against signed origin_pins
+// snapshots and canonical poll runs before admission.
+type OriginPinVerifier interface {
+	Verify(ctx context.Context, validated metainfo.ValidatedInfo, torrentName string, seenAt time.Time) (originpins.VerifyResult, error)
+}
+
 // AdmittedRelease carries all verified metadata required for Stage 3 atomic PG commit.
 type AdmittedRelease struct {
-	Identity        protocol.InfoHash
-	Validated       metainfo.ValidatedInfo
-	Torrent         model.Torrent
-	Mapped          MappedResult
-	Target          ProcessorTarget
-	ProcessorResult v1.Result
-	Source          string
-	Seeders         *uint
-	Leechers        *uint
-	EnglishDub      bool
-	ApprovedFamily  string
-	Audience        serving.Audience
-	OriginPinID     *int64
-	FullFileSummary v1.FullFileSummary
+	Identity         protocol.InfoHash
+	Validated        metainfo.ValidatedInfo
+	Torrent          model.Torrent
+	Mapped           MappedResult
+	Target           ProcessorTarget
+	ProcessorResult  v1.Result
+	Source           string
+	Seeders          *uint
+	Leechers         *uint
+	EnglishDub       bool
+	ApprovedFamily   string
+	Audience         serving.Audience
+	OriginPinID      *int64
+	MatchDigest      string
+	OriginID         string
+	OriginCheckedAt  time.Time
+	OriginProvenance string
+	FullFileSummary  v1.FullFileSummary
 }
 
 // AdmitCommitter persists a single verified mapped release in one PG transaction.
@@ -129,6 +140,7 @@ type Pipeline struct {
 	curation            *curation.Store
 	negCache            *negcache.Store
 	processor           ProcessorCaller
+	originPins          OriginPinVerifier
 	mapper              CatalogMapper
 	committer           AdmitCommitter
 	seedQueuer          ImmediateSeedQueuer
@@ -157,6 +169,7 @@ type PipelineParams struct {
 	Curation            *curation.Store
 	NegCache            *negcache.Store
 	Processor           ProcessorCaller
+	OriginPinVerifier   OriginPinVerifier
 	Mapper              CatalogMapper
 	Committer           AdmitCommitter
 	SeedQueuer          ImmediateSeedQueuer
@@ -190,6 +203,7 @@ func NewPipeline(p PipelineParams) *Pipeline {
 		curation:            p.Curation,
 		negCache:            p.NegCache,
 		processor:           p.Processor,
+		originPins:          p.OriginPinVerifier,
 		mapper:              p.Mapper,
 		committer:           p.Committer,
 		seedQueuer:          p.SeedQueuer,
@@ -606,15 +620,70 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 				rejDetail = "curation_" + dec.Reason
 			}
 		}
+		var (
+			pinID            *int64
+			matchDigest      string
+			originID         string
+			originCheckedAt  time.Time
+			originProvenance string
+			overrideNegTTL   time.Duration
+		)
 		if rejReason == negcache.ReasonNone && approvedFamily == processors.FamilyGamePC {
-			// Origin-pinned PC games require a verified origin_pin_id before
-			// admission; fail closed cleanly at Stage 1 when no pin verifier is wired.
-			rejReason = negcache.ReasonScopeExcluded
-			rejDetail = "missing_origin_pin_verifier"
+			if !p.cfg.OriginPinningEnabled || p.originPins == nil {
+				// Origin-pinned PC games require an active verifier before
+				// admission; fail closed cleanly at Stage 1 when disabled or unwired.
+				rejReason = negcache.ReasonScopeExcluded
+				rejDetail = "missing_origin_pin_verifier"
+			} else {
+				verRes, verr := p.originPins.Verify(ctx, c.item.Validated, c.torrent.Name, time.Now().UTC())
+				if verr != nil {
+					p.metrics.ObserveStage("stage1", "defer", "origin_pin_verify_error")
+					p.enqueueRetry(c.item, 0)
+					outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: true, Stage: "stage1", Detail: verr.Error()}
+					continue
+				}
+				switch verRes.Disposition {
+				case originpins.DispositionMatched:
+					if verRes.Pin == nil || verRes.Pin.ID <= 0 {
+						rejReason = negcache.ReasonScopeExcluded
+						rejDetail = "origin_pin_missing_id"
+					} else {
+						idCopy := verRes.Pin.ID
+						pinID = &idCopy
+						matchDigest = verRes.MatchDigest
+						originID = verRes.OriginID
+						originCheckedAt = verRes.CheckedAt
+						originProvenance = verRes.ProvenanceLabel
+					}
+				case originpins.DispositionShortHold:
+					rejReason = negcache.ReasonScopeExcluded
+					rejDetail = "origin_pin_short_hold"
+					overrideNegTTL = verRes.HoldTTL
+					if overrideNegTTL < originpins.MinShortHoldTTL || overrideNegTTL > originpins.MaxShortHoldTTL {
+						overrideNegTTL = originpins.DefaultShortHoldTTL
+					}
+				case originpins.DispositionImpersonated:
+					rejReason = negcache.ReasonJunkMalware
+					rejDetail = "impersonated_origin"
+				case originpins.DispositionHybridMismatch:
+					rejReason = negcache.ReasonUnsafePayload
+					rejDetail = "origin_pin_hybrid_mismatch"
+				case originpins.DispositionQuarantinedOrRevoked:
+					rejReason = negcache.ReasonScopeExcluded
+					rejDetail = "origin_pin_revoked_or_quarantined"
+				default:
+					rejReason = negcache.ReasonScopeExcluded
+					rejDetail = "unverified_pc_game_origin"
+				}
+			}
 		}
 		if rejReason != negcache.ReasonNone {
 			p.metrics.ObserveStage("stage1", "drop", rejDetail)
-			p.negCache.Put(c.identity, rejReason, p.negCacheTTL(rejReason), time.Now())
+			ttl := p.negCacheTTL(rejReason)
+			if overrideNegTTL > 0 {
+				ttl = overrideNegTTL
+			}
+			p.negCache.Put(c.identity, rejReason, ttl, time.Now())
 			p.tap.Emit(TelemetryRecord{
 				Stage:       "stage1",
 				Outcome:     "drop",
@@ -757,19 +826,24 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 			audience = serving.AudienceMemberOnly
 		}
 		err := p.committer.CommitMapped(ctx, AdmittedRelease{
-			Identity:        c.identity,
-			Validated:       c.item.Validated,
-			Torrent:         commitTorrent,
-			Mapped:          mapped,
-			Target:          target,
-			ProcessorResult: res,
-			Source:          c.item.Source,
-			Seeders:         c.item.Seeders,
-			Leechers:        c.item.Leechers,
-			EnglishDub:      englishDub,
-			ApprovedFamily:  approvedFamily,
-			Audience:        audience,
-			FullFileSummary: c.s0.FullFileSummary,
+			Identity:         c.identity,
+			Validated:        c.item.Validated,
+			Torrent:          commitTorrent,
+			Mapped:           mapped,
+			Target:           target,
+			ProcessorResult:  res,
+			Source:           c.item.Source,
+			Seeders:          c.item.Seeders,
+			Leechers:         c.item.Leechers,
+			EnglishDub:       englishDub,
+			ApprovedFamily:   approvedFamily,
+			Audience:         audience,
+			OriginPinID:      pinID,
+			MatchDigest:      matchDigest,
+			OriginID:         originID,
+			OriginCheckedAt:  originCheckedAt,
+			OriginProvenance: originProvenance,
+			FullFileSummary:  c.s0.FullFileSummary,
 		})
 		p.metrics.ObserveLatency("stage3", time.Since(t3))
 		if err != nil {

@@ -473,12 +473,43 @@ func (p *Policy) reviewedFamilyGateSQL() string {
   OR (review.approved_family = 'game_rom' AND review.approved_content_type = 'game'%s)
   OR (review.approved_family = 'game_pc' AND review.approved_content_type = 'game'%s
       AND EXISTS (SELECT 1 FROM origin_pins op
+                  JOIN torrents op_t ON op_t.info_hash = review.info_hash
                   WHERE op.id = review.origin_pin_id
-                    AND (op.info_hash_v1 = review.info_hash OR op.info_hash_v2 = review.info_hash)
-                    AND NOT EXISTS (SELECT 1 FROM torrents op_t
-                                    WHERE op_t.info_hash = review.info_hash
-                                      AND op_t.info_hash_v2 IS NOT NULL
-                                      AND (op.info_hash_v2 IS NULL OR op.info_hash_v2 IS DISTINCT FROM op_t.info_hash_v2))
+                    AND (
+                        (
+                            (op.info_hash_v1 = review.info_hash OR op.info_hash_v2 = review.info_hash)
+                            AND (
+                                op_t.info_hash_v2 IS NULL
+                                OR (op.info_hash_v2 IS NOT NULL AND op.info_hash_v2 = op_t.info_hash_v2)
+                            )
+                        )
+                        OR (
+                            op.content_match_digest IS NOT NULL
+                            AND op.content_match_digest <> ''
+                            AND review.match_digest IS NOT NULL
+                            AND review.match_digest = (
+                                'bound-sha256:' || encode(
+                                    sha256(convert_to(
+                                        op.content_match_digest || ':' || encode(review.info_hash, 'hex') || ':' || encode(coalesce(op_t.info_hash_v2, ''::bytea), 'hex'),
+                                        'UTF8'
+                                    )),
+                                    'hex'
+                                )
+                            )
+                            AND (
+                                octet_length(review.info_hash) <> 20
+                                OR (op.pieces_digest IS NOT NULL AND op.pieces_digest <> '')
+                            )
+                            AND (
+                                op_t.info_hash_v2 IS NULL
+                                OR (
+                                    op.v2_file_roots IS NOT NULL
+                                    AND jsonb_typeof(op.v2_file_roots) = 'object'
+                                    AND op.v2_file_roots <> '{}'::jsonb
+                                )
+                            )
+                        )
+                    )
                     AND op.status = 'active'
                     AND op.origin_enabled IS TRUE
                     AND op.first_seen_utc <= CURRENT_TIMESTAMP - interval '%d hours'))
