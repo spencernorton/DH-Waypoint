@@ -12,11 +12,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/spencernorton/DH-Waypoint/internal/anime"
 	"github.com/spencernorton/DH-Waypoint/internal/animedb"
 	"github.com/spencernorton/DH-Waypoint/internal/classifier"
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/classification"
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/parsers"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
+	"github.com/spencernorton/DH-Waypoint/internal/titlenorm"
 	"github.com/spencernorton/DH-Waypoint/internal/tmdb"
 	v1 "github.com/spencernorton/DH-Waypoint/processorapi/v1"
 )
@@ -84,13 +86,16 @@ type inflightMapCall struct {
 }
 
 var (
-	procTrailingTechRe = regexp.MustCompile(`(?i)[\s._-]+(?:2160p|1080p|720p|480p|576p|4k|uhd|hdr10\+?|hdr|bluray|blu-ray|bdrip|brrip|web-?dl|web-?rip|hdtv|dvdrip|hdrip|remux|x264|x265|h\.?264|h\.?265|hevc|av1|aac|ac3|dts|ddp?5\.?1|atmos|dual|multi|dub|sub|eng|english|extended|unrated|repack|proper|complete)\b.*$`)
-	procTrailingYearRe = regexp.MustCompile(`[\s._(\[-]+((?:19|20)\d{2})[\s._)\]-]*$`)
-	procGenericTitleRe = regexp.MustCompile(`(?i)^(?:season\s*\d+|s\d{1,2}|complete|episodes?|videos?|movies?|disc\s*\d+|extras?|unknown|untitled|sample|new\s+folder)$`)
-	extIMDbRe          = regexp.MustCompile(`(?i)\b(tt\d{7,9})\b`)
-	extTMDBRe          = regexp.MustCompile(`(?i)(?:^|[\s._(\[{/-])tmdb[\s._:=\-]+(\d{1,8})\b`)
-	extTVDBRe          = regexp.MustCompile(`(?i)(?:^|[\s._(\[{/-])tvdb[\s._:=\-]+(\d{1,8})\b`)
-	extIDTagStripRe    = regexp.MustCompile(`(?i)[\(\[\{]\s*(?:(?:imdb|tmdb|tvdb)[\s._:=\-]*(?:tt)?\d{1,9}|tt\d{7,9})\s*[\)\]\}]|\b(?:imdb[\s._:=\-]+)?tt\d{7,9}\b|(?:^|[\s._/-])(?:tmdb|tvdb)[\s._:=\-]+\d{1,8}\b`)
+	procTrailingTechRe   = regexp.MustCompile(`(?i)[\s._-]+(?:2160p|1080p|720p|480p|576p|4k|uhd|hdr10\+?|hdr|bluray|blu-ray|bdrip|brrip|web-?dl|web-?rip|hdtv|dvdrip|hdrip|remux|x264|x265|h\.?264|h\.?265|hevc|av1|aac|ac3|dts|ddp?5\.?1|atmos|dual|multi|dub|sub|eng|english|extended|unrated|repack|proper|complete)\b.*$`)
+	procTrailingYearRe   = regexp.MustCompile(`[\s._(\[-]+((?:19|20)\d{2})[\s._)\]-]*$`)
+	procGenericTitleRe   = regexp.MustCompile(`(?i)^(?:season\s*\d+|s\d{1,2}|complete|episodes?|videos?|movies?|disc\s*\d+|extras?|unknown|untitled|sample|new\s+folder)$`)
+	extIMDbRe            = regexp.MustCompile(`(?i)\b(tt\d{7,9})\b`)
+	extTMDBRe            = regexp.MustCompile(`(?i)(?:^|[\s._(\[{/-])tmdb[\s._:=\-]+(\d{1,8})\b`)
+	extTVDBRe            = regexp.MustCompile(`(?i)(?:^|[\s._(\[{/-])tvdb[\s._:=\-]+(\d{1,8})\b`)
+	extIDTagStripRe      = regexp.MustCompile(`(?i)[\(\[\{]\s*(?:(?:imdb|tmdb|tvdb)[\s._:=\-]*(?:tt)?\d{1,9}|tt\d{7,9})\s*[\)\]\}]|\b(?:imdb[\s._:=\-]+)?tt\d{7,9}\b|(?:^|[\s._/-])(?:tmdb|tvdb)[\s._:=\-]+\d{1,8}\b`)
+	strongTVMarkerRe     = regexp.MustCompile(`(?i)(?:^|[\s._(\[{/\\-])(?:s\d{1,4}(?:e\d{1,4}(?:[e+-]\d{1,4})*|x\d{1,4})|e\d{2,4}(?:e\d{2,4})*|ep(?:s|isodes?)?[\s._-]*\d{1,4}|s?\d{1,2}x\d{2,3}|(?:complete|full|all|final)[\s._-]*seasons?|(?:complete|mini|limited|tv|web|anthology)[\s._-]*series|docuseries|(?:season|series|saison|staffel|stagione|temporada)[\s._-]*\d{1,3}|\d{1,2}(?:st|nd|rd|th)[\s._-]*season|cour[\s._-]*\d{1,2}|\d{1,3}[\s._-]*of[\s._-]*\d{1,3})(?:$|[\s._)\]}\[/(+&,\\-]|v\d|[a-d](?:$|[\s._)\]}\[/\\-]))`)
+	bareSeasonMarkerRe   = regexp.MustCompile(`(?i)(?:^|[\s._(\[{/\\-])s0*(\d{1,3})(?:$|[\s._)\]}\[/\\-])`)
+	crossTypeMoviePackRe = regexp.MustCompile(`(?i)(trilogy|d[iu]olog(?:y|ies)|quadrilogy|anthology|filmography|\bcollection\b|complete[\s._-]+(?:movies|films|collection)|\b\d+[- ._]?movies?\b)`)
 )
 
 // ExtractExternalIDs scans a torrent's name and primary (largest) video file
@@ -501,6 +506,7 @@ func (m *VideoCatalogMapper) Map(ctx context.Context, cand MapCandidate) (Mapped
 	}
 
 	var tie *classifier.AmbiguousTitleError
+	sawPrimaryTie := false
 	// Pass 1: Enhanced Go NoiseV2 extracted (BaseTitle, Year, Episodes).
 	if attrs.BaseTitle.Valid && strings.TrimSpace(attrs.BaseTitle.String) != "" {
 		if content, strategy, err := m.resolveCatalog(
@@ -513,7 +519,9 @@ func (m *VideoCatalogMapper) Map(ctx context.Context, cand MapCandidate) (Mapped
 			"go",
 		); err == nil {
 			return MappedResult{Content: content, Attributes: attrs, Strategy: strategy}, nil
-		} else if !errors.As(err, &tie) && !errors.Is(err, classification.ErrUnmatched) {
+		} else if errors.As(err, &tie) {
+			sawPrimaryTie = true
+		} else if !errors.Is(err, classification.ErrUnmatched) {
 			return MappedResult{}, err
 		}
 	}
@@ -547,8 +555,13 @@ func (m *VideoCatalogMapper) Map(ctx context.Context, cand MapCandidate) (Mapped
 					attrs.Date.Year = procYear
 				}
 				return MappedResult{Content: content, Attributes: attrs, Strategy: strategy}, nil
-			} else if !errors.Is(err, classification.ErrUnmatched) {
-				return MappedResult{}, err
+			} else {
+				var passTie *classifier.AmbiguousTitleError
+				if errors.As(err, &passTie) {
+					sawPrimaryTie = true
+				} else if !errors.Is(err, classification.ErrUnmatched) {
+					return MappedResult{}, err
+				}
 			}
 		}
 	}
@@ -567,12 +580,370 @@ func (m *VideoCatalogMapper) Map(ctx context.Context, cand MapCandidate) (Mapped
 		if err == nil {
 			attrs.BaseTitle, attrs.Date.Year, attrs.Episodes = model.NewNullString(r.Title), r.Year, r.Episodes
 			return MappedResult{Content: content, Attributes: attrs, Strategy: strategy}, nil
+		}
+		var passTie *classifier.AmbiguousTitleError
+		if errors.As(err, &passTie) {
+			sawPrimaryTie = true
 		} else if !errors.Is(err, classification.ErrUnmatched) {
 			return MappedResult{}, err
 		}
 	}
 
+	// Pass 4: weak-evidence cross-type AV fallback (movie <-> tv_show).
+	// Skip when primary-type search already saw an AmbiguousTitleError so an
+	// ambiguous primary-type title never attaches to the opposite AV type.
+	if !sawPrimaryTie {
+		if fallback, ferr := m.tryCrossTypeFallback(ctx, cand, attrs); ferr == nil {
+			return fallback, nil
+		} else if !errors.Is(ferr, classification.ErrUnmatched) {
+			return MappedResult{}, ferr
+		}
+	}
+
 	return MappedResult{}, classification.ErrUnmatched
+}
+
+func hasStrongTVMarkerText(s string) bool {
+	if strongTVMarkerRe.MatchString(s) {
+		return true
+	}
+	for _, m := range bareSeasonMarkerRe.FindAllStringSubmatch(s, -1) {
+		if len(m) > 1 {
+			if n, err := strconv.Atoi(m[1]); err == nil && n >= 0 && n <= 60 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isCrossTypeMoviePack(name string) bool {
+	if hasStrongTVMarkerText(name) {
+		return false
+	}
+	return crossTypeMoviePackRe.MatchString(name)
+}
+
+func hasNormalTVSeason(episodes model.Episodes) bool {
+	for season, eps := range episodes {
+		if season >= 1 && season < 1900 && len(eps) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// hasStrongTVStructure reports whether a torrent carries explicit structural
+// television markers (season/episode numbering, anime episode/batch markers,
+// air dates, series markers, truncated over-threshold packs, or multiple
+// substantial video files) that must prevent falling back to a movie.
+func hasStrongTVStructure(tor model.Torrent, attrs classification.ContentAttributes, res v1.Result) bool {
+	if tor.FilesStatus == model.FilesStatusOverThreshold {
+		return true
+	}
+	if len(attrs.Episodes) > 0 || len(parsers.EpisodesInWords(tor)) > 0 ||
+		!dailyAirDate(tor.Name).IsNil() || dailyDateToken.MatchString(strings.ReplaceAll(tor.Name, "_", " ")) {
+		return true
+	}
+	if sig := anime.Detect(tor.Name); sig.AbsoluteEpisode > 0 || sig.SeasonMarker || anime.IsBatch(tor.Name, sig) {
+		return true
+	}
+	if res.Proposal != nil && res.Proposal.Extraction != nil {
+		if res.Proposal.Extraction.Season != nil || len(res.Proposal.Extraction.Episodes) > 0 {
+			return true
+		}
+	}
+	if hasStrongTVMarkerText(tor.Name) {
+		return true
+	}
+	var largestVideo uint
+	var videoSizes []uint
+	for _, f := range tor.Files {
+		normPath := strings.ReplaceAll(f.Path, "\\", "/")
+		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(normPath)), ".")
+		if !stage0VideoExts[ext] {
+			continue
+		}
+		base := filepath.Base(normPath)
+		if hasStrongTVMarkerText(normPath) ||
+			dailyDateToken.MatchString(strings.ReplaceAll(normPath, "_", " ")) ||
+			len(parsers.EpisodesInWords(model.Torrent{Name: base})) > 0 {
+			return true
+		}
+		if fSig := anime.Detect(base); fSig.AbsoluteEpisode > 0 || fSig.SeasonMarker || anime.IsBatch(base, fSig) {
+			return true
+		}
+		videoSizes = append(videoSizes, f.Size)
+		if f.Size > largestVideo {
+			largestVideo = f.Size
+		}
+	}
+	substantialVideos := 0
+	for _, sz := range videoSizes {
+		if largestVideo == 0 || sz*4 >= largestVideo {
+			substantialVideos++
+		}
+	}
+	return substantialVideos >= 2
+}
+
+func exactCrossTypeTitleMatch(query string, c model.Content) bool {
+	qNorm := titlenorm.FamilyKey(query)
+	if qNorm == "" {
+		return false
+	}
+	if titlenorm.FamilyKey(c.Title) == qNorm {
+		return true
+	}
+	if c.OriginalTitle.Valid && titlenorm.FamilyKey(c.OriginalTitle.String) == qNorm {
+		return true
+	}
+	return false
+}
+
+func exactCrossTypeMatchValid(oppCT model.ContentType, query string, year model.Year, episodes model.Episodes, c model.Content) bool {
+	if !isSafeMappedContent(c) || c.Type != oppCT {
+		return false
+	}
+	if !exactCrossTypeTitleMatch(query, c) {
+		return false
+	}
+	if oppCT == model.ContentTypeMovie {
+		return !year.IsNil() && !c.ReleaseYear.IsNil() && c.ReleaseYear == year
+	}
+	// oppCT == model.ContentTypeTvShow:
+	// When a release year is known, require exact release year equality (never
+	// bypassing on an undated catalog stub), plus episode feasibility if present.
+	if !year.IsNil() {
+		if c.ReleaseYear.IsNil() || c.ReleaseYear != year {
+			return false
+		}
+		if len(episodes) > 0 {
+			if strictOK, _ := classifier.ContentEpisodeFeasibility(c, episodes); !strictOK {
+				return false
+			}
+		}
+		return true
+	}
+	// Yearless TV fallback requires explicit non-year-like structural episodes
+	// passing strict catalog episode feasibility.
+	if len(episodes) > 0 && hasNormalTVSeason(episodes) {
+		if strictOK, _ := classifier.ContentEpisodeFeasibility(c, episodes); strictOK {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *VideoCatalogMapper) tryCrossTypeFallback(
+	ctx context.Context,
+	cand MapCandidate,
+	primaryAttrs classification.ContentAttributes,
+) (MappedResult, error) {
+	if isCrossTypeMoviePack(cand.Torrent.Name) {
+		return MappedResult{}, classification.ErrUnmatched
+	}
+
+	var oppCT model.ContentType
+	switch cand.ContentType {
+	case model.ContentTypeTvShow:
+		if hasStrongTVStructure(cand.Torrent, primaryAttrs, cand.ProcessorResult) {
+			return MappedResult{}, classification.ErrUnmatched
+		}
+		oppCT = model.ContentTypeMovie
+	case model.ContentTypeMovie:
+		oppCT = model.ContentTypeTvShow
+	default:
+		return MappedResult{}, classification.ErrUnmatched
+	}
+
+	oppSeed := classification.Result{
+		ContentAttributes: classification.ContentAttributes{
+			ContentType: model.NewNullContentType(oppCT),
+		},
+	}
+	oppAttrs, _ := parsers.ParseVideoContentWithOptions(cand.Torrent, oppSeed, parsers.ParseOptions{NoiseV2: true})
+	oppAttrs.ContentType = model.NewNullContentType(oppCT)
+	if oppCT == model.ContentTypeMovie {
+		oppAttrs.Episodes = nil
+	} else {
+		// Only retain explicit structural TV episodes (SxxExx / NxN / processor
+		// season+episode); do NOT synthesize EpisodesInWords ("Part 1" / "Part 2")
+		// from a movie-classified release.
+		mergeProcessorEpisodes(&oppAttrs, oppCT, cand.ProcessorResult)
+	}
+
+	// Never lose an already-parsed release year across movie <-> tv_show fallback.
+	knownYear := oppAttrs.Date.Year
+	if knownYear.IsNil() {
+		knownYear = primaryAttrs.Date.Year
+	}
+	if !knownYear.IsNil() {
+		oppAttrs.Date.Year = knownYear
+	}
+
+	// Cross-type Pass 0: globally unique IMDb external ID only.
+	// Never cross-resolve type-scoped numeric TMDB or TVDB IDs across movie <-> tv_show.
+	if extRefs := ExtractExternalIDs(cand.Torrent, oppCT); len(extRefs) > 0 {
+		var matched *model.Content
+		var matchedStrategy string
+		conflicted := false
+		for _, ref := range extRefs {
+			if ref.Source != model.SourceImdb {
+				continue
+			}
+			content, strategy, err := m.resolveExternalID(ctx, ref, knownYear, oppAttrs.Episodes)
+			if err == nil {
+				if !knownYear.IsNil() {
+					if content.ReleaseYear.IsNil() {
+						continue
+					}
+					if oppCT == model.ContentTypeMovie && content.ReleaseYear != knownYear {
+						continue
+					}
+					if oppCT == model.ContentTypeTvShow && content.ReleaseYear > knownYear {
+						continue
+					}
+				}
+				if matched != nil && matched.Ref() != content.Ref() {
+					conflicted = true
+					break
+				}
+				cCopy := content
+				matched = &cCopy
+				matchedStrategy = strategy
+			} else if !errors.Is(err, classification.ErrUnmatched) {
+				return MappedResult{}, err
+			}
+		}
+		if matched != nil && !conflicted {
+			return MappedResult{Content: *matched, Attributes: oppAttrs, Strategy: "cross_type_" + matchedStrategy}, nil
+		}
+	}
+
+	tryReading := func(r parsers.Reading, passPrefix string) (MappedResult, error) {
+		if strings.TrimSpace(r.Title) == "" {
+			return MappedResult{}, classification.ErrUnmatched
+		}
+		if r.Year.IsNil() && !knownYear.IsNil() {
+			r.Year = knownYear
+		}
+		if oppCT == model.ContentTypeMovie && r.Year.IsNil() {
+			return MappedResult{}, classification.ErrUnmatched
+		}
+		if oppCT == model.ContentTypeTvShow && r.Year.IsNil() && !hasNormalTVSeason(r.Episodes) {
+			return MappedResult{}, classification.ErrUnmatched
+		}
+		content, strategy, err := m.resolveCatalogStrictExact(ctx, oppCT, r, cand.Torrent.Name, cand.EnglishConfirmed, passPrefix)
+		if err != nil {
+			return MappedResult{}, err
+		}
+		oppAttrs.BaseTitle = model.NewNullString(r.Title)
+		oppAttrs.Date.Year = r.Year
+		if oppCT == model.ContentTypeTvShow {
+			oppAttrs.Episodes = r.Episodes
+		} else {
+			oppAttrs.Episodes = nil
+		}
+		oppAttrs.ContentType = model.NewNullContentType(content.Type)
+		return MappedResult{Content: content, Attributes: oppAttrs, Strategy: strategy}, nil
+	}
+
+	// Cross-type Pass 1: Go NoiseV2 parsed reading for opposite AV type.
+	if oppAttrs.BaseTitle.Valid && strings.TrimSpace(oppAttrs.BaseTitle.String) != "" {
+		res, err := tryReading(
+			parsers.Reading{Title: oppAttrs.BaseTitle.String, Year: knownYear, Episodes: oppAttrs.Episodes},
+			"cross_type_go",
+		)
+		if err == nil || !errors.Is(err, classification.ErrUnmatched) {
+			return res, err
+		}
+	}
+
+	// Cross-type Pass 2: Processor extracted title, pinned strictly to the
+	// torrent's grounded release year (never letting an ungrounded processor
+	// year fabricate a cross-type movie match or override a known release year).
+	if cand.ProcessorResult.Proposal != nil && cand.ProcessorResult.Proposal.Extraction != nil {
+		ext := cand.ProcessorResult.Proposal.Extraction
+		cleanedTitle, _ := CleanProcessorExtractedTitle(ext.Title)
+		if cleanedTitle != "" &&
+			(!oppAttrs.BaseTitle.Valid || !strings.EqualFold(cleanedTitle, oppAttrs.BaseTitle.String)) &&
+			(!knownYear.IsNil() || (oppCT == model.ContentTypeTvShow && hasNormalTVSeason(oppAttrs.Episodes))) {
+			res, err := tryReading(
+				parsers.Reading{Title: cleanedTitle, Year: knownYear, Episodes: oppAttrs.Episodes},
+				"cross_type_proc",
+			)
+			if err == nil || !errors.Is(err, classification.ErrUnmatched) {
+				return res, err
+			}
+		}
+	}
+
+	return MappedResult{}, classification.ErrUnmatched
+}
+
+// resolveCatalogStrictExact requires an unambiguous exact-title, exact-year
+// (or strictly episode-feasible TV) catalog hit with zero popularity-tie
+// fallback (`tie.Likely` is never accepted).
+func (m *VideoCatalogMapper) resolveCatalogStrictExact(
+	ctx context.Context,
+	ct model.ContentType,
+	reading parsers.Reading,
+	rawTorrentName string,
+	preferEnglish bool,
+	passPrefix string,
+) (model.Content, string, error) {
+	query, year, episodes := reading.Title, reading.Year, reading.Episodes
+	if m.AnimeResolver != nil {
+		if alias, ok := m.AnimeResolver.Lookup(query, "", rawTorrentName); ok && alias.Adult {
+			return model.Content{}, "", classification.ErrUnmatched
+		}
+	}
+
+	titleKey := strings.ToLower(strings.TrimSpace(query))
+	epKey := episodesCacheKey(episodes)
+	cacheKey := fmt.Sprintf("strict|%s|%s|%d|%v|%s|%v|%s", ct, titleKey, year, preferEnglish, epKey, m.AllowLiveTMDB, reading.Country)
+	c, suffix, err := m.lookupCached(ctx, cacheKey, func(callCtx context.Context) (model.Content, string, error) {
+		callCtx = classifier.WithSearchExactTitle(callCtx)
+		callCtx = classifier.WithSearchCountry(callCtx, reading.Country)
+		var tie *classifier.AmbiguousTitleError
+		if m.Local != nil && reading.Country == "" {
+			sctx := classifier.WithSearchEpisodes(callCtx, episodes)
+			sctx = classifier.WithSearchPreferEnglish(sctx, preferEnglish)
+			sctx = classifier.WithSearchAbstainAmbiguousNoYear(sctx, true)
+			c, err := m.Local.ContentBySearch(sctx, ct, query, year)
+			if err == nil && exactCrossTypeMatchValid(ct, query, year, episodes, c) {
+				return c, "_local", nil
+			}
+			if err != nil && !errors.Is(err, classification.ErrUnmatched) {
+				return model.Content{}, "", err
+			}
+			errors.As(err, &tie)
+		}
+		if m.AllowLiveTMDB && m.TMDB != nil {
+			c, err := classifier.LookupTMDBBySearch(callCtx, m.TMDB, ct, query, year, episodes, preferEnglish, true, tie)
+			if err == nil && exactCrossTypeMatchValid(ct, query, year, episodes, c) {
+				return c, "_tmdb", nil
+			}
+			if err != nil && !errors.Is(err, classification.ErrUnmatched) {
+				return model.Content{}, "", err
+			}
+		}
+		// Never accept tie.Likely on cross-type fallback.
+		return model.Content{}, "", classification.ErrUnmatched
+	})
+	if err != nil {
+		return model.Content{}, "", err
+	}
+	if !exactCrossTypeMatchValid(ct, query, year, episodes, c) {
+		return model.Content{}, "", classification.ErrUnmatched
+	}
+	if m.AnimeResolver != nil {
+		if alias, ok := m.AnimeResolver.Lookup(c.Title, c.OriginalTitle.String, ""); ok && alias.Adult {
+			return model.Content{}, "", classification.ErrUnmatched
+		}
+	}
+	return c, passPrefix + suffix, nil
 }
 
 func (m *VideoCatalogMapper) resolveExternalID(
@@ -620,6 +991,11 @@ func (m *VideoCatalogMapper) resolveExternalID(
 	}
 	if !reconcileExternalMatch(c, ref.Type, year, episodes) {
 		return model.Content{}, "", classification.ErrUnmatched
+	}
+	if m.AnimeResolver != nil {
+		if alias, ok := m.AnimeResolver.Lookup(c.Title, c.OriginalTitle.String, ""); ok && alias.Adult {
+			return model.Content{}, "", classification.ErrUnmatched
+		}
 	}
 	return c, strategy, nil
 }
@@ -713,14 +1089,17 @@ func (m *VideoCatalogMapper) resolveCatalog(
 				return model.Content{}, "", err
 			}
 		}
-		if tie != nil && tie.Likely != nil && isSafeMappedContent(*tie.Likely) {
+		if tie != nil && tie.Likely != nil && tie.Likely.Type == ct && isSafeMappedContent(*tie.Likely) {
 			return *tie.Likely, "_local", nil
+		}
+		if tie != nil {
+			return model.Content{}, "", tie
 		}
 
 		return model.Content{}, "", classification.ErrUnmatched
 	})
 	// Not cached: other releases of the episode may not give its title.
-	if tie := (*classifier.AmbiguousTitleError)(nil); !guess && errors.As(err, &tie) {
+	if tie := (*classifier.AmbiguousTitleError)(nil); !guess && m.AllowLiveTMDB && m.TMDB != nil && errors.As(err, &tie) {
 		settleCtx, cancel := context.WithTimeout(ctx, mapSingleflightTimeout)
 		defer cancel()
 		settled, settleErr := tie.SettleByEpisode(settleCtx, m.TMDB, episodes, rawTorrentName)

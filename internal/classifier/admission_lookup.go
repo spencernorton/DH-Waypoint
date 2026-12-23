@@ -150,8 +150,11 @@ func LookupTMDBBySearch(
 	if tv {
 		return q.matchSeries(ctx, client, episodes, ranked, scores, abstainAmbiguousNoYear)
 	}
-	if !scores[0].stands(ct, title, q.exactOnly) || abstainAmbiguousNoYear && ambiguousTop(ct, scores, q.yearKnown()) {
+	if !scores[0].stands(ct, title, q.exactOnly) {
 		return model.Content{}, classification.ErrUnmatched
+	}
+	if abstainAmbiguousNoYear && ambiguousTop(ct, scores, q.yearKnown()) {
+		return model.Content{}, &AmbiguousTitleError{}
 	}
 	content, err := tmdbContentByID(ctx, client, false, ranked[0].id)
 	if ranked[0].stored != nil && errors.Is(err, classification.ErrUnmatched) && (scores[0].levDist == 0 || q.yearKnown() && scores[0].penalty == 0) {
@@ -216,7 +219,7 @@ func (q tmdbTitleQuery) matchSeries(ctx context.Context, client tmdb.Client, epi
 			continue
 		}
 		if probes++; probes > maxTieProbes {
-			return model.Content{}, classification.ErrUnmatched
+			return model.Content{}, &AmbiguousTitleError{}
 		}
 		content, details, err := tmdbSeriesByID(ctx, client, candidate.id)
 		if errors.Is(err, classification.ErrUnmatched) {

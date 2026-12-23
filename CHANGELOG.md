@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fall back to a strict opposite-type audio-video catalog lookup (`movie <-> tv_show`) when primary Stage 2 mapping finds no match without an ambiguous primary-type tie and no structural markers lock the original type, reconciling globally unique IMDb IDs or exact-title/exact-year and strictly episode-feasible TV matches while blocking multi-film packs, type-scoped TMDB/TVDB cross-namespace lookups, and popularity-tie guesses.
+
 ## 7.4.3 — 2026-12-23
 
 - Store the HDR, audio and encoder details advertised in a release name again. Since 7.0.0, releases admitted with `ADMISSION_MODE=mapped_only` were saved without them, so GraphQL and Torznab could not show them.
