@@ -20,6 +20,7 @@ func NewWithReview(lazyClient lazy.Lazy[torznab.Client], config torznab.Config, 
 		metrics:         metrics,
 		reviewRequired:  review.RequiredProcessor != "",
 		audioRequired:   review.RequireEnglishMainAudio,
+		audioContract:   review.AudioContract(),
 		payloadRequired: review.RequiredPayloadVerifierArtifactDigest != "",
 	}
 }
@@ -30,6 +31,7 @@ type builder struct {
 	metrics         *Metrics
 	reviewRequired  bool
 	audioRequired   bool
+	audioContract   string
 	payloadRequired bool
 }
 
@@ -54,7 +56,7 @@ func (b builder) Apply(e *gin.Engine) error {
 			c.Header("Cache-Control", "no-store")
 		}
 		if b.audioRequired {
-			c.Header("X-Publication-Audio", serving.PublicationAudioContract)
+			c.Header("X-Publication-Audio", b.audioContract)
 		}
 		if b.payloadRequired {
 			c.Header("X-Publication-Payload", serving.PayloadEvidenceContract)

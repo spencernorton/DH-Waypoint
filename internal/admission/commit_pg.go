@@ -50,6 +50,7 @@ type PGCommitter struct {
 	requireEnglishAudio    bool
 	requireBookEnglishText bool
 	skipAppJSON            bool
+	admitTrackLikely       bool
 }
 
 func NewPGCommitter(
@@ -64,6 +65,13 @@ func NewPGCommitter(
 		requireEnglishAudio: requireEnglishAudio,
 		skipAppJSON:         skipAppJSON,
 	}
+}
+
+// WithEnglishTrackLikely accepts the inferred english_track_likely release audio
+// state next to english_main and english_dub.
+func (c *PGCommitter) WithEnglishTrackLikely(on bool) *PGCommitter {
+	c.admitTrackLikely = on
+	return c
 }
 
 // WithRequireBookEnglishText enables fail-closed Stage 3 rollback for book
@@ -439,7 +447,7 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 
 		if c.requireEnglishAudio && approvedFamily == processors.FamilyVideo {
 			ra := releaseAudio.String
-			if ra != "english_main" && ra != "english_dub" {
+			if ra != "english_main" && ra != "english_dub" && !(c.admitTrackLikely && ra == "english_track_likely") {
 				// Roll back the entire transaction so unsearchable rows never land in PG!
 				return &ReleaseAudioRejectedError{
 					Verdict:       ra,

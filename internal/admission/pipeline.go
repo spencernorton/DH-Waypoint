@@ -134,21 +134,24 @@ type ImmediateSeedQueuer interface {
 type Pipeline struct {
 	cfg                 Config
 	requireEnglishAudio bool
-	csam                csamblocklist.Manager
-	banning             banning.Checker
-	namePolicy          *namepolicy.Policy
-	curation            *curation.Store
-	negCache            *negcache.Store
-	processor           ProcessorCaller
-	originPins          OriginPinVerifier
-	mapper              CatalogMapper
-	committer           AdmitCommitter
-	seedQueuer          ImmediateSeedQueuer
-	tap                 *TelemetryTap
-	metrics             *Metrics
-	logger              *zap.SugaredLogger
-	savePieces          bool
-	saveFilesThreshold  uint
+	// admitEnglishTrackLikely lets a model-foreign or unknown candidate through
+	// stage 1 so the catalogue can say whether the work is English-original.
+	admitEnglishTrackLikely bool
+	csam                    csamblocklist.Manager
+	banning                 banning.Checker
+	namePolicy              *namepolicy.Policy
+	curation                *curation.Store
+	negCache                *negcache.Store
+	processor               ProcessorCaller
+	originPins              OriginPinVerifier
+	mapper                  CatalogMapper
+	committer               AdmitCommitter
+	seedQueuer              ImmediateSeedQueuer
+	tap                     *TelemetryTap
+	metrics                 *Metrics
+	logger                  *zap.SugaredLogger
+	savePieces              bool
+	saveFilesThreshold      uint
 
 	inCh                chan IngestItem
 	retryMu             sync.Mutex
@@ -161,22 +164,23 @@ type Pipeline struct {
 }
 
 type PipelineParams struct {
-	Config              Config
-	RequireEnglishAudio bool
-	CsamBlocklist       csamblocklist.Manager
-	BanningChecker      banning.Checker
-	NamePolicy          *namepolicy.Policy
-	Curation            *curation.Store
-	NegCache            *negcache.Store
-	Processor           ProcessorCaller
-	OriginPinVerifier   OriginPinVerifier
-	Mapper              CatalogMapper
-	Committer           AdmitCommitter
-	SeedQueuer          ImmediateSeedQueuer
-	Metrics             *Metrics
-	Logger              *zap.SugaredLogger
-	SavePieces          bool
-	SaveFilesThreshold  uint
+	Config                  Config
+	RequireEnglishAudio     bool
+	AdmitEnglishTrackLikely bool
+	CsamBlocklist           csamblocklist.Manager
+	BanningChecker          banning.Checker
+	NamePolicy              *namepolicy.Policy
+	Curation                *curation.Store
+	NegCache                *negcache.Store
+	Processor               ProcessorCaller
+	OriginPinVerifier       OriginPinVerifier
+	Mapper                  CatalogMapper
+	Committer               AdmitCommitter
+	SeedQueuer              ImmediateSeedQueuer
+	Metrics                 *Metrics
+	Logger                  *zap.SugaredLogger
+	SavePieces              bool
+	SaveFilesThreshold      uint
 }
 
 func NewPipeline(p PipelineParams) *Pipeline {
@@ -195,25 +199,26 @@ func NewPipeline(p PipelineParams) *Pipeline {
 		saveFilesThreshold = 256
 	}
 	return &Pipeline{
-		cfg:                 p.Config,
-		requireEnglishAudio: p.RequireEnglishAudio,
-		csam:                p.CsamBlocklist,
-		banning:             p.BanningChecker,
-		namePolicy:          p.NamePolicy,
-		curation:            p.Curation,
-		negCache:            p.NegCache,
-		processor:           p.Processor,
-		originPins:          p.OriginPinVerifier,
-		mapper:              p.Mapper,
-		committer:           p.Committer,
-		seedQueuer:          p.SeedQueuer,
-		tap:                 NewTelemetryTap(p.Config.TelemetrySinkDir, p.Config.TelemetryMaxBytes, p.Metrics),
-		metrics:             p.Metrics,
-		logger:              log,
-		savePieces:          p.SavePieces,
-		saveFilesThreshold:  saveFilesThreshold,
-		inCh:                make(chan IngestItem, qCap),
-		stopCh:              make(chan struct{}),
+		cfg:                     p.Config,
+		requireEnglishAudio:     p.RequireEnglishAudio,
+		admitEnglishTrackLikely: p.AdmitEnglishTrackLikely,
+		csam:                    p.CsamBlocklist,
+		banning:                 p.BanningChecker,
+		namePolicy:              p.NamePolicy,
+		curation:                p.Curation,
+		negCache:                p.NegCache,
+		processor:               p.Processor,
+		originPins:              p.OriginPinVerifier,
+		mapper:                  p.Mapper,
+		committer:               p.Committer,
+		seedQueuer:              p.SeedQueuer,
+		tap:                     NewTelemetryTap(p.Config.TelemetrySinkDir, p.Config.TelemetryMaxBytes, p.Metrics),
+		metrics:                 p.Metrics,
+		logger:                  log,
+		savePieces:              p.SavePieces,
+		saveFilesThreshold:      saveFilesThreshold,
+		inCh:                    make(chan IngestItem, qCap),
+		stopCh:                  make(chan struct{}),
 	}
 }
 
@@ -611,7 +616,11 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 			p.cfg.EffectiveAllowedContentTypes(),
 			c.s0.MatchedFamilies,
 			p.requireEnglishAudio,
+			p.admitEnglishTrackLikely,
 		)
+		// Passed stage 1 without a confirmed English main track: only the track-likely path does that
+		// for video while English audio is required. The catalogue must now show an English-original work.
+		trackLikely := isTrackLikelyPass(p.requireEnglishAudio, approvedFamily, engConfirmed, rejReason)
 		adultP := curation.ParseAdultPFromTrace(res.Trace)
 		curPolicy := p.activeCuration()
 		if rejReason == negcache.ReasonNone && curPolicy != nil {
@@ -698,7 +707,11 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 			outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage1", Reason: rejReason, Detail: rejDetail}
 			continue
 		}
-		p.metrics.ObserveStage("stage1", "pass", string(ct))
+		if trackLikely {
+			p.metrics.ObserveStage("stage1", "pass", "track_likely_"+string(ct))
+		} else {
+			p.metrics.ObserveStage("stage1", "pass", string(ct))
+		}
 
 		// Admitted game releases persist full compressed file bundles up to
 		// GameSaveFilesThreshold so later re-reviews never suffer truncation.
@@ -767,6 +780,35 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 			p.metrics.ObserveStage("stage2", "drop", "empty_content_id")
 			p.negCache.Put(c.identity, negcache.ReasonUnmapped, 0, time.Now())
 			outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage2", Reason: negcache.ReasonUnmapped, Detail: "empty_content_id"}
+			continue
+		}
+
+		// Stage 2b: a candidate that skipped the English-main check must map to an
+		// English-original work. The commit's SQL rule makes the final call; this
+		// drops the rest before they are written and rolled back.
+		// A match to the other content type (the weak-evidence fallback) is not enough here either:
+		// the model's own category and the catalogue disagree, and the release is already model-foreign.
+		if trackLikely && (mapped.Content.Type != ct || !mappedOriginalIsEnglish(mapped)) {
+			detail := "track_likely_original_language"
+			if mapped.Content.Type != ct {
+				detail = "track_likely_cross_type"
+			}
+			p.metrics.ObserveStage("stage2", "drop", detail)
+			p.negCache.Put(c.identity, negcache.ReasonNonEnglish, p.negCacheTTL(negcache.ReasonNonEnglish), time.Now())
+			p.tap.Emit(TelemetryRecord{
+				Stage:        "stage2",
+				Outcome:      "drop",
+				Reason:       detail,
+				InfoHash:     c.identity.String(),
+				Name:         c.torrent.Name,
+				Size:         c.s0.TotalSize,
+				FilesCount:   c.s0.FilesCount,
+				PrimaryExt:   c.s0.PrimaryExt,
+				ContentType:  string(mapped.Content.Type),
+				MappedSource: mapped.Content.Source,
+				MappedID:     mapped.Content.ID,
+			})
+			outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage2", Reason: negcache.ReasonNonEnglish, Detail: detail}
 			continue
 		}
 
@@ -870,7 +912,11 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 			continue
 		}
 
-		p.metrics.ObserveStage("stage3", "admit", mapped.Strategy)
+		if trackLikely {
+			p.metrics.ObserveStage("stage3", "admit_track_likely", mapped.Strategy)
+		} else {
+			p.metrics.ObserveStage("stage3", "admit", mapped.Strategy)
+		}
 		if p.seedQueuer != nil {
 			if raw := c.identity.Bytes(); len(raw) == 20 {
 				p.seedQueuer.EnqueueImmediate(raw)
@@ -914,7 +960,7 @@ func classifyStage3AudioVerdict(err *ReleaseAudioRejectedError) string {
 		return "over_threshold"
 	}
 	switch err.Verdict {
-	case "conflict", "unknown", "unknown_dub", "unknown_pack_audio", "foreign", "missing_receipt", "unresolved_media_type":
+	case "conflict", "unknown", "unknown_dub", "unknown_pack_audio", "foreign", "missing_receipt", "unresolved_media_type", "english_track_likely":
 		return err.Verdict
 	default:
 		return "other"
@@ -929,12 +975,19 @@ func (p *Pipeline) requiresFullFileSummary(s0 Stage0Result) bool {
 		slices.Contains(s0.MatchedFamilies, processors.FamilyGamePC)
 }
 
-func evaluateStage1Decision(res v1.Result, requireEnglishAudio bool) (model.ContentType, bool, negcache.Reason, string) {
+// isTrackLikelyPass reports a video candidate that passed stage 1 without a confirmed English
+// main track. Book and game families never carry an English-audio claim, so they never count.
+func isTrackLikelyPass(requireEnglishAudio bool, family string, engConfirmed bool, reason negcache.Reason) bool {
+	return requireEnglishAudio && family == processors.FamilyVideo && !engConfirmed && reason == negcache.ReasonNone
+}
+
+func evaluateStage1Decision(res v1.Result, requireEnglishAudio, admitEnglishTrackLikely bool) (model.ContentType, bool, negcache.Reason, string) {
 	ct, _, eng, reason, detail := evaluateStage1DecisionForPolicy(
 		res,
 		[]string{string(model.ContentTypeMovie), string(model.ContentTypeTvShow)},
 		[]string{processors.FamilyVideo},
 		requireEnglishAudio,
+		admitEnglishTrackLikely,
 	)
 	return ct, eng, reason, detail
 }
@@ -944,6 +997,7 @@ func evaluateStage1DecisionForPolicy(
 	allowedContentTypes []string,
 	matchedFamilies []string,
 	requireEnglishAudio bool,
+	admitEnglishTrackLikely bool,
 ) (model.ContentType, string, bool, negcache.Reason, string) {
 	if res.Outcome == v1.Excluded {
 		reasonStr := ""
@@ -1020,11 +1074,46 @@ func evaluateStage1DecisionForPolicy(
 	if approvedFamily == processors.FamilyVideo {
 		engConfirmed := isEnglishAudioConfirmed(res)
 		if requireEnglishAudio && !engConfirmed {
+			if admitEnglishTrackLikely && modelDeclinedEnglish(res, ct) {
+				return ct, approvedFamily, false, negcache.ReasonNone, ""
+			}
 			return ct, approvedFamily, false, negcache.ReasonNonEnglish, "non_english_audio"
 		}
 		return ct, approvedFamily, engConfirmed, negcache.ReasonNone, ""
 	}
 	return ct, approvedFamily, false, negcache.ReasonNone, ""
+}
+
+// modelDeclinedEnglish mirrors the receipt conditions of the SQL rule
+// publication_english_track_likely_v1: a completed movie or TV receipt that is not
+// anime, where the model said foreign or unknown. Anything else (a missing field,
+// "none", "english") is not a candidate. The SQL rule at commit decides.
+func modelDeclinedEnglish(res v1.Result, ct model.ContentType) bool {
+	// SQL requires proposal.language.audio to be a JSON array (a nil slice marshals to null).
+	if res.Proposal == nil || res.Proposal.Language == nil || res.Proposal.Language.Audio == nil {
+		return false
+	}
+	if len(res.Trace) == 0 || (ct != model.ContentTypeMovie && ct != model.ContentTypeTvShow) {
+		return false
+	}
+	var tr struct {
+		AudioLanguage string `json:"audio_language"`
+		Anime         *bool  `json:"anime"`
+		NeuralHeads   struct {
+			Category string `json:"category"`
+		} `json:"neural_heads"`
+	}
+	if json.Unmarshal(res.Trace, &tr) != nil || tr.Anime == nil || *tr.Anime {
+		return false
+	}
+	if tr.NeuralHeads.Category != "movie" && tr.NeuralHeads.Category != "tv_show" {
+		return false
+	}
+	return tr.AudioLanguage == "foreign" || tr.AudioLanguage == "unknown"
+}
+
+func mappedOriginalIsEnglish(mapped MappedResult) bool {
+	return mapped.Content.OriginalLanguage.Valid && mapped.Content.OriginalLanguage.Language.ID() == "en"
 }
 
 func isEnglishAudioConfirmed(res v1.Result) bool {

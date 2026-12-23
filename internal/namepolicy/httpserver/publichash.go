@@ -25,7 +25,7 @@ func NewPublicHash(s lazy.Lazy[search.ServingSearch], policy *namepolicy.Policy)
 }
 
 func NewPublicHashWithReview(s lazy.Lazy[search.ServingSearch], policy *namepolicy.Policy, review serving.Config) httpserver.Option {
-	return publicHashBuilder{search: s, policy: policy, reviewRequired: review.RequiredProcessor != "", audioRequired: review.RequireEnglishMainAudio, payloadRequired: review.RequiredPayloadVerifierArtifactDigest != ""}
+	return publicHashBuilder{search: s, policy: policy, reviewRequired: review.RequiredProcessor != "", audioRequired: review.RequireEnglishMainAudio, audioContract: review.AudioContract(), payloadRequired: review.RequiredPayloadVerifierArtifactDigest != ""}
 }
 
 type publicHashBuilder struct {
@@ -33,6 +33,7 @@ type publicHashBuilder struct {
 	policy          *namepolicy.Policy
 	reviewRequired  bool
 	audioRequired   bool
+	audioContract   string
 	payloadRequired bool
 }
 
@@ -115,7 +116,7 @@ func (b publicHashBuilder) check(c *gin.Context) {
 		c.Header("X-Publication-Review", serving.PublicationReviewContract)
 	}
 	if b.audioRequired {
-		c.Header("X-Publication-Audio", serving.PublicationAudioContract)
+		c.Header("X-Publication-Audio", b.audioContract)
 	}
 	if b.payloadRequired {
 		c.Header("X-Publication-Payload", serving.PayloadEvidenceContract)

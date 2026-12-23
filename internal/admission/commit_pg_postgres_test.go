@@ -357,4 +357,73 @@ func TestPGCommitterDirectAudioGUCAndRollbackPostgres(t *testing.T) {
 	var badTorCount int64
 	require.NoError(t, gdb.Raw(`SELECT count(*) FROM torrents WHERE info_hash=?`, badHash.Bytes()).Scan(&badTorCount).Error)
 	require.Zero(t, badTorCount, "audio-rejected release must roll back cleanly leaving zero rows in torrents")
+
+	t.Run("english_track_likely commits only when admission allows it and is served only on request", func(t *testing.T) {
+		commitTrackLikely := func(c *PGCommitter, seed uint64, jobDigit string, original string) (error, []byte) {
+			meta := makeValidatedTorrent(seed, "Synthetic.Harbor.2026.1080p.WEB-DL.x264-GRP.mkv", false, nil, 900_000_000)
+			torrent := model.TorrentFromMetadata(meta, "dht", false, 256)
+			result := goodRes
+			result.JobID = strings.Repeat(jobDigit, 64)
+			proposal := *goodRes.Proposal
+			proposal.Language = &v1.LanguageClaim{Audio: []string{"und"}, Evidence: "metadata_claim"}
+			result.Proposal = &proposal
+			result.Trace = json.RawMessage(`{"audio_language":"foreign","anime":false,"neural_heads":{"category":"movie"}}`)
+			content := model.Content{Type: model.ContentTypeMovie, Source: "tmdb", ID: "81" + jobDigit, Title: "Synthetic Harbor " + jobDigit, ReleaseYear: 2026,
+				OriginalLanguage: model.ParseLanguage(original)}
+			err := c.CommitMapped(ctx, AdmittedRelease{
+				Identity: meta.Identities.Canonical(), Validated: meta, Torrent: torrent,
+				Mapped: MappedResult{Content: content, Attributes: classification.ContentAttributes{
+					ContentType: model.NewNullContentType(model.ContentTypeMovie), Date: model.Date{Year: 2026}}, Strategy: "go_local"},
+				Target: target, ProcessorResult: result, Source: "dht",
+			})
+			return err, meta.Identities.Canonical().Bytes()
+		}
+		verdict := func(err error) string {
+			t.Helper()
+			require.ErrorIs(t, err, ErrReleaseAudioRejected)
+			var rejected *ReleaseAudioRejectedError
+			require.ErrorAs(t, err, &rejected)
+			return rejected.Verdict
+		}
+		stored := func(h []byte) int64 {
+			var n int64
+			require.NoError(t, gdb.Raw(`SELECT count(*) FROM torrents WHERE info_hash=?`, h).Scan(&n).Error)
+			return n
+		}
+		on := NewPGCommitter(lazy.New(func() (*dao.Query, error) { return q, nil }), waker, true, true).WithEnglishTrackLikely(true)
+
+		// Admission setting off: the whole transaction rolls back, as for any other state.
+		err, h := commitTrackLikely(committer, 710, "7", "en")
+		require.Equal(t, "english_track_likely", verdict(err))
+		require.Zero(t, stored(h))
+
+		// A non-English original work stays foreign even with admission on.
+		err, h = commitTrackLikely(on, 711, "8", "ko")
+		require.Equal(t, "foreign", verdict(err))
+		require.Zero(t, stored(h))
+
+		// Admission on, English-original work: stored as the inferred state.
+		err, h = commitTrackLikely(on, 712, "9", "en")
+		require.NoError(t, err)
+		var state string
+		require.NoError(t, gdb.Raw(`SELECT release_audio_v1 FROM processor_publication_reviews WHERE info_hash=? AND processor_id=?`, h, id.ID).Scan(&state).Error)
+		require.Equal(t, "english_track_likely", state)
+
+		// Hidden under the default serving policy, listed when the serving setting is on.
+		visible := func(cfg serving.Config) int64 {
+			t.Helper()
+			policy, perr := serving.NewPolicy(cfg, []string{"siterip"}, []string{"mkv"})
+			require.NoError(t, perr)
+			gate, ok := policy.PublicationGateCondition("torrents")
+			require.True(t, ok)
+			var n int64
+			require.NoError(t, gdb.Table("torrents").Where("torrents.info_hash = ?", h).Where(gate).Count(&n).Error)
+			return n
+		}
+		base := serving.Config{ExcludeAdult: true, RequireEnglishMainAudio: true, RequiredProcessor: id.ID,
+			RequiredProcessorArtifactDigest: dig, AllowCapabilityContinuity: true}
+		require.Zero(t, visible(base))
+		base.ServeEnglishTrackLikely = true
+		require.Equal(t, int64(1), visible(base))
+	})
 }

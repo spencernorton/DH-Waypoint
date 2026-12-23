@@ -19,11 +19,20 @@ import (
 const PublicationReviewContract = "required-publication-review-v1"
 const PublicationAudioContract = "reviewed-english-main-audio-v1"
 const PublicationBookTextContract = "reviewed-english-book-text-v1"
+
+// PublicationAudioContractTrackLikely is advertised instead of PublicationAudioContract
+// when the listing also includes releases whose English track is inferred, not observed.
+const PublicationAudioContractTrackLikely = "reviewed-english-audio-inferred-v1"
+
 const PublicationReviewPolicy = "core-publication-policy-v1"
 const PayloadEvidenceContract = "piece-bound-media-format-v1"
 const PayloadEvidenceContractV2 = "piece-bound-media-format-v2"
 
 // Config applies to consumer APIs, not processing or operator recovery reads.
+// ServeEnglishTrackLikely lists releases stored as the inferred release_audio_v1
+// state english_track_likely; AdmitEnglishTrackLikely lets admission pass
+// model-foreign candidates on to the catalogue match and commit that state.
+// Both are off by default and need RequireEnglishMainAudio.
 type Config struct {
 	ProcessorExclusions                   bool   `yaml:"-"`
 	ExcludeAdult                          bool   `yaml:"exclude_adult"`
@@ -31,12 +40,27 @@ type Config struct {
 	RequireBookEnglishText                bool   `yaml:"require_book_english_text"`
 	GamePCMinPinAgeHours                  int    `yaml:"game_pc_min_pin_age_hours"`
 	MemberAuthToken                       string `yaml:"member_auth_token"`
+	ServeEnglishTrackLikely               bool   `yaml:"serve_english_track_likely"`
+	AdmitEnglishTrackLikely               bool   `yaml:"admit_english_track_likely"`
 	RequiredProcessor                     string `yaml:"required_processor"`
 	RequiredProcessorArtifactDigest       string `yaml:"required_processor_artifact_digest"`
 	PreviousProcessorArtifactDigest       string `yaml:"previous_processor_artifact_digest"`
 	AllowCapabilityContinuity             bool   `yaml:"allow_capability_continuity"`
 	RequiredPayloadVerifierArtifactDigest string `yaml:"required_payload_verifier_artifact_digest"`
 	PreviousPayloadVerifierArtifactDigest string `yaml:"previous_payload_verifier_artifact_digest"`
+}
+
+// AudioContract is the value of the X-Publication-Audio header, or "" when English
+// audio is not required.
+func (c Config) AudioContract() string {
+	switch {
+	case !c.RequireEnglishMainAudio:
+		return ""
+	case c.ServeEnglishTrackLikely:
+		return PublicationAudioContractTrackLikely
+	default:
+		return PublicationAudioContract
+	}
 }
 
 // Policy retains source-complete quarantine exclusion and optionally excludes
@@ -48,6 +72,7 @@ type Policy struct {
 	requireBookEnglishText    bool
 	gamePCMinPinAgeHours      int
 	memberAuthToken           string
+	serveEnglishTrackLikely   bool
 	requiredProcessor         string
 	requiredArtifact          string
 	previousProcessorArtifact string
@@ -77,6 +102,9 @@ func NewPolicy(cfg Config, strongKeywords, mediaExtensions []string, names ...*n
 	}
 	if cfg.GamePCMinPinAgeHours < 0 || cfg.GamePCMinPinAgeHours > 720 {
 		return nil, fmt.Errorf("game_pc minimum pin age hours must be between 0 and 720")
+	}
+	if (cfg.ServeEnglishTrackLikely || cfg.AdmitEnglishTrackLikely) && !cfg.RequireEnglishMainAudio {
+		return nil, fmt.Errorf("English track-likely serving and admission need English main-audio review")
 	}
 	if cfg.RequiredProcessor != "" {
 		if !regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$`).MatchString(cfg.RequiredProcessor) ||
@@ -126,6 +154,7 @@ func NewPolicy(cfg Config, strongKeywords, mediaExtensions []string, names ...*n
 		p.gamePCMinPinAgeHours = 24
 	}
 	p.memberAuthToken = strings.TrimSpace(cfg.MemberAuthToken)
+	p.serveEnglishTrackLikely = cfg.ServeEnglishTrackLikely
 	p.requiredPayloadArtifact = cfg.RequiredPayloadVerifierArtifactDigest
 	p.previousPayloadArtifact = cfg.PreviousPayloadVerifierArtifactDigest
 	p.candidateNeedles = candidateForPattern(r.String()).needles
@@ -429,7 +458,16 @@ func (p *Policy) RequiresEnglishMainAudio() bool { return p != nil && p.requireE
 // release_text_lang_v1 = 'english'.
 func (p *Policy) RequiresBookEnglishText() bool { return p != nil && p.requireBookEnglishText }
 
+// ServesEnglishTrackLikely reports whether the inferred english_track_likely
+// state is listed next to the observed English states.
+func (p *Policy) ServesEnglishTrackLikely() bool {
+	return p != nil && p.requireEnglishMainAudio && p.serveEnglishTrackLikely
+}
+
 func (p *Policy) reviewedAudioSQL() string {
+	if p.ServesEnglishTrackLikely() {
+		return " AND review.release_audio_v1 IN ('english_main','english_dub','english_track_likely')"
+	}
 	if p.RequiresEnglishMainAudio() {
 		return " AND review.release_audio_v1 IN ('english_main','english_dub')"
 	}
@@ -800,6 +838,11 @@ func (p *Policy) Fingerprint() string {
 	writeBool("require_english_main_audio", p.requireEnglishMainAudio)
 	writeBool("require_book_english_text", p.requireBookEnglishText)
 	writeField("game_pc_min_pin_age_hours", fmt.Sprintf("%d", p.gamePCMinPinAgeHours))
+	// Written only when on, so the default-off fingerprint (and the search index
+	// checkpoint bound to it) stays byte-identical to earlier releases.
+	if p.serveEnglishTrackLikely {
+		writeBool("serve_english_track_likely", true)
+	}
 	writeField("required_processor", p.requiredProcessor)
 	writeField("required_artifact", p.requiredArtifact)
 	writeField("previous_processor_artifact", p.previousProcessorArtifact)

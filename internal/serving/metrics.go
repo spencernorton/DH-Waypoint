@@ -26,6 +26,15 @@ func NewMetrics(cfg Config) *Metrics {
 		englishAudio = 1
 	}
 	m.config.WithLabelValues("require_english_main_audio").Set(englishAudio)
+	var trackLikelyServe, trackLikelyAdmit float64
+	if cfg.ServeEnglishTrackLikely {
+		trackLikelyServe = 1
+	}
+	if cfg.AdmitEnglishTrackLikely {
+		trackLikelyAdmit = 1
+	}
+	m.config.WithLabelValues("serve_english_track_likely").Set(trackLikelyServe)
+	m.config.WithLabelValues("admit_english_track_likely").Set(trackLikelyAdmit)
 	var continuity float64
 	if cfg.AllowCapabilityContinuity {
 		continuity = 1
