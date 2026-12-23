@@ -34,11 +34,11 @@ type ValidatedInfo struct {
 // projected into the catalogue's path and size fields.
 func (v ValidatedInfo) HasUnsafeFileAttributes() bool {
 	unsafe := func(f mi.FileInfo) bool {
-		return strings.ContainsAny(f.Attr, "lx") || len(f.SymlinkPath) > 0
+		return hasUnsafeAttrFlag(f.Attr) || len(f.SymlinkPath) > 0
 	}
 	// A single-file v1 torrent stores these fields directly in info.
 	// Upverting its length into a synthetic file does not carry the root attributes.
-	if strings.ContainsAny(v.Info.Attr, "lx") || len(v.Info.SymlinkPath) > 0 || slices.ContainsFunc(v.Files, unsafe) {
+	if hasUnsafeAttrFlag(v.Info.Attr) || len(v.Info.SymlinkPath) > 0 || slices.ContainsFunc(v.Files, unsafe) {
 		return true
 	}
 	// Hybrid torrents also expose a v1 list.
@@ -47,6 +47,18 @@ func (v ValidatedInfo) HasUnsafeFileAttributes() bool {
 			if unsafe(f) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func hasUnsafeAttrFlag(attr string) bool {
+	if strings.ContainsAny(attr, "lxLX") {
+		return true
+	}
+	for _, r := range attr {
+		if isBadControl(r) {
+			return true
 		}
 	}
 	return false
@@ -249,9 +261,23 @@ func parseFileTree(raw []byte) ([]mi.FileInfo, error) {
 			if err := bencode.Unmarshal(prop, &properties); err != nil {
 				return err
 			}
+			var attr string
+			if b, ok := properties["attr"]; ok {
+				if err := bencode.Unmarshal(b, &attr); err != nil {
+					return err
+				}
+			}
+			var symlinkPath []string
+			if b, ok := properties["symlink path"]; ok {
+				if err := bencode.Unmarshal(b, &symlinkPath); err != nil {
+					return err
+				}
+			}
 			var length int64
 			if b, ok := properties["length"]; !ok {
-				return errors.New("file tree file missing length")
+				if !strings.ContainsAny(attr, "lL") && len(symlinkPath) == 0 {
+					return errors.New("file tree file missing length")
+				}
 			} else if err := bencode.Unmarshal(b, &length); err != nil {
 				return err
 			}
@@ -274,7 +300,13 @@ func parseFileTree(raw []byte) ([]mi.FileInfo, error) {
 			if length == 0 && root != "" {
 				return errors.New("empty file must not have a pieces root")
 			}
-			f := mi.FileInfo{Path: slices.Clone(path), PathUtf8: slices.Clone(path), Length: length}
+			f := mi.FileInfo{
+				Path:     slices.Clone(path),
+				PathUtf8: slices.Clone(path),
+				Length:   length,
+			}
+			f.Attr = attr
+			f.SymlinkPath = symlinkPath
 			if root != "" {
 				copy(f.PiecesRoot.Value[:], root)
 				f.PiecesRoot.Ok = true

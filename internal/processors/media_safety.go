@@ -10,6 +10,9 @@ var (
 		"exe": {}, "scr": {}, "com": {}, "pif": {}, "bat": {}, "cmd": {},
 		"ps1": {}, "vbs": {}, "vbe": {}, "js": {}, "jse": {}, "lnk": {},
 		"hta": {}, "msi": {}, "msix": {}, "dll": {}, "cpl": {}, "jar": {},
+		"wsf": {}, "wsh": {}, "msc": {}, "scf": {}, "url": {}, "sh": {},
+		"apk": {}, "pkg": {}, "appimage": {}, "chm": {}, "reg": {},
+		"docm": {}, "xlsm": {}, "pptm": {}, "img": {}, "vhd": {}, "vhdx": {},
 		"zip": {}, "zipx": {}, "rar": {}, "7z": {}, "gz": {}, "bz2": {},
 		"xz": {}, "iso": {}, "dmg": {},
 	}
@@ -41,6 +44,9 @@ func ValidateMediaPath(path string) (base, ext string, safe bool) {
 		base = base[idx+1:]
 	}
 	base = strings.ToLower(strings.TrimRight(strings.TrimSpace(base), ". "))
+	if base == "" {
+		return "", "", false
+	}
 	if dot := strings.LastIndexByte(base, '.'); dot >= 0 && dot+1 < len(base) {
 		ext = base[dot+1:]
 	}

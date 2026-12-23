@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Read seasons of three digits and episodes counted in words. `Show.S154E07` was stored as the whole of season 15, or without any season, and `Show.Season.1.03of12` as the whole of season 1, so a search for the episode did not find them.
+- Validate every torrent file path, attribute, and extension before treating an entry as BitTorrent padding, require strict piece-boundary alignment and benign names for padding files, and include padding counts, byte totals, and full file-list digests in Stage 0 admission results.
 
 ## 7.4.2 — 2026-12-23
 
