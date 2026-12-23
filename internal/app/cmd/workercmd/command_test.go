@@ -11,15 +11,18 @@ import (
 
 	appcli "github.com/spencernorton/DH-Waypoint/internal/app/cli"
 	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/workercmd"
+	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/worker"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v2"
 	"go.uber.org/fx"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 )
 
-// A stop signal must run the worker stop hooks with a usable context, and
-// before the app-level hooks that close what the workers depend on.
+// The database is opened, and so migrated, before the first worker starts. A stop
+// signal must run the worker stop hooks with a usable context, and before the
+// app-level hooks that close what the workers depend on.
 func TestStopSignalRunsWorkerStopHooks(t *testing.T) {
 	var (
 		mutex      sync.Mutex
@@ -34,6 +37,7 @@ func TestStopSignalRunsWorkerStopHooks(t *testing.T) {
 	started := make(chan struct{})
 	synthetic := worker.NewWorker("synthetic", fx.Hook{
 		OnStart: func(context.Context) error {
+			record("start")
 			close(started)
 			return nil
 		},
@@ -59,6 +63,12 @@ func TestStopSignalRunsWorkerStopHooks(t *testing.T) {
 			}}, fx.ResultTags(`group:"app_hooks"`)),
 		),
 		fx.Provide(
+			func() lazy.Lazy[*gorm.DB] {
+				return lazy.New(func() (*gorm.DB, error) {
+					record("database")
+					return nil, nil
+				})
+			},
 			fx.Annotate(func() worker.Worker { return synthetic }, fx.ResultTags(`group:"workers"`)),
 			appcli.New, appcli.AttachHooks, worker.NewRegistry, workercmd.New,
 		),
@@ -85,7 +95,7 @@ func TestStopSignalRunsWorkerStopHooks(t *testing.T) {
 
 	mutex.Lock()
 	defer mutex.Unlock()
-	require.Equal(t, []string{"worker", "app"}, order)
+	require.Equal(t, []string{"database", "start", "worker", "app"}, order)
 	require.NoError(t, workerStop)
 	require.False(t, synthetic.Started())
 }

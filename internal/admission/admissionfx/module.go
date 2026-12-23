@@ -3,6 +3,7 @@ package admissionfx
 
 import (
 	"context"
+	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spencernorton/DH-Waypoint/internal/admission"
@@ -48,6 +49,14 @@ type pipelineParams struct {
 	Logger           *zap.SugaredLogger
 }
 
+// lazyMapper builds the mapper for the first torrent. Building it opens the
+// database and applies pending migrations, which commands like --help must not.
+type lazyMapper func() admission.CatalogMapper
+
+func (m lazyMapper) Map(ctx context.Context, cand admission.MapCandidate) (admission.MappedResult, error) {
+	return m().Map(ctx, cand)
+}
+
 func New() fx.Option {
 	return fx.Module(
 		"admission",
@@ -58,28 +67,30 @@ func New() fx.Option {
 				if !p.Config.IsMappedOnly() {
 					return nil
 				}
-				var localSearch classifier.LocalSearch
-				if s, err := p.Search.Get(); err == nil && s != nil {
-					localSearch = classifier.NewAdmissionSearch(s, p.ClassifierConfig)
-				}
-				var tmdbClient tmdb.Client
-				allowLiveTMDB := false
-				if p.TMDBClient != nil {
-					if tc, err := p.TMDBClient.Get(); err == nil && tc != nil {
-						tmdbClient = tc
-						allowLiveTMDB = true
+				mapper := lazyMapper(sync.OnceValue(func() admission.CatalogMapper {
+					var localSearch classifier.LocalSearch
+					if s, err := p.Search.Get(); err == nil && s != nil {
+						localSearch = classifier.NewAdmissionSearch(s, p.ClassifierConfig)
 					}
-				}
-				animeRes := p.AnimeResolver
-				if animeRes == nil {
-					animeRes = animedb.NewSeedResolver()
-				}
-				mapper := &admission.VideoCatalogMapper{
-					Local:         localSearch,
-					AnimeResolver: animeRes,
-					TMDB:          tmdbClient,
-					AllowLiveTMDB: allowLiveTMDB,
-				}
+					var tmdbClient tmdb.Client
+					allowLiveTMDB := false
+					if p.TMDBClient != nil {
+						if tc, err := p.TMDBClient.Get(); err == nil && tc != nil {
+							tmdbClient = tc
+							allowLiveTMDB = true
+						}
+					}
+					animeRes := p.AnimeResolver
+					if animeRes == nil {
+						animeRes = animedb.NewSeedResolver()
+					}
+					return &admission.VideoCatalogMapper{
+						Local:         localSearch,
+						AnimeResolver: animeRes,
+						TMDB:          tmdbClient,
+						AllowLiveTMDB: allowLiveTMDB,
+					}
+				}))
 				procCaller := admission.NewRegistryProcessorCaller(p.ProcessorStore, p.ServingConfig)
 				committer := admission.NewPGCommitter(
 					p.Dao,

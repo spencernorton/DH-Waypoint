@@ -1,8 +1,11 @@
 package seeds
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"net"
 	"net/url"
 	"strings"
 	"sync"
@@ -177,8 +180,8 @@ func TestScrapeChunkRetransmitsOnceAndMergesEveryTracker(t *testing.T) {
 	require.NoError(t, err)
 	defer pool.close()
 	h := testHashes(1)
-	out, responded := pool.scrapeChunk(context.Background(), h)
-	require.Equal(t, 3, responded)
+	out, answered := pool.scrapeChunk(context.Background(), h)
+	require.ElementsMatch(t, s.cfg.TrackerUrls, answered)
 	require.Equal(t, int32(2), lossyCalls.Load(), "one drop, one retransmit")
 	require.Equal(t, ScrapeOutcome{TrackerKnown: true, Seeders: 7, Leechers: 9, Completed: 3, BestTracker: "udp://lossy.invalid:80", RespondedTrackers: 3}, *out[string(h[0])])
 }
@@ -296,9 +299,9 @@ func TestRefreshReportsRespondingTrackersAndOffline(t *testing.T) {
 	})
 }
 
-// A batch smaller than the drop limit must still rest a tracker that never
-// answers, or every new release would wait for it.
-func TestSmallBatchRestsSilentTracker(t *testing.T) {
+// A batch smaller than the drop limit must still count against a tracker that
+// never answers, or it would never rest and every new release would wait for it.
+func TestSmallBatchCountsSilentTracker(t *testing.T) {
 	r := openRunner(trackerConfig("a", "dead"))
 	r.scraper.scrape = func(_ context.Context, url string, chunk []infohash.T) ([]scrapeItem, error) {
 		if url == "udp://a.invalid:80" {
@@ -310,6 +313,32 @@ func TestSmallBatchRestsSilentTracker(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, r.scraper.health.byURL["udp://a.invalid:80"].consecutiveFails)
 	require.Equal(t, 1, r.scraper.health.byURL["udp://dead.invalid:80"].consecutiveFails)
+}
+
+// When hardly anyone answers, the network on this side is down. Resting the
+// trackers for that would leave the next refresh with too few of them.
+func TestOutageRestsNoTracker(t *testing.T) {
+	r := openRunner(trackerConfig("a", "b", "c"))
+	r.scraper.scrape = func(context.Context, string, []infohash.T) ([]scrapeItem, error) {
+		return nil, errors.New("udp timeout")
+	}
+	for range 2 {
+		_, err := r.scrapeAndPersist(context.Background(), testHashes(1), false, false)
+		require.ErrorIs(t, err, ErrAllTrackersUnreachable)
+		r.scraper.preflight = func(context.Context, string) error { return errors.New("no such host") }
+	}
+	r.scraper.preflight = nil
+	r.scraper.scrape = func(_ context.Context, url string, chunk []infohash.T) ([]scrapeItem, error) {
+		if url == "udp://a.invalid:80" {
+			return make([]scrapeItem, len(chunk)), nil
+		}
+		return nil, errors.New("udp timeout")
+	}
+	_, err := r.scrapeAndPersist(context.Background(), testHashes(1), false, false)
+	require.NoError(t, err)
+	for url, st := range r.scraper.health.byURL {
+		require.Zero(t, st.consecutiveFails, url)
+	}
 }
 
 func TestLockConflictRetriesPacketAtTheEnd(t *testing.T) {
@@ -416,4 +445,69 @@ func TestQuorumMet(t *testing.T) {
 			t.Errorf("quorumMet(%d, %d) = %v, want %v", tc.responded, tc.configured, got, tc.want)
 		}
 	}
+}
+
+// udpServer answers each packet with reply's result; nil leaves it unanswered.
+func udpServer(t *testing.T, reply func(req []byte) []byte) string {
+	t.Helper()
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, from, err := conn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if out := reply(buf[:n]); out != nil {
+				_, _ = conn.WriteTo(out, from)
+			}
+		}
+	}()
+	return conn.LocalAddr().String()
+}
+
+// A tracker is looked up once per batch, and a lost query does not cost its answers.
+func TestNetworkTrackerSurvivesLostLookupAndAsksOnce(t *testing.T) {
+	be := binary.BigEndian
+	var queries atomic.Int32
+	dns := udpServer(t, func(q []byte) []byte {
+		if queries.Add(1) <= 2 {
+			return nil // the first A and AAAA queries are lost
+		}
+		end := 12 + bytes.IndexByte(q[12:], 0) + 5 // header, name, type and class
+		out := append([]byte{q[0], q[1], 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0}, q[12:end]...)
+		if be.Uint16(q[end-4:]) == 1 { // A record
+			out[7] = 1
+			out = append(out, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1)
+		}
+		return out
+	})
+	_, port, err := net.SplitHostPort(udpServer(t, func(q []byte) []byte {
+		if be.Uint32(q[8:]) == 0 { // connect: action, transaction, connection id
+			return append(append(make([]byte, 4), q[12:16]...), 0, 0, 0, 0, 0, 0, 0, 1)
+		}
+		out := append([]byte{0, 0, 0, 2}, q[12:16]...)
+		for range (len(q) - 16) / 20 {
+			out = append(out, 0, 0, 0, 5, 0, 0, 0, 7, 0, 0, 0, 3) // seeders, completed, leechers
+		}
+		return out
+	}))
+	require.NoError(t, err)
+
+	s := NewScraper(Config{ScrapeTimeout: 3 * time.Second}, nil, zap.NewNop().Sugar())
+	s.resolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, "udp4", dns)
+	}}
+	c, err := s.connect(context.Background(), "udp://tracker.test:"+port+"/announce")
+	require.NoError(t, err)
+	defer c.close()
+	asked := queries.Load()
+	for range 3 {
+		got, err := c.scrape(context.Background(), make([]infohash.T, 2))
+		require.NoError(t, err)
+		require.Equal(t, []scrapeItem{{Seeders: 5, Leechers: 3, Completed: 7}, {Seeders: 5, Leechers: 3, Completed: 7}}, got)
+	}
+	require.Equal(t, asked, queries.Load(), "a packet must not cost another lookup")
 }

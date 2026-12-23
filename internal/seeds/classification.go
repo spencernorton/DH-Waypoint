@@ -162,8 +162,10 @@ func (r *trackerHealthRegistry) RecordFailure(url string, enableCooldown bool) {
 	st := r.entryLocked(url)
 	st.consecutiveFails++
 	st.totalErr++
-	if enableCooldown {
-		shift := min(st.consecutiveFails-1, 6)
+	// One failure is ordinary packet loss or a local hiccup that hits every
+	// tracker at once. A rest would cost the next refresh all their answers.
+	if enableCooldown && st.consecutiveFails > 1 {
+		shift := min(st.consecutiveFails-2, 6)
 		backoff := baseTrackerCooldown << shift
 		if backoff > maxTrackerCooldown {
 			backoff = maxTrackerCooldown

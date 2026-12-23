@@ -8,6 +8,7 @@ import (
 
 	"github.com/agnivade/levenshtein"
 	"github.com/mozillazg/go-unidecode"
+	"github.com/spencernorton/DH-Waypoint/internal/model"
 	"github.com/spencernorton/DH-Waypoint/internal/regex"
 	"github.com/spencernorton/DH-Waypoint/internal/titlenorm"
 )
@@ -100,6 +101,7 @@ func betterScoredCandidate(a, b scoredMatchCandidate) bool {
 
 func rankMatchCandidatesScored[T any](
 	target string,
+	year model.Year,
 	items []T,
 	getCandidates func(T) []string,
 	getPenalty func(T) int,
@@ -121,6 +123,13 @@ func rankMatchCandidatesScored[T any](
 		normalize = normalizeTitleForMatch
 	}
 	normTarget := normalize(foldTitlePunct(target))
+	// A release of the yearly event "Lantern Night 2018" names the year once, and
+	// the parser reads it as the year alone.
+	eventTarget := normTarget
+	if !year.IsNil() {
+		eventTarget += " " + strconv.Itoa(int(year))
+	}
+	same := func(a, b string) bool { return a == b || fuzzyMatchEnabled && sameLetters(a, b) }
 	literalTarget := levenshteinNormalizeString(foldTitlePunct(target))
 	threshold := fuzzyLevThreshold(normTarget)
 	targetFirstTok := firstToken(normTarget)
@@ -143,7 +152,7 @@ func rankMatchCandidatesScored[T any](
 			alias := tb.OwnTitles > 0 && n >= tb.OwnTitles
 			normCand := normalize(foldTitlePunct(raw))
 			native := (raw == target && normTarget != "") || (targetNative != "" && nativeMatchKey(raw) == targetNative)
-			if native || normCand != "" && (normCand == normTarget || fuzzyMatchEnabled && sameLetters(normCand, normTarget)) {
+			if native || normCand != "" && (same(normCand, normTarget) || same(normCand, eventTarget)) {
 				// The first exact title is the strongest: own titles come first.
 				best.levDist, best.tsr, best.alias = 0, 1, alias
 				wording := levenshteinNormalizeString(foldTitlePunct(raw))
@@ -211,7 +220,7 @@ func fuzzyFindBestMatch[T any](
 	getYearPenalty func(T) int,
 	fuzzyMatchEnabled bool,
 ) (t T, ok bool) {
-	ranked, _ := rankMatchCandidatesScored(target, items, getCandidates, getYearPenalty, nil, fuzzyMatchEnabled)
+	ranked, _ := rankMatchCandidatesScored(target, 0, items, getCandidates, getYearPenalty, nil, fuzzyMatchEnabled)
 	if len(ranked) == 0 {
 		return t, false
 	}
