@@ -13,6 +13,7 @@ const (
 	ParamAlbum   = "album"
 	ParamAuthor  = "author"
 	ParamTitle   = "title"
+	ParamISBN    = "isbn"
 	ParamYear    = "year"
 	ParamLimit   = "limit"
 	ParamOffset  = "offset"

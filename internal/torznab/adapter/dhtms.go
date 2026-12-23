@@ -53,9 +53,15 @@ func (a Adapter) canServeFromDHTMS(req torznab.SearchRequest) bool {
 			return false
 		}
 	}
-	if len(req.Profile.Tags) > 0 || req.AirDate.IsValid() {
+	if len(req.Profile.Tags) > 0 || req.AirDate.IsValid() || req.Type == torznab.FunctionBook || req.ISBN.Valid || req.Author != "" || req.Title != "" {
 		a.dhtmsMetrics.RecordRead("torznab", "bypass")
 		return false
+	}
+	for _, cat := range req.Cats {
+		if torznab.CategoryBooks.Has(cat) {
+			a.dhtmsMetrics.RecordRead("torznab", "bypass")
+			return false
+		}
 	}
 	return true
 }
@@ -293,7 +299,7 @@ func collapseSubsumedCats(cats []int) []int {
 		if hasTV && torznab.CategoryTV.Has(c) && c != torznab.CategoryTV.ID {
 			continue
 		}
-		if hasBooks && c == torznab.CategoryBooksComics.ID {
+		if hasBooks && (c == torznab.CategoryBooksEBook.ID || c == torznab.CategoryBooksComics.ID) {
 			continue
 		}
 		if !slices.Contains(out, c) {
@@ -423,6 +429,8 @@ func torznabFilterClauses(req torznab.SearchRequest) (ctOpt *uint8, clauses []dh
 			raw = append(raw, dhtms.FilterClause{ContentType: ctCodePtr(model.ContentTypeAudiobook)})
 		case torznab.CategoryAudio.Has(cat):
 			raw = append(raw, dhtms.FilterClause{ContentType: ctCodePtr(model.ContentTypeMusic)})
+		case torznab.CategoryBooksEBook.Has(cat):
+			raw = append(raw, dhtms.FilterClause{ContentType: ctCodePtr(model.ContentTypeEbook)})
 		case torznab.CategoryBooksComics.Has(cat):
 			raw = append(raw, dhtms.FilterClause{ContentType: ctCodePtr(model.ContentTypeComic)})
 		case torznab.CategoryBooks.Has(cat):
@@ -566,6 +574,8 @@ func matchesSingleTorznabCat(cat int, tc model.TorrentContent) (known bool, matc
 		return true, tc.ContentType.Valid && tc.ContentType.ContentType == model.ContentTypeAudiobook
 	case torznab.CategoryAudio.Has(cat):
 		return true, tc.ContentType.Valid && tc.ContentType.ContentType == model.ContentTypeMusic
+	case torznab.CategoryBooksEBook.Has(cat):
+		return true, tc.ContentType.Valid && tc.ContentType.ContentType == model.ContentTypeEbook
 	case torznab.CategoryBooksComics.Has(cat):
 		return true, tc.ContentType.Valid && tc.ContentType.ContentType == model.ContentTypeComic
 	case torznab.CategoryBooks.Has(cat):

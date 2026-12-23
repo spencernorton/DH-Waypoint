@@ -105,6 +105,7 @@ func (p Profile) Caps() Caps {
 					ParamAuthor,
 					ParamTitle,
 					ParamYear,
+					ParamISBN,
 				}, ","),
 			},
 		},

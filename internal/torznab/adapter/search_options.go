@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/spencernorton/DH-Waypoint/internal/classifier/parsers"
 	"github.com/spencernorton/DH-Waypoint/internal/database/query"
 	"github.com/spencernorton/DH-Waypoint/internal/database/search"
 	"github.com/spencernorton/DH-Waypoint/internal/leanmode"
@@ -203,6 +204,8 @@ func searchRequestToQueryOptionsWithIdentifiers(r torznab.SearchRequest, include
 			catCriteria = append(catCriteria, search.TorrentContentTypeCriteria(model.ContentTypeAudiobook))
 		case torznab.CategoryAudio.Has(cat):
 			catCriteria = append(catCriteria, search.TorrentContentTypeCriteria(model.ContentTypeMusic))
+		case torznab.CategoryBooksEBook.Has(cat):
+			catCriteria = append(catCriteria, search.TorrentContentTypeCriteria(model.ContentTypeEbook))
 		case torznab.CategoryBooksComics.Has(cat):
 			catCriteria = append(catCriteria, search.TorrentContentTypeCriteria(model.ContentTypeComic))
 		case torznab.CategoryBooks.Has(cat):
@@ -263,6 +266,19 @@ func requestIdentifierRefs(r torznab.SearchRequest) []model.ContentRef {
 	}
 	if r.TVDBID.Valid {
 		identifiers = append(identifiers, identifierRefs(torznab.FunctionTV, "tvdb", r.TVDBID.String)...)
+	}
+	if r.ISBN.Valid {
+		rawISBN := strings.TrimSpace(r.ISBN.String)
+		if isbn13, isbn10 := parsers.ParseISBN(rawISBN); isbn13 != "" {
+			identifiers = append(identifiers, model.ContentRef{Type: model.ContentTypeEbook, Source: model.SourceISBN, ID: isbn13})
+			if isbn10 != "" {
+				identifiers = append(identifiers, model.ContentRef{Type: model.ContentTypeEbook, Source: model.SourceISBN, ID: isbn10})
+			}
+		} else if cleaned := strings.NewReplacer("-", "", " ", "").Replace(rawISBN); cleaned != "" {
+			identifiers = append(identifiers, model.ContentRef{Type: model.ContentTypeEbook, Source: model.SourceISBN, ID: cleaned})
+		} else if rawISBN != "" {
+			identifiers = append(identifiers, model.ContentRef{Type: model.ContentTypeEbook, Source: model.SourceISBN, ID: rawISBN})
+		}
 	}
 	// A repeated (type, source, id) carries no extra OR alternative; keep the
 	// ref list minimal so downstream singleton checks and bound parameter

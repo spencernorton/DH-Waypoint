@@ -242,13 +242,17 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 			}
 		}
 
-		// 3. Upsert canonical content row & attributes (if newly fetched from TMDB).
-		// A repeat fetch refreshes them: votes and season counts decide later matches.
+		// 3. Upsert canonical content row & attributes (if newly fetched or enriched).
+		// Preserve created_at on conflict while refreshing mutable catalog metadata.
 		if content.CreatedAt.IsZero() {
 			contentCopy := content
 			if err := newDB().Clauses(clause.OnConflict{
-				Columns:   []clause.Column{{Name: "type"}, {Name: "source"}, {Name: "id"}},
-				UpdateAll: true,
+				Columns: []clause.Column{{Name: "type"}, {Name: "source"}, {Name: "id"}},
+				DoUpdates: clause.AssignmentColumns([]string{
+					"title", "original_title", "release_date", "release_year",
+					"adult", "original_language", "overview", "runtime",
+					"popularity", "vote_average", "vote_count", "tsv", "updated_at",
+				}),
 			}).Omit(clause.Associations).Create(&contentCopy).Error; err != nil {
 				return fmt.Errorf("commit content: %w", err)
 			}

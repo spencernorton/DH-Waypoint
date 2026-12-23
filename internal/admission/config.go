@@ -75,6 +75,13 @@ type Config struct {
 	// SkipApplicationJSON omits persisting processor_applications JSON rows on
 	// Stage 3 commits, computing release_audio_v1 via transaction-local receipt GUC.
 	SkipApplicationJSON bool `yaml:"skip_application_json"`
+
+	// OpenLibraryEnabled opts in to live Open Library HTTP lookups during Stage 2
+	// ebook catalog mapping when local PostgreSQL / offline indexes miss.
+	OpenLibraryEnabled bool `yaml:"openlibrary_enabled"`
+
+	// OpenLibraryBaseURL overrides the Open Library API base URL (default https://openlibrary.org).
+	OpenLibraryBaseURL string `yaml:"openlibrary_base_url"`
 }
 
 func NewDefaultConfig() Config {
@@ -92,6 +99,8 @@ func NewDefaultConfig() Config {
 		TelemetrySinkDir:       "",
 		TelemetryMaxBytes:      2 * 1024 * 1024 * 1024, // 2 GiB
 		SkipApplicationJSON:    true,
+		OpenLibraryEnabled:     false,
+		OpenLibraryBaseURL:     "",
 	}
 }
 

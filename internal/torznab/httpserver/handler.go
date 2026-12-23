@@ -159,6 +159,11 @@ func (h handler) handleSearch(ctx *gin.Context, profile torznab.Profile, tp stri
 		}
 	}
 
+	isbn := model.NullString{}
+	if qISBN := strings.TrimSpace(ctx.Query(torznab.ParamISBN)); qISBN != "" {
+		isbn = model.NewNullString(qISBN)
+	}
+
 	result, searchErr := h.client.Search(reqCtx, torznab.SearchRequest{
 		Profile: profile,
 		Query:   ctx.Query(torznab.ParamQuery),
@@ -174,6 +179,7 @@ func (h handler) handleSearch(ctx *gin.Context, profile torznab.Profile, tp stri
 		Album:   strings.TrimSpace(ctx.Query(torznab.ParamAlbum)),
 		Author:  strings.TrimSpace(ctx.Query(torznab.ParamAuthor)),
 		Title:   strings.TrimSpace(ctx.Query(torznab.ParamTitle)),
+		ISBN:    isbn,
 		Year:    year,
 		Limit:   limit,
 		Offset:  offset,

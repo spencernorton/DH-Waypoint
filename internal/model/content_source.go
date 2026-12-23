@@ -1,9 +1,12 @@
 package model
 
 const (
-	SourceTmdb = "tmdb"
-	SourceImdb = "imdb"
-	SourceTvdb = "tvdb"
+	SourceTmdb        = "tmdb"
+	SourceImdb        = "imdb"
+	SourceTvdb        = "tvdb"
+	SourceOpenLibrary = "openlibrary"
+	SourceHardcover   = "hardcover"
+	SourceISBN        = "isbn"
 )
 
 // AltTitleAttributePrefix prefixes content_attributes keys that hold

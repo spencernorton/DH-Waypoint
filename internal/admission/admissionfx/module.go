@@ -18,6 +18,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
 	"github.com/spencernorton/DH-Waypoint/internal/negcache"
+	"github.com/spencernorton/DH-Waypoint/internal/openlibrary"
 	"github.com/spencernorton/DH-Waypoint/internal/processors"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo/banning"
 	"github.com/spencernorton/DH-Waypoint/internal/seeds"
@@ -84,6 +85,13 @@ func New() fx.Option {
 					if animeRes == nil {
 						animeRes = animedb.NewSeedResolver()
 					}
+					bookMapper := &admission.BookCatalogMapper{
+						Local: localSearch,
+					}
+					if p.Config.OpenLibraryEnabled {
+						bookMapper.OpenLibrary = openlibrary.NewHTTPClient(p.Config.OpenLibraryBaseURL, nil)
+						bookMapper.AllowLiveLookup = true
+					}
 					return &admission.CompositeCatalogMapper{
 						Video: &admission.VideoCatalogMapper{
 							Local:         localSearch,
@@ -91,6 +99,7 @@ func New() fx.Option {
 							TMDB:          tmdbClient,
 							AllowLiveTMDB: allowLiveTMDB,
 						},
+						Book: bookMapper,
 					}
 				}))
 				procCaller := admission.NewRegistryProcessorCaller(p.ProcessorStore, p.ServingConfig)
