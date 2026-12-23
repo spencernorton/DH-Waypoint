@@ -153,8 +153,9 @@ AND EXISTS(SELECT 1 FROM queue_jobs WHERE queue='process_torrent')`, h).Scan(&re
 		var pid int
 		require.NoError(t, tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid))
 		require.Eventually(t, func() bool {
+			// Index builds of other tests wait for this transaction too: virtualxid.
 			var waiting bool
-			err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))`, pid).Scan(&waiting)
+			err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event<>'virtualxid' AND $1=ANY(pg_blocking_pids(pid)))`, pid).Scan(&waiting)
 			return err == nil && waiting
 		}, 5*time.Second, 10*time.Millisecond)
 		require.Equal(t, snapshot, expirySnapshot(t, ctx, pool, h))
@@ -208,7 +209,7 @@ UPDATE junkpurge_judgments SET torrent_name='SyntheticReacquired',purged=false W
 		go func() { result <- RestoreQuarantined(ctx, pool, vs, nil, zap.NewNop().Sugar(), hex.EncodeToString(h)) }()
 		require.Eventually(t, func() bool {
 			var waiting bool
-			err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))`, pid).Scan(&waiting)
+			err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event<>'virtualxid' AND $1=ANY(pg_blocking_pids(pid)))`, pid).Scan(&waiting)
 			return err == nil && waiting
 		}, 5*time.Second, 10*time.Millisecond)
 		// Restore is waiting on the raw row, without holding the snapshot that
@@ -242,7 +243,7 @@ VALUES ($1,'SyntheticCurrent',8192,false,now(),now(),'single')`, h)
 		go func() { result <- RestoreQuarantined(ctx, pool, vs, nil, zap.NewNop().Sugar(), hex.EncodeToString(h)) }()
 		require.Eventually(t, func() bool {
 			var waiting bool
-			err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))`, pid).Scan(&waiting)
+			err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event<>'virtualxid' AND $1=ANY(pg_blocking_pids(pid)))`, pid).Scan(&waiting)
 			return err == nil && waiting
 		}, 5*time.Second, 10*time.Millisecond)
 		_, err = tx.Exec(ctx, `UPDATE junkpurge_quarantine SET quarantined_at=now(),
