@@ -59,6 +59,11 @@ func TestReleaseNameShapes(t *testing.T) {
 		{"[SubsPlease] Show Name - 05 (1080p) [ABCD1234].mkv", tv, "Show Name", 0, nil, model.VideoResolutionV1080p},
 		// A spelled-out season with a dot separator is a season pack.
 		{"Show.Name.Season.1.Complete.720p.BluRay.x264-GRP", tv, "Show Name", 0, seasons(1, 1), model.VideoResolutionV720p},
+		// A season of three digits, and episodes counted in words.
+		{"Show.Name.S154E07.Harbour.Views.720p.WEB.x264-GRP", tv, "Show Name", 0, episodes(154, 7, 7), model.VideoResolutionV720p},
+		{"Show Name S011E03 2015 HDTV x264-GRP", tv, "Show Name", 0, episodes(11, 3, 3), ""},
+		{"Show.Name.Season.1.03of12.Harbour.720p.HDTV.x264.mkv", tv, "Show Name", 0, episodes(1, 3, 3), model.VideoResolutionV720p},
+		{"Show Name S01 (10of12) 720p WEB x264-GRP", tv, "Show Name", 0, seasons(1, 1), model.VideoResolutionV720p},
 		// An exact height beats a loose word, wherever each one sits.
 		{"Movie Name 2020 HD 1080p BluRay x264-GRP", movie, "Movie Name", 2020, nil, model.VideoResolutionV1080p},
 		{"Movie.Name.2019.UHD.BluRay.1080p.x264-GRP", movie, "Movie Name", 2019, nil, model.VideoResolutionV1080p},
