@@ -102,7 +102,7 @@ func (q tmdbTitleQuery) hits(ctx context.Context, client tmdb.Client, tv bool) (
 
 func (q tmdbTitleQuery) rank(hits []tmdbCandidate) ([]tmdbCandidate, []scoredMatchCandidate, error) {
 	ranked, scores := rankMatchCandidatesScored(q.title, hits,
-		func(h tmdbCandidate) []string { return h.titles },
+		func(h tmdbCandidate) []string { return withoutYear(h.titles, q.title, q.year) },
 		func(h tmdbCandidate) int { return h.penalty },
 		func(h tmdbCandidate) candidateTieBreak { return h.tie }, q.fuzzy)
 	if len(ranked) == 0 {

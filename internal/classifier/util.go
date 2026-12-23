@@ -8,6 +8,7 @@ import (
 
 	"github.com/agnivade/levenshtein"
 	"github.com/mozillazg/go-unidecode"
+	"github.com/spencernorton/DH-Waypoint/internal/model"
 	"github.com/spencernorton/DH-Waypoint/internal/regex"
 	"github.com/spencernorton/DH-Waypoint/internal/titlenorm"
 )
@@ -183,6 +184,21 @@ func rankMatchCandidatesScored[T any](
 		out[i] = items[s.idx]
 	}
 	return out, scored
+}
+
+// withoutYear takes the release year off titles that end in it. A release of the
+// yearly event "Lantern Night 2018" names the year once, and the parser reads it
+// as the year alone.
+func withoutYear(titles []string, wanted string, year model.Year) []string {
+	suffix := " " + strconv.Itoa(int(year))
+	if year.IsNil() || strings.HasSuffix(wanted, suffix) {
+		return titles
+	}
+	out := make([]string, len(titles))
+	for i, t := range titles {
+		out[i] = strings.TrimSuffix(t, suffix)
+	}
+	return out
 }
 
 // sameLetters reports whether two normalized titles differ only in where their

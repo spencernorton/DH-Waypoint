@@ -290,6 +290,49 @@ func TestSeasonPackBackstop_PreservesConfirmedCompactSeasonPacks(t *testing.T) {
 	assert.Equal(t, model.Episodes{2: {}}, enriched.Episodes)
 }
 
+// A stored film with a similar title, or an alternate title from another year, is
+// just the fallback for the film that TMDB may know by that very title.
+func TestAdmissionLocalFilmNeedsItsTitle(t *testing.T) {
+	film := func(id, title string, year model.Year, aliases ...string) search.ContentResultItem {
+		c := model.Content{Type: model.ContentTypeMovie, Source: model.SourceTmdb, ID: id, Title: title, ReleaseYear: year, VoteCount: model.NewNullUint(50)}
+		for i, a := range aliases {
+			c.Attributes = append(c.Attributes, model.ContentAttribute{Source: model.SourceTmdb, Key: model.AltTitleAttributePrefix + strconv.Itoa(i), Value: a})
+		}
+		return search.ContentResultItem{Content: c}
+	}
+	event := []search.ContentResultItem{film("1", "Lantern Night 2019", 2019, "Lantern Night"), film("2", "Lantern Night 2018", 2018)}
+	for _, tc := range []struct {
+		items       []search.ContentResultItem
+		title       string
+		year        model.Year
+		want, tried string
+	}{
+		{[]search.ContentResultItem{film("1", "Synthetic Orbit", 2016)}, "Synthetic Orbit", 2016, "1", ""},
+		{[]search.ContentResultItem{film("1", "Synthetic Orbit", 2016)}, "Synthetic Orbit", 2015, "1", ""},
+		{[]search.ContentResultItem{film("1", "Synthetic Orbit", 2016)}, "Synthetic Orbits", 2016, "", "1"},
+		{[]search.ContentResultItem{film("1", "The Lamplighter", 2016, "Synthetic Orbit")}, "Synthetic Orbit", 2016, "1", ""},
+		{[]search.ContentResultItem{film("1", "The Lamplighter", 2016, "Synthetic Orbit")}, "Synthetic Orbit", 2015, "", "1"},
+		{event, "Lantern Night", 2018, "2", ""},
+		{event, "Lantern Night 2018", 2018, "2", ""},
+		{event[:1], "Lantern Night", 2018, "", "1"},
+	} {
+		ctx := WithSearchAbstainAmbiguousNoYear(t.Context(), true)
+		got, err := NewLocalSearch(stubContentBackend{items: tc.items}, Config{AltTitleMatch: true, FuzzyMatchEnabled: true}).ContentBySearch(ctx, model.ContentTypeMovie, tc.title, tc.year)
+		require.Equal(t, tc.want, got.ID, "%s %d", tc.title, tc.year)
+		if tc.tried != "" {
+			var tie *AmbiguousTitleError
+			require.ErrorAs(t, err, &tie)
+			require.Equal(t, tc.tried, tie.Likely.ID)
+		}
+	}
+	// TMDB's own hits lose the year the same way.
+	q := tmdbTitleQuery{title: "Lantern Night", year: 2018, fuzzy: true}
+	ranked, scores, err := q.rank([]tmdbCandidate{{id: 1, titles: []string{"Lantern Night 2019"}, penalty: 1}, {id: 2, titles: []string{"Lantern Night 2018"}}})
+	require.NoError(t, err)
+	require.EqualValues(t, 2, ranked[0].id)
+	require.Zero(t, scores[0].levDist)
+}
+
 // Without the tie rule of admission, votes only decide between equal years.
 func TestClassicLocalSearchPutsYearBeforeVotes(t *testing.T) {
 	film := func(id string, year model.Year, votes uint) search.ContentResultItem {

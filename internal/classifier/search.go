@@ -181,7 +181,7 @@ func (l localSearch) ContentBySearch(
 		baseTitle,
 		filtered,
 		func(item search.ContentResultItem) []string {
-			return contentMatchCandidates(item, l.altTitleMatch)
+			return withoutYear(contentMatchCandidates(item, l.altTitleMatch), baseTitle, year)
 		},
 		func(item search.ContentResultItem) int {
 			penalty := baseYearPenalty(item) + misfit[item.Content.Ref()]
@@ -214,9 +214,12 @@ func (l localSearch) ContentBySearch(
 			outdated = outdated || c.levDist <= scored[0].levDist && c.penalty < incompatibleYearPenalty && !seasonsKnown(ranked[i].Content)
 		}
 	}
-	// TMDB may know a namesake of the named year.
-	distant := baseYearPenalty(ranked[0]) >= distantYearPenalty
-	if ambiguous || outdated || distant || short > 0 {
+	// TMDB may know a namesake of the named year, or a work of that very title. The
+	// own title a year off is no reason to ask: films are often shown a year early.
+	yearOff := baseYearPenalty(ranked[0])
+	distant := yearOff >= distantYearPenalty
+	loose := scored[0].levDist > 0 || scored[0].alias && yearOff > 0
+	if ambiguous || outdated || distant || loose || short > 0 {
 		tie := &AmbiguousTitleError{}
 		if !ambiguous && !(exactOnly && distant) && (short == 0 || short < seasonsMissing && !exactOnly) {
 			tie.Likely = &best
