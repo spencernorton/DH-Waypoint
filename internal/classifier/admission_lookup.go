@@ -154,7 +154,7 @@ func LookupTMDBBySearch(
 		return model.Content{}, classification.ErrUnmatched
 	}
 	content, err := tmdbContentByID(ctx, client, false, ranked[0].id)
-	if ranked[0].stored != nil && errors.Is(err, classification.ErrUnmatched) {
+	if ranked[0].stored != nil && errors.Is(err, classification.ErrUnmatched) && (scores[0].levDist == 0 || scores[0].penalty == 0) {
 		return *ranked[0].stored, nil // deleted, but releases still refer to it
 	}
 	// A search result may lack a year or have an outdated release date.

@@ -12,6 +12,7 @@ import (
 	"github.com/anacrolix/torrent/types/infohash"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/spencernorton/DH-Waypoint/internal/evidence/liveness"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -263,38 +264,38 @@ func TestPostgresHealthyCyclePersistsAndClearsUnknown(t *testing.T) {
 }
 
 // While the tracker that gave a count is silent, the others may raise the count
-// but not lower or clear it.
+// but not lower or clear it. The torrent is not asked about again right away.
 func TestPostgresSilentTrackerKeepsItsCounts(t *testing.T) {
 	ctx := context.Background()
 	pool := seedsTestPool(t)
 	const quiet, other = "udp://t1.invalid:80", "udp://t2.invalid:80"
+	unknown, dead := scrapeItem{}, scrapeItem{Completed: 9}
 	answers := map[string]scrapeItem{}
 	want := map[string]*int32{}
 	for i, tc := range []struct {
-		best          string
-		age           string
-		answer, count int32 // -1: unknown
+		best, age string
+		answer    scrapeItem
+		count     int32 // -1: cleared
 	}{
-		{quiet, "2 days", -1, 50},
-		{quiet, "2 days", 3, 50},
-		{quiet, "2 days", 80, 80},
-		{quiet, "8 days", -1, -1},
-		{other, "2 days", -1, -1},
-		{other, "2 days", 3, 3},
+		{quiet, "2 days", unknown, 50},
+		{quiet, "2 days", dead, 50},
+		{quiet, "2 days", scrapeItem{Seeders: 3}, 50},
+		{quiet, "2 days", scrapeItem{Seeders: 80}, 80},
+		{quiet, "8 days", unknown, -1},
+		{other, "2 days", unknown, -1},
+		{other, "2 days", dead, 0},
+		{other, "2 days", scrapeItem{Seeders: 3}, 3},
 	} {
 		h := insertStaleSeededTorrent(t, pool, uint32(i+1), 50)
 		_, err := pool.Exec(ctx, `update torrent_tracker_seeds set best_tracker=$2,last_positive_at=now()-$3::text::interval where info_hash=$1`, h, tc.best, tc.age)
 		require.NoError(t, err)
-		if tc.answer >= 0 {
-			answers[string(h)] = scrapeItem{Seeders: tc.answer}
-		}
-		if tc.count >= 0 {
-			want[string(h)] = &tc.count
-		} else {
+		answers[string(h)], want[string(h)] = tc.answer, &tc.count
+		if tc.count < 0 {
 			want[string(h)] = nil
 		}
 	}
 	r := seedRunnerWithSeededRow(t, pool, []string{quiet, other, "udp://t3.invalid:80"})
+	r.liveness = liveness.NewStore(r.store.pool)
 	r.scraper.scrape = func(_ context.Context, trackerURL string, chunk []infohash.T) ([]scrapeItem, error) {
 		if trackerURL == quiet {
 			return nil, errors.New("no answer")
@@ -308,7 +309,11 @@ func TestPostgresSilentTrackerKeepsItsCounts(t *testing.T) {
 	st, err := r.RunBatch(ctx, true)
 	require.NoError(t, err)
 	require.Equal(t, 2, st.SourcesCleared)
-	require.Equal(t, 2, st.SourcesUpserted)
+	require.Equal(t, 3, st.SourcesUpserted)
+	require.Equal(t, 1, st.LivenessSuspect, "a zero says nothing about a count that is kept")
+	due, err := r.store.SelectStale(ctx, r.cfg.MinRescrapeAge, 16)
+	require.NoError(t, err)
+	require.Empty(t, due, "refresh-seeds runs until nothing is due")
 	for h, n := range want {
 		for _, table := range []string{"torrent_tracker_seeds", "torrent_contents"} {
 			var got *int32

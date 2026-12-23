@@ -544,24 +544,26 @@ func (s *Store) Persist(ctx context.Context, hashes [][]byte, outcomes map[strin
 	return
 }
 
-// heldCountsSQL finds the counts that came from a tracker which is silent now.
-// Often no other tracker knows the swarm, or not all of it, so the others may
-// raise such a count but not lower or clear it. That ends after a week.
-const heldCountsSQL = `
-select info_hash, seeders from torrent_tracker_seeds
-where info_hash = any($1) and best_tracker = any($2) and seeders > 0 and last_positive_at > now() - interval '7 days'`
+// holdCountsSQL finds the counts that came from a tracker which is silent now,
+// and marks them as checked. Often no other tracker knows the swarm, or not all
+// of it, so the others may raise such a count but not lower or clear it. That
+// ends after a week.
+const holdCountsSQL = `
+update torrent_tracker_seeds set checked_at = now()
+where info_hash = any($1) and best_tracker = any($2) and seeders > 0 and last_positive_at > now() - interval '7 days'
+returning info_hash, seeders`
 
 func persist(ctx context.Context, tx pgx.Tx, hashes [][]byte, outcomes map[string]*ScrapeOutcome, configuredTrackers int, silent []string) (upserted, cleared int, err error) {
 	held := map[string]int32{}
 	if len(silent) > 0 {
-		rows, e := tx.Query(ctx, heldCountsSQL, hashes, silent)
+		rows, e := tx.Query(ctx, holdCountsSQL, hashes, silent)
 		if e != nil {
-			return 0, 0, fmt.Errorf("seeds: held counts: %w", e)
+			return 0, 0, fmt.Errorf("seeds: hold counts: %w", e)
 		}
 		var h []byte
 		var seeders int32
 		if _, e = pgx.ForEachRow(rows, []any{&h, &seeders}, func() error { held[string(h)] = seeders; return nil }); e != nil {
-			return 0, 0, fmt.Errorf("seeds: held counts: %w", e)
+			return 0, 0, fmt.Errorf("seeds: hold counts: %w", e)
 		}
 	}
 	const (
@@ -575,7 +577,10 @@ func persist(ctx context.Context, tx pgx.Tx, hashes [][]byte, outcomes map[strin
 		o := outcomes[string(h)]
 		trackerKnown := o != nil && o.TrackerKnown
 		if was, ok := held[string(h)]; ok && (!trackerKnown || o.Seeders < was) {
-			continue // it stays due, so the next lap asks again
+			if trackerKnown && !o.Positive() {
+				delete(outcomes, string(h)) // nor is their zero a sign of a dead swarm
+			}
+			continue
 		}
 		if !trackerKnown && configuredTrackers > 0 {
 			responded := 0
