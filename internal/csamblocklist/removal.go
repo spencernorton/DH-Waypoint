@@ -120,6 +120,7 @@ delete from processor_jobs where job_id in (select job_id from doomed)`},
 	{"release_field_repair_journal", `delete from release_field_repair_journal where info_hash=any($1)`},
 	{"catalogue_policy_shadow", `delete from catalogue_policy_shadow where info_hash=any($1)`},
 	{"eval_frozen", `delete from eval_frozen where info_hash=any($1)`},
+	{"origin_pin_holds", `delete from origin_pin_holds where info_hash=any($1)`},
 	{"private_torrent_files", `delete from private_torrent_files where info_hash=any($1)`},
 	// A recovery snapshot is a full copy. Blanking it leaves the ledger and
 	// its budget as they are, and a restore of it then fails as a conflict.

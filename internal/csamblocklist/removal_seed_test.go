@@ -88,6 +88,8 @@ var removalSeed = []struct{ table, sql string }{
  select $1::bytea,jsonb_build_object('name',$2::text,'path',$3::text)`},
 	{"eval_frozen", `insert into eval_frozen(segment,info_hash,name,expected)
  select 'seed',$1::bytea,$2::text,jsonb_build_object('name',$2::text,'path',$3::text)`},
+	{"origin_pin_holds", `insert into origin_pin_holds(info_hash,origin_id,release_slug)
+ select $1::bytea,'origin.example.invalid',$2::text where $3::text is not null`},
 	{"private_torrent_files", `insert into private_torrent_files(info_hash,torrent_file)
  select $1::bytea,convert_to($2::text||' '||$3::text,'UTF8')`},
 	{"torrent_verdict_events", `insert into torrent_verdict_events(info_hash,verdict,mechanism,reason,evidence)
