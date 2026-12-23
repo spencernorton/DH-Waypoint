@@ -27,6 +27,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/torznab/adapter"
 	torznabhttp "github.com/spencernorton/DH-Waypoint/internal/torznab/httpserver"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // TestAudienceIsolationAndOriginPinRevocationAcrossAllSurfaces verifies Stage 3's
@@ -263,6 +264,23 @@ func runAudienceIsolationSuite(t *testing.T, withPayload bool) {
 		require.Contains(t, wPubRest.Header().Values("Vary"), "Authorization")
 		require.Contains(t, wPubRest.Header().Values("Vary"), serving.HeaderMemberToken)
 		require.Equal(t, 200, doReq(http.MethodGet, "/api/v1/torrents/"+hBook.String(), "", badAuth.auth, badAuth.hdr).Code)
+	}
+
+	// An English-only listing that does not review book text lists no books, and
+	// one that requires neither lists every approved book.
+	for _, tc := range []struct {
+		audio bool
+		want  []protocol.InfoHash
+	}{{true, nil}, {false, []protocol.InfoHash{hBook, hBookNonEn}}} {
+		bookCfg := cfg
+		bookCfg.RequireBookEnglishText, bookCfg.RequireEnglishMainAudio = false, tc.audio
+		bookPolicy, err := serving.NewPolicy(bookCfg, []string{"syntheticadult"}, []string{"mkv"})
+		require.NoError(t, err)
+		var got []protocol.InfoHash
+		require.NoError(t, q.Torrent.UnderlyingDB().Session(&gorm.Session{NewDB: true}).Table("torrents").
+			Where(bookPolicy.TorrentCondition("torrents")).Where("info_hash IN ?", [][]byte{hBook.Bytes(), hBookNonEn.Bytes()}).
+			Pluck("info_hash", &got).Error)
+		require.ElementsMatch(t, tc.want, got, "audio required=%v", tc.audio)
 	}
 
 	// P0-1: Even when RequiredProcessor == "", public queries MUST NOT expose member_only hashes!

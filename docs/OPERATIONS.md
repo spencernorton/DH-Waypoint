@@ -206,6 +206,7 @@ and [troubleshooting](troubleshooting.md) for further operational guidance.
 
 Set `SERVING_REQUIRE_ENGLISH_MAIN_AUDIO=true` with a pinned required publication
 processor to limit consumer results to English-audio films and series.
+Approved ebooks are listed too only with `SERVING_REQUIRE_BOOK_ENGLISH_TEXT=true`.
 The processor must supply a completed language proposal with English in its
 audio list, a boolean anime decision, a film or series category and a positive
 release audio decision. The matching fields in the result trace are
