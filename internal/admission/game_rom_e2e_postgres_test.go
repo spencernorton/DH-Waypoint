@@ -320,16 +320,18 @@ func TestGameROMAdmissionAudienceIsolationAndTorznabE2EPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, cat4050.Channel.Items, "cat=4050 PC/Games must exclude console ROMs")
 
-	// P1-1: Verify partial indexes remain eligible under generic pgx prepared plans.
+	// P1-1: Verify partial indexes remain eligible under generic pgx prepared plans
+	// on both PostgreSQL 16 and PostgreSQL 18 (real ORDER BY published_at DESC shape).
 	require.NoError(t, gdb.Transaction(func(tx *gorm.DB) error {
 		require.NoError(t, tx.Exec(`SET LOCAL plan_cache_mode = force_generic_plan`).Error)
 		require.NoError(t, tx.Exec(`SET LOCAL enable_seqscan = off`).Error)
+		require.NoError(t, tx.Exec(`SET LOCAL enable_bitmapscan = off`).Error)
 		var planLines []string
 		require.NoError(t, tx.Raw(`EXPLAIN SELECT 1 FROM content_attributes WHERE content_type = 'game' AND source = 'igdb' AND key = 'id' AND value IN (?)`, "26758").Scan(&planLines).Error)
 		require.Contains(t, strings.Join(planLines, "\n"), "content_attributes_identifier_lookup_idx")
 
 		planLines = nil
-		require.NoError(t, tx.Raw(`EXPLAIN SELECT 1 FROM torrent_contents WHERE content_type = 'game' AND release_attributes->>'gamePlatform' IS NOT NULL AND (release_attributes->>'gamePlatform') IN (?, ?)`, "switch", "ps5").Scan(&planLines).Error)
+		require.NoError(t, tx.Raw(`EXPLAIN SELECT info_hash FROM torrent_contents WHERE content_type = 'game' AND release_attributes->>'gamePlatform' IS NOT NULL AND (release_attributes->>'gamePlatform') = ? ORDER BY published_at DESC LIMIT 20`, "switch").Scan(&planLines).Error)
 		require.Contains(t, strings.Join(planLines, "\n"), "torrent_contents_game_platform_idx")
 		return nil
 	}))
