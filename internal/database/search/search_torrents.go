@@ -37,7 +37,7 @@ func (s search) Torrents(ctx context.Context, options ...query.Option) (Torrents
 		func(ctx context.Context, q *dao.Query) query.SubQuery {
 			base := q.Torrent.WithContext(ctx).ReadDB()
 			if s.adultPolicy != nil {
-				predicate := s.adultPolicy.TorrentCondition(model.TableNameTorrent)
+				predicate := s.adultPolicy.TorrentConditionForContext(ctx, model.TableNameTorrent)
 				base = base.Scopes(func(d gen.Dao) gen.Dao {
 					do := d.(*gen.DO)
 					do.ReplaceDB(do.UnderlyingDB().Where(predicate))
@@ -171,7 +171,7 @@ func (s search) TorrentSuggestTags(
 		func(ctx context.Context, q *dao.Query) query.SubQuery {
 			base := q.TorrentTag.WithContext(ctx).ReadDB()
 			if s.adultPolicy != nil {
-				predicate := s.adultPolicy.TorrentCondition(model.TableNameTorrentTag)
+				predicate := s.adultPolicy.TorrentConditionForContext(ctx, model.TableNameTorrentTag)
 				base = base.Scopes(func(d gen.Dao) gen.Dao {
 					do := d.(*gen.DO)
 					do.ReplaceDB(do.UnderlyingDB().Where(predicate))

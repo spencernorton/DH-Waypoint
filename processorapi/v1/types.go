@@ -8,6 +8,12 @@ import (
 
 const Contract = "dh-waypoint.processor.v1"
 
+// FeatureFullFileSummaryV1 advertises that a processor accepts and evaluates
+// Input.FullFileSummary (computed across 100% of metainfo entries prior to any
+// sample truncation). Admission fails closed for multi-file games and
+// over-threshold torrents when a processor does not advertise this feature.
+const FeatureFullFileSummaryV1 = "full_file_summary_v1"
+
 type Stage string
 
 const (
@@ -155,6 +161,7 @@ type Manifest struct {
 	Contract            string          `json:"contract"`
 	Processor           Identity        `json:"processor"`
 	Capabilities        []Stage         `json:"capabilities"`
+	Features            []string        `json:"features,omitempty"`
 	ConfigurationSchema json.RawMessage `json:"configuration_schema"`
 	Qualification       string          `json:"qualification"` // informational: unqualified, synthetic, qualified
 }
@@ -242,6 +249,20 @@ type SwarmInput struct {
 	AliveSource         string             `json:"alive_source,omitempty"`
 	OutcomePriors       []PriorObservation `json:"outcome_priors,omitempty"`
 }
+// FullFileSummary carries deterministic counters computed across 100% of
+// torrent metainfo entries (before any file-list truncation) so external policy
+// engines can enforce structural invariants even on multi-thousand-file trees.
+type FullFileSummary struct {
+	TotalFiles         int64  `json:"total_files"`
+	PaddingFilesCount  int64  `json:"padding_files_count"`
+	PaddingBytes       int64  `json:"padding_bytes"`
+	HardDropperCount   int64  `json:"hard_dropper_count"`
+	CarrierCount       int64  `json:"carrier_count"`
+	MaxVideoBytes      int64  `json:"max_video_bytes"`
+	FullFileListSHA256 string `json:"full_file_list_sha256"`
+	ScannerVersion     string `json:"scanner_version"`
+}
+
 type Input struct {
 	InfoHash          string              `json:"info_hash"`
 	Name              string              `json:"name"`
@@ -250,6 +271,7 @@ type Input struct {
 	FileCount         *int64              `json:"file_count"`
 	Extension         *string             `json:"extension"`
 	FilesComplete     bool                `json:"files_complete"`
+	FullFileSummary   *FullFileSummary    `json:"full_file_summary,omitempty"`
 	Deterministic     Deterministic       `json:"deterministic"`
 	Candidates        []Candidate         `json:"candidates"`
 	PriorResults      []Result            `json:"prior_results"`

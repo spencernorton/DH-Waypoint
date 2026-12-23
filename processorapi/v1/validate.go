@@ -188,6 +188,16 @@ func (m Manifest) Validate() error {
 		}
 		seen[s] = true
 	}
+	if len(m.Features) > 16 {
+		return errors.New("invalid_features")
+	}
+	seenFeat := map[string]bool{}
+	for _, feat := range m.Features {
+		if !token.MatchString(feat) || seenFeat[feat] {
+			return errors.New("invalid_features")
+		}
+		seenFeat[feat] = true
+	}
 	if !slices.Contains([]string{"unqualified", "synthetic", "qualified"}, m.Qualification) {
 		return errors.New("invalid_qualification")
 	}
@@ -243,6 +253,18 @@ func (j Job) Validate() error {
 	}
 	if e := j.Processor.Validate(); e != nil {
 		return e
+	}
+	if s := j.Input.FullFileSummary; s != nil {
+		if s.TotalFiles < 0 || s.PaddingFilesCount < 0 || s.PaddingBytes < 0 ||
+			s.HardDropperCount < 0 || s.CarrierCount < 0 || s.MaxVideoBytes < 0 {
+			return errors.New("invalid_full_file_summary")
+		}
+		if s.FullFileListSHA256 != "" && !hash.MatchString(s.FullFileListSHA256) {
+			return errors.New("invalid_full_file_summary")
+		}
+		if s.ScannerVersion == "" || !token.MatchString(s.ScannerVersion) {
+			return errors.New("invalid_full_file_summary")
+		}
 	}
 	var configuration map[string]json.RawMessage
 	if e := json.Unmarshal(j.Configuration, &configuration); e != nil || configuration == nil {

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add independent per-family Stage 0 screening (`video`, `audio`, `book`, `game_rom`, opt-in `game_pc`), explicit `full_file_summary_v1` processor capability handshaking with full game file-bundle persistence, fail-closed multi-family payload validation, review-bound SQL family and live `origin_pins` serving gates, server-side `audience` (`public` vs `member_only`) enforcement across PostgreSQL, DH-TMS, GraphQL, REST, and Torznab, and selective non-safety negative-cache purging for family expansions.
 - Fall back to a strict opposite-type audio-video catalog lookup (`movie <-> tv_show`) when primary Stage 2 mapping finds no match without an ambiguous primary-type tie and no structural markers lock the original type, reconciling globally unique IMDb IDs or exact-title/exact-year and strictly episode-feasible TV matches while blocking multi-film packs, type-scoped TMDB/TVDB cross-namespace lookups, and popularity-tie guesses.
 
 ## 7.4.3 — 2026-12-23

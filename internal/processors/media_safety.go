@@ -5,7 +5,71 @@ import (
 	"unicode"
 )
 
+const (
+	FamilyVideo   = "video"
+	FamilyAudio   = "audio"
+	FamilyBook    = "book"
+	FamilyGameROM = "game_rom"
+	FamilyGamePC  = "game_pc"
+
+	// Stage0ScannerVersion tags deterministic Stage 0 full-file scans so future
+	// rule changes can invalidate stale scan receipts cleanly.
+	Stage0ScannerVersion = "stage0-v2"
+)
+
 var (
+	videoMediaExts = map[string]struct{}{
+		"mkv": {}, "mp4": {}, "avi": {}, "mov": {}, "m4v": {},
+		"wmv": {}, "webm": {}, "ts": {}, "m2ts": {}, "mpg": {},
+		"mpeg": {}, "vob": {}, "flv": {}, "ogm": {},
+	}
+	audioMediaExts = map[string]struct{}{
+		"mp3": {}, "flac": {}, "aac": {}, "ogg": {}, "opus": {},
+		"m4a": {}, "m4b": {}, "wav": {}, "alac": {}, "wma": {},
+	}
+	// Book releases admit standalone ebook formats only; archives and comic
+	// containers are held out of the strict book lane.
+	bookPayloadExts = map[string]struct{}{
+		"epub": {}, "azw3": {}, "mobi": {}, "pdf": {},
+	}
+	// Console-exclusive ROM formats only. Raw .iso and .bin images are held out
+	// of game_rom until full decode + DAT hash verification exists so host
+	// malware ISOs can never masquerade as console ROMs.
+	gameROMExts = map[string]struct{}{
+		"nsp": {}, "xci": {}, "nsz": {}, "xcz": {}, "rvz": {},
+		"chd": {}, "cia": {}, "3ds": {}, "nds": {}, "gba": {},
+		"gbc": {}, "gb": {}, "nes": {}, "sfc": {}, "smc": {},
+		"n64": {}, "z64": {}, "pbp": {}, "cso": {}, "wbfs": {},
+		"gdi": {},
+	}
+	// Hard dropper script/shortcut extensions are forbidden across every family,
+	// including game_pc and software.
+	hardDropperExts = map[string]struct{}{
+		"lnk": {}, "vbs": {}, "vbe": {}, "jse": {}, "wsf": {},
+		"wsh": {}, "hta": {}, "pif": {}, "scr": {}, "cpl": {},
+		"msc": {},
+	}
+	// Host executable, script, library, installer, and disk-image carriers
+	// forbidden across video, audio, book, and game_rom families.
+	hostCarrierExts = map[string]struct{}{
+		"exe": {}, "scr": {}, "com": {}, "pif": {}, "bat": {}, "cmd": {},
+		"ps1": {}, "vbs": {}, "vbe": {}, "js": {}, "jse": {}, "lnk": {},
+		"hta": {}, "msi": {}, "msix": {}, "dll": {}, "cpl": {}, "jar": {},
+		"wsf": {}, "wsh": {}, "msc": {}, "scf": {}, "url": {}, "sh": {},
+		"apk": {}, "pkg": {}, "appimage": {}, "chm": {}, "reg": {},
+		"docm": {}, "xlsm": {}, "pptm": {}, "img": {}, "vhd": {}, "vhdx": {},
+		"iso": {}, "dmg": {},
+	}
+	// PC game payload signals used only when the opt-in game_pc family is
+	// explicitly enabled.
+	gamePCPayloadExts = map[string]struct{}{
+		"exe": {}, "msi": {}, "iso": {}, "bin": {}, "pak": {},
+		"vpk": {}, "bsa": {}, "ba2": {}, "rpf": {}, "wad": {},
+		"forge": {}, "uasset": {}, "unity3d": {}, "pck": {}, "cas": {},
+		"dat": {}, "cab": {}, "arc": {}, "gog": {}, "rar": {},
+		"zip": {}, "7z": {}, "sh": {}, "appimage": {}, "dmg": {},
+		"pkg": {},
+	}
 	dangerousMediaExts = map[string]struct{}{
 		"exe": {}, "scr": {}, "com": {}, "pif": {}, "bat": {}, "cmd": {},
 		"ps1": {}, "vbs": {}, "vbe": {}, "js": {}, "jse": {}, "lnk": {},
@@ -53,8 +117,58 @@ func ValidateMediaPath(path string) (base, ext string, safe bool) {
 	return base, ext, true
 }
 
+// IsVideoMediaExt reports whether ext is an admitted video container extension.
+func IsVideoMediaExt(ext string) bool {
+	_, ok := videoMediaExts[ext]
+	return ok
+}
+
+// IsAudioMediaExt reports whether ext is an admitted audio container extension.
+func IsAudioMediaExt(ext string) bool {
+	_, ok := audioMediaExts[ext]
+	return ok
+}
+
+// IsBookPayloadExt reports whether ext is an admitted standalone ebook format.
+func IsBookPayloadExt(ext string) bool {
+	_, ok := bookPayloadExts[ext]
+	return ok
+}
+
+// IsBookSidecarExt reports whether ext is a benign sidecar allowed in book releases.
+func IsBookSidecarExt(ext string) bool {
+	if IsAllowedMediaSidecarExt(ext) {
+		return true
+	}
+	return ext == "opf"
+}
+
+// IsGameROMExt reports whether ext is a console-exclusive ROM format (excludes raw .iso/.bin).
+func IsGameROMExt(ext string) bool {
+	_, ok := gameROMExts[ext]
+	return ok
+}
+
+// IsHardDropperExt reports whether ext is an unconditional script/shortcut dropper extension.
+func IsHardDropperExt(ext string) bool {
+	_, ok := hardDropperExts[ext]
+	return ok
+}
+
+// IsHostCarrierExt reports whether ext is a host executable, script, library, or disk image.
+func IsHostCarrierExt(ext string) bool {
+	_, ok := hostCarrierExts[ext]
+	return ok
+}
+
+// IsGamePCPayloadExt reports whether ext is a recognized PC game installer, archive, or asset container.
+func IsGamePCPayloadExt(ext string) bool {
+	_, ok := gamePCPayloadExts[ext]
+	return ok
+}
+
 // IsDangerousMediaExt reports whether ext is an executable, script, or archive
-// extension forbidden inside media releases.
+// extension forbidden inside video, audio, book, and game_rom releases.
 func IsDangerousMediaExt(ext string) bool {
 	_, ok := dangerousMediaExts[ext]
 	return ok

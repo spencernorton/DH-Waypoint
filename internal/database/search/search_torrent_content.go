@@ -90,7 +90,7 @@ func (s search) torrentContent(ctx context.Context, serial bool, options ...quer
 	}
 	if hasPayloadGate {
 		prefixOptions = append(prefixOptions, query.WithoutRelevanceCap())
-		if gate, ok := s.adultPolicy.PayloadGateCondition(model.TableNameTorrentContent); ok {
+		if gate, ok := s.adultPolicy.PayloadGateConditionForContext(ctx, model.TableNameTorrentContent); ok {
 			prefixOptions = append(prefixOptions, query.WithPayloadGatePrefix(gate))
 		}
 	}
@@ -118,9 +118,9 @@ func (s search) torrentContent(ctx context.Context, serial bool, options ...quer
 			base := q.TorrentContent.WithContext(ctx).ReadDB()
 			candidates := q.TorrentContent.WithContext(ctx).ReadDB()
 			if s.adultPolicy != nil {
-				predicate := s.adultPolicy.TorrentCondition(model.TableNameTorrentContent)
+				predicate := s.adultPolicy.TorrentConditionForContext(ctx, model.TableNameTorrentContent)
 				if pointReview {
-					predicate = s.adultPolicy.CandidateTorrentCondition(model.TableNameTorrentContent)
+					predicate = s.adultPolicy.CandidateTorrentConditionForContext(ctx, model.TableNameTorrentContent)
 				}
 				base = base.Scopes(func(d gen.Dao) gen.Dao {
 					do := d.(*gen.DO)
@@ -134,7 +134,7 @@ func (s search) torrentContent(ctx context.Context, serial bool, options ...quer
 			if s.adultPolicy != nil {
 				// The candidate superset shares the same stored rows and client
 				// filters. The complete serving policy remains on every winner.
-				if gate, ok := s.adultPolicy.PayloadGateCondition(model.TableNameTorrentContent); ok {
+				if gate, ok := s.adultPolicy.PayloadGateConditionForContext(ctx, model.TableNameTorrentContent); ok {
 					candidates = candidates.Scopes(func(d gen.Dao) gen.Dao {
 						do := d.(*gen.DO)
 						do.ReplaceDB(do.UnderlyingDB().Where(gate))

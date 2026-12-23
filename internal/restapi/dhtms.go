@@ -43,6 +43,12 @@ func (a *API) tryHandleV1SearchDHTMS(c *gin.Context) bool {
 	if !a.dhtmsEligibleBase() {
 		return false
 	}
+	// dh-tmsd strictly serves AudiencePublic records; member-authenticated
+	// queries bypass to PostgreSQL.
+	if serving.CallerAudienceFromContext(c.Request.Context()) == serving.AudienceMemberOnly {
+		a.dhtmsMetrics.RecordRead("rest_v1", "bypass")
+		return false
+	}
 	// Bypass to PostgreSQL when PG-only filters or explicit cursor/sort options are requested.
 	if strings.TrimSpace(c.Query("cursor")) != "" ||
 		strings.TrimSpace(c.Query("hdr")) != "" ||
@@ -397,6 +403,10 @@ func (a *API) tryHandleV1SearchDHTMS(c *gin.Context) bool {
 
 func (a *API) tryHandleV2SearchDHTMS(c *gin.Context, text, afterHex string, limit uint) bool {
 	if !a.dhtmsEligibleBase() {
+		return false
+	}
+	if serving.CallerAudienceFromContext(c.Request.Context()) == serving.AudienceMemberOnly {
+		a.dhtmsMetrics.RecordRead("rest_v2", "bypass")
 		return false
 	}
 	tier := dhtms.TierForPolicy(a.servingPolicy)

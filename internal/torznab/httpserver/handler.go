@@ -11,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
+	"github.com/spencernorton/DH-Waypoint/internal/serving"
 	"github.com/spencernorton/DH-Waypoint/internal/torznab"
 )
 
@@ -133,7 +134,14 @@ func (h handler) handleSearch(ctx *gin.Context, profile torznab.Profile, tp stri
 		offset.Uint = off
 	}
 
-	reqCtx := ctx.Request.Context()
+	aud := resolvedAudience(ctx)
+	if h.config.MemberAPIKeys != "" {
+		ctx.Writer.Header().Add("Vary", headerAPIKey)
+	}
+	if aud == serving.AudienceMemberOnly {
+		ctx.Header("Cache-Control", "private, no-store")
+	}
+	reqCtx := serving.WithCallerAudience(ctx.Request.Context(), aud)
 	if h.config.RequestTimeout > 0 {
 		if _, hasDeadline := reqCtx.Deadline(); !hasDeadline {
 			var cancel context.CancelFunc

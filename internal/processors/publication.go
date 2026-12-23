@@ -71,19 +71,20 @@ func fileEvidenceReason(src source) string {
 }
 
 func publicationPayloadReason(src source, kind string) string {
+	return publicationPayloadReasonForFamily(src, kind, "")
+}
+
+func publicationPayloadReasonForFamily(src source, kind, family string) string {
 	if reason := fileEvidenceReason(src); reason != "" {
 		return reason
 	}
 	if kind == "" || kind == "unknown" {
 		return "unresolved_content_type"
 	}
-	if kind != "movie" && kind != "tv_show" && kind != "xxx" && kind != "music" && kind != "audiobook" {
-		return ""
-	}
 	if slices.Contains(src.Tags, model.UnsafeFileAttributesTag) {
 		return "unsafe_file_attributes"
 	}
-	paths := []string{}
+	paths := make([]string, 0, max(1, len(src.Files)))
 	if src.FilesStatus == "single" {
 		paths = append(paths, src.Name)
 	} else {
@@ -91,29 +92,133 @@ func publicationPayloadReason(src source, kind string) string {
 			paths = append(paths, f.Path)
 		}
 	}
-	mediaBytes := int64(0)
-	for index, p := range paths {
-		base, ext, safe := ValidateMediaPath(p)
-		if !safe {
-			return "unsafe_media_path"
+	fileSize := func(idx int) int64 {
+		if src.FilesStatus == "single" {
+			return src.Size
 		}
-		if IsDangerousMediaExt(ext) {
-			return "unsafe_media_payload"
-		}
-		if format, _ := mediaProbeFormat(base, kind); format != "" {
-			if src.FilesStatus == "single" {
-				mediaBytes = src.Size
-			} else {
-				mediaBytes += src.Files[index].Size
+		return src.Files[idx].Size
+	}
+
+	switch kind {
+	case "movie", "tv_show", "xxx", "music", "audiobook":
+		mediaBytes := int64(0)
+		for index, p := range paths {
+			base, ext, safe := ValidateMediaPath(p)
+			if !safe {
+				return "unsafe_media_path"
 			}
-		} else if !IsAllowedMediaSidecarExt(ext) {
-			return "unsupported_media_sidecar"
+			if IsDangerousMediaExt(ext) {
+				return "unsafe_media_payload"
+			}
+			if format, _ := mediaProbeFormat(base, kind); format != "" {
+				mediaBytes += fileSize(index)
+			} else if !IsAllowedMediaSidecarExt(ext) {
+				return "unsupported_media_sidecar"
+			}
 		}
+		if mediaBytes <= src.Size/2 {
+			return "missing_media_payload"
+		}
+		return ""
+
+	case "ebook":
+		if family != "" && family != FamilyBook {
+			return "family_content_type_mismatch"
+		}
+		bookBytes := int64(0)
+		for index, p := range paths {
+			_, ext, safe := ValidateMediaPath(p)
+			if !safe {
+				return "unsafe_media_path"
+			}
+			if IsDangerousMediaExt(ext) {
+				return "unsafe_media_payload"
+			}
+			if IsBookPayloadExt(ext) {
+				bookBytes += fileSize(index)
+			} else if !IsBookSidecarExt(ext) {
+				return "unsupported_media_sidecar"
+			}
+		}
+		if bookBytes <= src.Size/2 {
+			return "missing_media_payload"
+		}
+		return ""
+
+	case "game":
+		if family == FamilyGamePC {
+			pcPayloadBytes := int64(0)
+			videoBytes := int64(0)
+			const minTSVideoBytes int64 = 2 * 1024 * 1024
+			for index, p := range paths {
+				_, ext, safe := ValidateMediaPath(p)
+				if !safe {
+					return "unsafe_media_path"
+				}
+				if IsHardDropperExt(ext) {
+					return "unsafe_media_payload"
+				}
+				sz := fileSize(index)
+				if IsVideoMediaExt(ext) && !(ext == "ts" && sz < minTSVideoBytes) {
+					videoBytes += sz
+				}
+				if IsGamePCPayloadExt(ext) {
+					pcPayloadBytes += sz
+				}
+			}
+			// Reject dominant-video + carrier lures even under game_pc.
+			if videoBytes > src.Size/2 {
+				return "unsafe_media_payload"
+			}
+			if pcPayloadBytes == 0 {
+				return "missing_media_payload"
+			}
+			return ""
+		}
+		if family != "" && family != FamilyGameROM {
+			return "family_content_type_mismatch"
+		}
+		// Default/game_rom profile: strictly console-exclusive ROM formats with
+		// zero host executables, scripts, DLLs, or archives.
+		romBytes := int64(0)
+		for index, p := range paths {
+			_, ext, safe := ValidateMediaPath(p)
+			if !safe {
+				return "unsafe_media_path"
+			}
+			if IsDangerousMediaExt(ext) {
+				return "unsafe_media_payload"
+			}
+			if IsGameROMExt(ext) {
+				romBytes += fileSize(index)
+			} else if !IsAllowedMediaSidecarExt(ext) {
+				return "unsupported_media_sidecar"
+			}
+		}
+		if romBytes <= src.Size/2 {
+			return "missing_media_payload"
+		}
+		return ""
+
+	case "software":
+		for _, p := range paths {
+			if p == "" && src.FilesStatus == "single" {
+				continue
+			}
+			_, ext, safe := ValidateMediaPath(p)
+			if !safe {
+				return "unsafe_media_path"
+			}
+			if IsHardDropperExt(ext) {
+				return "unsafe_media_payload"
+			}
+		}
+		return ""
+
+	default:
+		// Fail closed on unrecognized or unverified content types.
+		return "unsupported_content_type"
 	}
-	if mediaBytes <= src.Size/2 {
-		return "missing_media_payload"
-	}
-	return ""
 }
 
 // Called in the same transaction as validated core application. Shadow,
@@ -168,7 +273,42 @@ func (s *Store) recordPublicationReviews(ctx context.Context, tx pgx.Tx, l Lease
 		if err != nil {
 			return err
 		}
-		if hasRevCap {
+		hasMultiFam, err := tableHasColumn(ctx, tx, "processor_publication_reviews", "approved_family")
+		if err != nil {
+			return err
+		}
+		var (
+			approvedFamily *string
+			approvedCT     *string
+			audience       = string(serving.AudiencePublic)
+			enqueueVideo   = true
+		)
+		switch kind {
+		case "movie", "tv_show":
+			f := FamilyVideo
+			ct := kind
+			approvedFamily = &f
+			approvedCT = &ct
+		case "ebook":
+			f := FamilyBook
+			ct := "ebook"
+			approvedFamily = &f
+			approvedCT = &ct
+			enqueueVideo = false
+		case "game":
+			f := FamilyGameROM
+			ct := "game"
+			approvedFamily = &f
+			approvedCT = &ct
+			audience = string(serving.AudienceMemberOnly)
+			enqueueVideo = false
+		}
+		if hasRevCap && hasMultiFam {
+			_, err = tx.Exec(ctx, `INSERT INTO processor_publication_reviews(info_hash,processor_id,source_revision,execution_generation,safety_generation,policy_generation,core_generation,mmgl_generation,processor_identity,approved,reason,job_id,policy_contract,approved_family,approved_content_type,audience)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT(info_hash,processor_id) DO UPDATE SET
+ source_revision=$3,execution_generation=$4,safety_generation=$5,policy_generation=$6,core_generation=$7,mmgl_generation=$8,processor_identity=$9,approved=$10,reason=$11,job_id=$12,policy_contract=$13,approved_family=$14,approved_content_type=$15,audience=$16,evaluated_at=clock_timestamp()`,
+				l.Hash, st.Entry.ID, src.PublicationRevision, st.Entry.ExecutionGeneration, sGen, pGen, cGen, mGen, string(identity), approved, reason, l.ID, serving.PublicationReviewPolicy, approvedFamily, approvedCT, audience)
+		} else if hasRevCap {
 			_, err = tx.Exec(ctx, `INSERT INTO processor_publication_reviews(info_hash,processor_id,source_revision,execution_generation,safety_generation,policy_generation,core_generation,mmgl_generation,processor_identity,approved,reason,job_id,policy_contract)
  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(info_hash,processor_id) DO UPDATE SET
  source_revision=$3,execution_generation=$4,safety_generation=$5,policy_generation=$6,core_generation=$7,mmgl_generation=$8,processor_identity=$9,approved=$10,reason=$11,job_id=$12,policy_contract=$13,evaluated_at=clock_timestamp()`, l.Hash, st.Entry.ID, src.PublicationRevision, st.Entry.ExecutionGeneration, sGen, pGen, cGen, mGen, string(identity), approved, reason, l.ID, serving.PublicationReviewPolicy)
@@ -180,7 +320,7 @@ func (s *Store) recordPublicationReviews(ctx context.Context, tx pgx.Tx, l Lease
 		if err != nil {
 			return err
 		}
-		if st.Entry.ID == s.publication.RequiredProcessor && approved {
+		if st.Entry.ID == s.publication.RequiredProcessor && approved && enqueueVideo {
 			if err = s.enqueuePayload(ctx, tx, l.Hash, src.PublicationRevision); err != nil {
 				return err
 			}

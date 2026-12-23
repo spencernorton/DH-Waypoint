@@ -23,6 +23,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo/banning"
+	"github.com/spencernorton/DH-Waypoint/internal/serving"
 	"github.com/spencernorton/DH-Waypoint/internal/tmdb"
 	v1 "github.com/spencernorton/DH-Waypoint/processorapi/v1"
 	"go.uber.org/zap"
@@ -32,6 +33,11 @@ import (
 // publication_release_audio_v1() function rejected a candidate's release-level
 // English audio proof during Stage 3 commit, causing rollback without DB writes.
 var ErrReleaseAudioRejected = errors.New("admission: release_audio_v1 rejected")
+
+// ErrReleaseTextLangRejected indicates PostgreSQL's fail-closed
+// publication_text_lang_for_review_v1() function rejected a book candidate
+// when RequireBookEnglishText is enabled, rolling back without DB writes.
+var ErrReleaseTextLangRejected = errors.New("admission: release_text_lang_v1 rejected")
 
 // IngestItem is a BEP-9 fetched torrent submitted by the crawler or offline replay.
 type IngestItem struct {
@@ -52,12 +58,17 @@ type ProcessorTarget struct {
 	AuthEnv             string
 	Identity            v1.Identity
 	Capabilities        []v1.Stage
+	Features            []string
 	Configuration       json.RawMessage
 	ExecutionGeneration int64
 	SafetyGeneration    int64
 	PolicyGeneration    int64
 	CoreGeneration      int64
 	MMGLGeneration      int64
+}
+
+func (t ProcessorTarget) HasFeature(feature string) bool {
+	return slices.Contains(t.Features, feature)
 }
 
 // ProcessorCaller abstracts external processor lookup and batched HTTP dispatch.
@@ -78,6 +89,10 @@ type AdmittedRelease struct {
 	Seeders         *uint
 	Leechers        *uint
 	EnglishDub      bool
+	ApprovedFamily  string
+	Audience        serving.Audience
+	OriginPinID     *int64
+	FullFileSummary v1.FullFileSummary
 }
 
 // AdmitCommitter persists a single verified mapped release in one PG transaction.
@@ -513,11 +528,35 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 		return outcomes
 	}
 
+	// Enforce explicit full_file_summary_v1 processor capability handshake:
+	// fail closed for game families or torrents exceeding saveFilesThreshold
+	// when the active processor does not advertise full_file_summary_v1.
+	supportsFullSummary := target.HasFeature(v1.FeatureFullFileSummaryV1)
+	eligible := make([]stage1Candidate, 0, len(survivors))
+	for _, c := range survivors {
+		if p.requiresFullFileSummary(c.s0) && !supportsFullSummary {
+			p.metrics.ObserveStage("stage1", "defer", "processor_missing_full_file_summary_v1")
+			p.enqueueRetry(c.item, 30*time.Second)
+			outcomes[c.idx] = StageOutcome{
+				Identity: c.identity,
+				Deferred: true,
+				Stage:    "stage1",
+				Detail:   "processor_missing_full_file_summary_v1",
+			}
+			continue
+		}
+		eligible = append(eligible, c)
+	}
+	if len(eligible) == 0 {
+		return outcomes
+	}
+	survivors = eligible
+
 	// Build v1.Jobs for batched /v1/process_batch inference.
 	jobs := make([]v1.Job, len(survivors))
 	deadline := time.Now().UTC().Add(30 * time.Second).Format(time.RFC3339)
 	for i := range survivors {
-		jobs[i] = buildStage1Job(survivors[i].identity, survivors[i].torrent, target, deadline)
+		jobs[i] = buildStage1JobWithSummary(survivors[i].identity, survivors[i].torrent, target, deadline, survivors[i].s0.FullFileSummary, supportsFullSummary)
 	}
 
 	t1 := time.Now()
@@ -553,7 +592,12 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 			outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: true, Stage: "stage1", Detail: detail}
 			continue
 		}
-		ct, engConfirmed, rejReason, rejDetail := evaluateStage1Decision(res, p.requireEnglishAudio)
+		ct, approvedFamily, engConfirmed, rejReason, rejDetail := evaluateStage1DecisionForPolicy(
+			res,
+			p.cfg.EffectiveAllowedContentTypes(),
+			c.s0.MatchedFamilies,
+			p.requireEnglishAudio,
+		)
 		adultP := curation.ParseAdultPFromTrace(res.Trace)
 		curPolicy := p.activeCuration()
 		if rejReason == negcache.ReasonNone && curPolicy != nil {
@@ -561,6 +605,12 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 				rejReason = dec.NegCache
 				rejDetail = "curation_" + dec.Reason
 			}
+		}
+		if rejReason == negcache.ReasonNone && approvedFamily == processors.FamilyGamePC {
+			// Origin-pinned PC games require a verified origin_pin_id before
+			// admission; fail closed cleanly at Stage 1 when no pin verifier is wired.
+			rejReason = negcache.ReasonScopeExcluded
+			rejDetail = "missing_origin_pin_verifier"
 		}
 		if rejReason != negcache.ReasonNone {
 			p.metrics.ObserveStage("stage1", "drop", rejDetail)
@@ -581,6 +631,15 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 		}
 		p.metrics.ObserveStage("stage1", "pass", string(ct))
 
+		// Admitted game releases persist full compressed file bundles up to
+		// GameSaveFilesThreshold so later re-reviews never suffer truncation.
+		commitTorrent := c.torrent
+		if (approvedFamily == processors.FamilyGameROM || approvedFamily == processors.FamilyGamePC) &&
+			p.cfg.EffectiveGameSaveFilesThreshold() > p.saveFilesThreshold &&
+			c.s0.FilesCount > int(p.saveFilesThreshold) {
+			commitTorrent = model.TorrentFromMetadata(c.item.Validated, c.item.Source, p.savePieces, p.cfg.EffectiveGameSaveFilesThreshold())
+		}
+
 		// Stage 2: Dual-Extraction Catalog Mapping (content_id IS NOT NULL invariant).
 		t2 := time.Now()
 		if p.mapper == nil {
@@ -592,7 +651,7 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 			mapCtx = classifier.WithSearchIncludeAdult(ctx, !curPolicy.Policy.TMDBExcludeAdultSearch)
 		}
 		mapped, merr := p.mapper.Map(mapCtx, MapCandidate{
-			Torrent:          c.torrent,
+			Torrent:          commitTorrent,
 			ContentType:      ct,
 			ProcessorResult:  res,
 			EnglishConfirmed: engConfirmed,
@@ -600,7 +659,7 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 		p.metrics.ObserveLatency("stage2", time.Since(t2))
 		if merr != nil {
 			if errors.Is(merr, classification.ErrUnmatched) {
-				promising := isPromisingUnmatched(c.torrent, ct, res)
+				promising := isPromisingUnmatched(commitTorrent, ct, res)
 				negTTL := time.Duration(0)
 				detail := "unmapped"
 				if promising {
@@ -621,7 +680,7 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 					Outcome:     "drop",
 					Reason:      detail,
 					InfoHash:    c.identity.String(),
-					Name:        c.torrent.Name,
+					Name:        commitTorrent.Name,
 					Size:        c.s0.TotalSize,
 					FilesCount:  c.s0.FilesCount,
 					PrimaryExt:  c.s0.PrimaryExt,
@@ -643,10 +702,11 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 		}
 
 		// Stage 2b: Post-map curation policy (original language / English dub /
-		// TMDB adult / softcore / per-title overrides).
+		// TMDB adult / softcore / per-title overrides for video; explicit adult
+		// checks for non-video families).
 		englishDub := false
-		if curPolicy != nil {
-			dec := curPolicy.EvaluatePostMap(buildPostMapInput(c.torrent, mapped, adultP))
+		if curPolicy != nil && approvedFamily == processors.FamilyVideo {
+			dec := curPolicy.EvaluatePostMap(buildPostMapInput(commitTorrent, mapped, adultP))
 			if !dec.Allowed {
 				detail := "curation_" + dec.Reason
 				p.metrics.ObserveStage("stage2", "drop", detail)
@@ -656,7 +716,7 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 					Outcome:      "drop",
 					Reason:       detail,
 					InfoHash:     c.identity.String(),
-					Name:         c.torrent.Name,
+					Name:         commitTorrent.Name,
 					Size:         c.s0.TotalSize,
 					FilesCount:   c.s0.FilesCount,
 					PrimaryExt:   c.s0.PrimaryExt,
@@ -668,6 +728,21 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 				continue
 			}
 			englishDub = dec.EnglishDub
+		} else if curPolicy != nil && curPolicy.Policy.Enabled {
+			adultBlocked := mapped.Content.Adult.Valid && mapped.Content.Adult.Bool
+			adultDetail := "curation_content_adult"
+			if !adultBlocked {
+				if dec := curPolicy.EvaluatePreMapAdultOnly(mapped.Content.Title, nil); !dec.Allowed {
+					adultBlocked = true
+					adultDetail = "curation_" + dec.Reason
+				}
+			}
+			if adultBlocked {
+				p.metrics.ObserveStage("stage2", "drop", adultDetail)
+				p.negCache.Put(c.identity, negcache.ReasonAdult, p.negCacheTTL(negcache.ReasonAdult), time.Now())
+				outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage2", Reason: negcache.ReasonAdult, Detail: adultDetail}
+				continue
+			}
 		}
 		p.metrics.ObserveStage("stage2", "pass", mapped.Strategy)
 
@@ -677,10 +752,14 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 			outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: true, Stage: "stage3", Detail: "committer_unconfigured"}
 			continue
 		}
+		audience := serving.AudiencePublic
+		if approvedFamily == processors.FamilyGameROM || approvedFamily == processors.FamilyGamePC {
+			audience = serving.AudienceMemberOnly
+		}
 		err := p.committer.CommitMapped(ctx, AdmittedRelease{
 			Identity:        c.identity,
 			Validated:       c.item.Validated,
-			Torrent:         c.torrent,
+			Torrent:         commitTorrent,
 			Mapped:          mapped,
 			Target:          target,
 			ProcessorResult: res,
@@ -688,6 +767,9 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 			Seeders:         c.item.Seeders,
 			Leechers:        c.item.Leechers,
 			EnglishDub:      englishDub,
+			ApprovedFamily:  approvedFamily,
+			Audience:        audience,
+			FullFileSummary: c.s0.FullFileSummary,
 		})
 		p.metrics.ObserveLatency("stage3", time.Since(t3))
 		if err != nil {
@@ -701,6 +783,10 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 				}
 				p.negCache.Put(c.identity, negcache.ReasonNonEnglish, 0, time.Now())
 				outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage3", Reason: negcache.ReasonNonEnglish, Detail: "release_audio_rejected"}
+			} else if errors.Is(err, ErrReleaseTextLangRejected) {
+				p.metrics.ObserveStage("stage3", "drop", "release_text_lang_rejected")
+				p.negCache.Put(c.identity, negcache.ReasonNonEnglish, 0, time.Now())
+				outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage3", Reason: negcache.ReasonNonEnglish, Detail: "release_text_lang_rejected"}
 			} else {
 				p.metrics.ObserveStage("stage3", "defer", "commit_error")
 				p.logger.Warnw("stage3 commit failed; deferring for retry", "hash", c.identity.String(), "err", err)
@@ -761,7 +847,30 @@ func classifyStage3AudioVerdict(err *ReleaseAudioRejectedError) string {
 	}
 }
 
+func (p *Pipeline) requiresFullFileSummary(s0 Stage0Result) bool {
+	if s0.FullFileSummary.TotalFiles > int64(p.saveFilesThreshold) {
+		return true
+	}
+	return slices.Contains(s0.MatchedFamilies, processors.FamilyGameROM) ||
+		slices.Contains(s0.MatchedFamilies, processors.FamilyGamePC)
+}
+
 func evaluateStage1Decision(res v1.Result, requireEnglishAudio bool) (model.ContentType, bool, negcache.Reason, string) {
+	ct, _, eng, reason, detail := evaluateStage1DecisionForPolicy(
+		res,
+		[]string{string(model.ContentTypeMovie), string(model.ContentTypeTvShow)},
+		[]string{processors.FamilyVideo},
+		requireEnglishAudio,
+	)
+	return ct, eng, reason, detail
+}
+
+func evaluateStage1DecisionForPolicy(
+	res v1.Result,
+	allowedContentTypes []string,
+	matchedFamilies []string,
+	requireEnglishAudio bool,
+) (model.ContentType, string, bool, negcache.Reason, string) {
 	if res.Outcome == v1.Excluded {
 		reasonStr := ""
 		if res.Proposal != nil && res.Proposal.Exclusion != nil {
@@ -769,37 +878,79 @@ func evaluateStage1Decision(res v1.Result, requireEnglishAudio bool) (model.Cont
 		}
 		switch {
 		case strings.Contains(reasonStr, "adult") || strings.Contains(reasonStr, "xxx"):
-			return "", false, negcache.ReasonAdult, "adult_content"
+			return "", "", false, negcache.ReasonAdult, "adult_content"
 		case strings.Contains(reasonStr, "junk") || strings.Contains(reasonStr, "malware") || strings.Contains(reasonStr, "trap"):
-			return "", false, negcache.ReasonJunkMalware, "junk_or_malware"
+			return "", "", false, negcache.ReasonJunkMalware, "junk_or_malware"
 		default:
-			return "", false, negcache.ReasonScopeExcluded, "processor_excluded"
+			return "", "", false, negcache.ReasonScopeExcluded, "processor_excluded"
 		}
 	}
 	if res.Outcome != v1.Completed || res.Proposal == nil {
-		return "", false, negcache.ReasonScopeExcluded, "processor_not_completed"
+		return "", "", false, negcache.ReasonScopeExcluded, "processor_not_completed"
 	}
 	if res.Proposal.Exclusion != nil {
-		return "", false, negcache.ReasonScopeExcluded, "proposal_exclusion"
+		return "", "", false, negcache.ReasonScopeExcluded, "proposal_exclusion"
 	}
 
-	var ct model.ContentType
-	switch strings.ToLower(strings.TrimSpace(res.Proposal.ContentType)) {
+	rawCT := strings.ToLower(strings.TrimSpace(res.Proposal.ContentType))
+	if rawCT == string(model.ContentTypeXxx) {
+		return "", "", false, negcache.ReasonAdult, "content_type_xxx"
+	}
+	isAllowedCT := false
+	for _, allowed := range allowedContentTypes {
+		if strings.EqualFold(strings.TrimSpace(allowed), rawCT) {
+			isAllowedCT = true
+			break
+		}
+	}
+	if !isAllowedCT {
+		return "", "", false, negcache.ReasonScopeExcluded, "unsupported_content_type"
+	}
+
+	var (
+		ct             model.ContentType
+		approvedFamily string
+	)
+	switch rawCT {
 	case string(model.ContentTypeMovie):
 		ct = model.ContentTypeMovie
+		if slices.Contains(matchedFamilies, processors.FamilyVideo) {
+			approvedFamily = processors.FamilyVideo
+		}
 	case string(model.ContentTypeTvShow):
 		ct = model.ContentTypeTvShow
-	case string(model.ContentTypeXxx):
-		return "", false, negcache.ReasonAdult, "content_type_xxx"
+		if slices.Contains(matchedFamilies, processors.FamilyVideo) {
+			approvedFamily = processors.FamilyVideo
+		}
+	case string(model.ContentTypeEbook):
+		ct = model.ContentTypeEbook
+		if slices.Contains(matchedFamilies, processors.FamilyBook) {
+			approvedFamily = processors.FamilyBook
+		}
+	case string(model.ContentTypeGame):
+		ct = model.ContentTypeGame
+		switch {
+		case slices.Contains(matchedFamilies, processors.FamilyGameROM):
+			approvedFamily = processors.FamilyGameROM
+		case slices.Contains(matchedFamilies, processors.FamilyGamePC):
+			approvedFamily = processors.FamilyGamePC
+		}
 	default:
-		return "", false, negcache.ReasonScopeExcluded, "unsupported_content_type"
+		return "", "", false, negcache.ReasonScopeExcluded, "unsupported_content_type"
 	}
 
-	engConfirmed := isEnglishAudioConfirmed(res)
-	if requireEnglishAudio && !engConfirmed {
-		return ct, false, negcache.ReasonNonEnglish, "non_english_audio"
+	if approvedFamily == "" {
+		return "", "", false, negcache.ReasonScopeExcluded, "family_mismatch"
 	}
-	return ct, engConfirmed, negcache.ReasonNone, ""
+
+	if approvedFamily == processors.FamilyVideo {
+		engConfirmed := isEnglishAudioConfirmed(res)
+		if requireEnglishAudio && !engConfirmed {
+			return ct, approvedFamily, false, negcache.ReasonNonEnglish, "non_english_audio"
+		}
+		return ct, approvedFamily, engConfirmed, negcache.ReasonNone, ""
+	}
+	return ct, approvedFamily, false, negcache.ReasonNone, ""
 }
 
 func isEnglishAudioConfirmed(res v1.Result) bool {
@@ -836,6 +987,17 @@ func isEnglishAudioConfirmed(res v1.Result) bool {
 }
 
 func buildStage1Job(identity protocol.InfoHash, tor model.Torrent, target ProcessorTarget, deadline string) v1.Job {
+	return buildStage1JobWithSummary(identity, tor, target, deadline, v1.FullFileSummary{}, false)
+}
+
+func buildStage1JobWithSummary(
+	identity protocol.InfoHash,
+	tor model.Torrent,
+	target ProcessorTarget,
+	deadline string,
+	summary v1.FullFileSummary,
+	includeFullSummary bool,
+) v1.Job {
 	files := make([]v1.File, 0, len(tor.Files))
 	if tor.FilesStatus == model.FilesStatusSingle || len(tor.Files) == 0 {
 		files = append(files, v1.File{Path: tor.Name, Size: int64(tor.Size)})
@@ -866,6 +1028,12 @@ func buildStage1Job(identity protocol.InfoHash, tor model.Torrent, target Proces
 		stage = caps[0]
 	}
 
+	var summaryPtr *v1.FullFileSummary
+	if includeFullSummary && summary.ScannerVersion != "" {
+		sCopy := summary
+		summaryPtr = &sCopy
+	}
+
 	return v1.Job{
 		Binding: v1.Binding{
 			Contract:            v1.Contract,
@@ -880,12 +1048,13 @@ func buildStage1Job(identity protocol.InfoHash, tor model.Torrent, target Proces
 		Configuration: cfg,
 		Deadline:      deadline,
 		Input: v1.Input{
-			InfoHash:      identity.String(),
-			Name:          tor.Name,
-			Size:          int64(tor.Size),
-			FilesComplete: tor.FilesStatus != model.FilesStatusOverThreshold && fc == int64(len(files)),
-			FileCount:     &fc,
-			Files:         files,
+			InfoHash:        identity.String(),
+			Name:            tor.Name,
+			Size:            int64(tor.Size),
+			FilesComplete:   tor.FilesStatus != model.FilesStatusOverThreshold && fc == int64(len(files)),
+			FileCount:       &fc,
+			Files:           files,
+			FullFileSummary: summaryPtr,
 			Deterministic: v1.Deterministic{
 				ProcessingOutcome: "not_attempted",
 				MatchingOutcome:   "not_attempted",

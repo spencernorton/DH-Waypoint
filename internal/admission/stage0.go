@@ -18,22 +18,16 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo/banning"
+	v1 "github.com/spencernorton/DH-Waypoint/processorapi/v1"
 )
 
-var (
-	stage0VideoExts = map[string]bool{
-		"mkv": true, "mp4": true, "avi": true, "mov": true, "m4v": true,
-		"wmv": true, "webm": true, "ts": true, "m2ts": true, "mpg": true,
-		"mpeg": true, "vob": true, "flv": true, "ogm": true,
-	}
-	stage0AudioExts = map[string]bool{
-		"mp3": true, "flac": true, "aac": true, "ogg": true, "opus": true,
-		"m4a": true, "m4b": true, "wav": true, "alac": true, "wma": true,
-	}
-	stage0BookExts = map[string]bool{
-		"epub": true, "pdf": true, "mobi": true, "azw3": true, "cbz": true, "cbr": true,
-	}
-)
+const minTSVideoBytes int64 = 2 * 1024 * 1024
+
+var stage0VideoExts = map[string]bool{
+	"mkv": true, "mp4": true, "avi": true, "mov": true, "m4v": true,
+	"wmv": true, "webm": true, "ts": true, "m2ts": true, "mpg": true,
+	"mpeg": true, "vob": true, "flv": true, "ogm": true,
+}
 
 // Stage0Result describes the deterministic pre-DB safety and media-family decision.
 type Stage0Result struct {
@@ -47,6 +41,75 @@ type Stage0Result struct {
 	PaddingFilesCount  int
 	PaddingBytes       int64
 	FullFileListSHA256 string
+	MatchedFamilies    []string
+	FullFileSummary    v1.FullFileSummary
+}
+
+type familyTracker struct {
+	name               string
+	enabled            bool
+	ok                 bool
+	payloadBytes       int64
+	sawDangerous       bool
+	sawUnsupportedSide bool
+	sawMissingMedia    bool
+	forbidDangerous    bool
+	isPrimary          func(string) bool
+	isSidecar          func(string) bool
+}
+
+func (ft *familyTracker) checkEntry(ext, rawExt string, hasDistinctRaw bool, size int64, countBytes, requirePrimary bool) {
+	if !ft.enabled || !ft.ok {
+		return
+	}
+	if processors.IsHardDropperExt(ext) || (hasDistinctRaw && processors.IsHardDropperExt(rawExt)) {
+		ft.ok = false
+		ft.sawDangerous = true
+		return
+	}
+	if ft.forbidDangerous && (processors.IsDangerousMediaExt(ext) || (hasDistinctRaw && processors.IsDangerousMediaExt(rawExt))) {
+		ft.ok = false
+		ft.sawDangerous = true
+		return
+	}
+	if !ft.forbidDangerous {
+		// Opt-in game_pc profile: hard droppers, unsafe paths, and unsafe attrs
+		// are checked unconditionally; count recognized PC game payload bytes.
+		if countBytes && processors.IsGamePCPayloadExt(ext) {
+			ft.payloadBytes += size
+		}
+		return
+	}
+
+	bestPrimary := ft.isPrimary(ext)
+	bestSidecar := ft.isSidecar(ext)
+	if !bestPrimary && !bestSidecar {
+		ft.ok = false
+		ft.sawUnsupportedSide = true
+		return
+	}
+	if requirePrimary && !bestPrimary {
+		ft.ok = false
+		ft.sawMissingMedia = true
+		return
+	}
+	if hasDistinctRaw {
+		rawPrimary := ft.isPrimary(rawExt)
+		rawSidecar := ft.isSidecar(rawExt)
+		if !rawPrimary && !rawSidecar {
+			ft.ok = false
+			ft.sawUnsupportedSide = true
+			return
+		}
+		if (requirePrimary || bestPrimary) && !rawPrimary {
+			ft.ok = false
+			ft.sawMissingMedia = true
+			return
+		}
+	}
+	if countBytes && bestPrimary {
+		ft.payloadBytes += size
+	}
 }
 
 // EvaluateStage0 performs deterministic, zero-I/O filtering before any external
@@ -63,7 +126,9 @@ func EvaluateStage0(
 
 // EvaluateStage0WithCuration performs Stage 0 checks plus optional pre-map
 // curation rules (explicit adult/hentai patterns, foreign-dub groups, and
-// non-Latin script filtering).
+// non-Latin script filtering). Each enabled media family is evaluated
+// independently across 100% of metainfo entries so enabling one family never
+// weakens another family's safety or extension allowlist.
 func EvaluateStage0WithCuration(
 	validated metainfo.ValidatedInfo,
 	csam csamblocklist.Manager,
@@ -131,33 +196,73 @@ func EvaluateStage0WithCuration(
 	isSingleFile := len(files) == 0 || (!info.HasV2() && len(info.Files) == 0)
 
 	if len(allowedFamilies) == 0 {
-		allowedFamilies = []string{"video"}
+		allowedFamilies = []string{processors.FamilyVideo}
 	}
-	allowVideo := slices.Contains(allowedFamilies, "video")
-	allowAudio := slices.Contains(allowedFamilies, "audio")
-	allowBook := slices.Contains(allowedFamilies, "book")
-
-	isAllowedMediaExt := func(ext string) bool {
-		if allowVideo && stage0VideoExts[ext] {
-			return true
-		}
-		if allowAudio && stage0AudioExts[ext] {
-			return true
-		}
-		if allowBook && stage0BookExts[ext] {
-			return true
+	hasFamily := func(name string) bool {
+		for _, f := range allowedFamilies {
+			if strings.EqualFold(strings.TrimSpace(f), name) {
+				return true
+			}
 		}
 		return false
 	}
 
+	videoFam := &familyTracker{
+		name:            processors.FamilyVideo,
+		enabled:         hasFamily(processors.FamilyVideo),
+		ok:              true,
+		forbidDangerous: true,
+		isPrimary:       processors.IsVideoMediaExt,
+		isSidecar:       processors.IsAllowedMediaSidecarExt,
+	}
+	audioFam := &familyTracker{
+		name:            processors.FamilyAudio,
+		enabled:         hasFamily(processors.FamilyAudio),
+		ok:              true,
+		forbidDangerous: true,
+		isPrimary:       processors.IsAudioMediaExt,
+		isSidecar:       processors.IsAllowedMediaSidecarExt,
+	}
+	bookFam := &familyTracker{
+		name:            processors.FamilyBook,
+		enabled:         hasFamily(processors.FamilyBook),
+		ok:              true,
+		forbidDangerous: true,
+		isPrimary:       processors.IsBookPayloadExt,
+		isSidecar:       processors.IsBookSidecarExt,
+	}
+	romFam := &familyTracker{
+		name:            processors.FamilyGameROM,
+		enabled:         hasFamily(processors.FamilyGameROM),
+		ok:              true,
+		forbidDangerous: true,
+		isPrimary:       processors.IsGameROMExt,
+		isSidecar:       processors.IsAllowedMediaSidecarExt,
+	}
+	pcFam := &familyTracker{
+		name:            processors.FamilyGamePC,
+		enabled:         hasFamily(processors.FamilyGamePC),
+		ok:              true,
+		forbidDangerous: false,
+	}
+	allFamilies := []*familyTracker{videoFam, audioFam, bookFam, romFam, pcFam}
+
 	var (
 		totalSize         int64
-		mediaBytes        int64
 		primaryExt        string
 		primaryBytes      int64
 		filesCount        int
 		paddingFilesCount int
 		paddingBytes      int64
+		hardDropperCount  int64
+		carrierCount      int64
+		maxVideoBytes     int64
+		totalVideoBytes   int64
+		v1HardDroppers    int64
+		v1Carriers        int64
+		v1TotalSize       int64
+		v1TotalVideoBytes int64
+		v1MaxVideoBytes   int64
 		realFilePaths     []string
 	)
 	listHasher := sha256.New()
@@ -182,7 +287,9 @@ func EvaluateStage0WithCuration(
 		return false
 	}
 
-	validateEntrySafety := func(path string, size int64, attr string, hasSymlink bool) (string, negcache.Reason, string) {
+	// Universal path/size/attr validation that applies to EVERY entry before any
+	// padding or family check.
+	validateUniversalEntry := func(path string, size int64, attr string, hasSymlink bool) (string, negcache.Reason, string) {
 		if size < 0 {
 			return "", negcache.ReasonUnsafePayload, "negative_file_size"
 		}
@@ -193,102 +300,119 @@ func EvaluateStage0WithCuration(
 		if !safe {
 			return "", negcache.ReasonUnsafePayload, "unsafe_media_path"
 		}
-		if processors.IsDangerousMediaExt(ext) {
-			return ext, negcache.ReasonUnsafePayload, "unsafe_media_payload"
-		}
 		return ext, negcache.ReasonNone, ""
 	}
 
-	checkMediaOrSidecar := func(ext string, size int64) (negcache.Reason, string) {
-		if size > primaryBytes {
-			primaryBytes = size
-			primaryExt = ext
-		}
-		if isAllowedMediaExt(ext) {
-			mediaBytes += size
-			return negcache.ReasonNone, ""
-		}
-		if !processors.IsAllowedMediaSidecarExt(ext) {
-			return negcache.ReasonNoAllowedMedia, "unsupported_media_sidecar"
-		}
-		return negcache.ReasonNone, ""
+	isCountedVideo := func(ext string, size int64) bool {
+		return processors.IsVideoMediaExt(ext) && !(ext == "ts" && size < minTSVideoBytes)
 	}
 
-	// Enforce the same extension allowlist on raw Path/Name when a UTF-8 alias differs,
-	// so dual-path/dual-name entries cannot downgrade Stage 0 from allowlist to blocklist.
-	validateRawAliasAllowlist := func(rawPath string, bestExt string, size int64, attr string, hasSymlink bool, requireMedia bool) (negcache.Reason, string) {
-		rawExt, reason, detail := validateEntrySafety(rawPath, size, attr, hasSymlink)
-		if reason != negcache.ReasonNone {
-			return reason, detail
-		}
-		if requireMedia {
-			if !isAllowedMediaExt(rawExt) {
-				if !processors.IsAllowedMediaSidecarExt(rawExt) {
-					return negcache.ReasonNoAllowedMedia, "unsupported_media_sidecar"
-				}
-				return negcache.ReasonNoAllowedMedia, "missing_allowed_media_payload"
+	recordNonPaddingEntry := func(ext, rawExt string, hasDistinctRaw bool, size int64, countBytes, requirePrimary bool) {
+		hasDropper := processors.IsHardDropperExt(ext) || (hasDistinctRaw && processors.IsHardDropperExt(rawExt))
+		hasCarrier := processors.IsHostCarrierExt(ext) || (hasDistinctRaw && processors.IsHostCarrierExt(rawExt))
+		hasVideo := isCountedVideo(ext, size) || (hasDistinctRaw && isCountedVideo(rawExt, size))
+		if countBytes {
+			if size > primaryBytes {
+				primaryBytes = size
+				primaryExt = ext
 			}
-			return negcache.ReasonNone, ""
-		}
-		if isAllowedMediaExt(bestExt) {
-			if !isAllowedMediaExt(rawExt) {
-				if !processors.IsAllowedMediaSidecarExt(rawExt) {
-					return negcache.ReasonNoAllowedMedia, "unsupported_media_sidecar"
-				}
-				return negcache.ReasonNoAllowedMedia, "missing_allowed_media_payload"
+			if hasDropper {
+				hardDropperCount++
 			}
-			return negcache.ReasonNone, ""
+			if hasCarrier {
+				carrierCount++
+			}
+			if hasVideo {
+				totalVideoBytes += size
+				if size > maxVideoBytes {
+					maxVideoBytes = size
+				}
+			}
+		} else {
+			// Hybrid v1 validation pass: track parallel v1 safety/video counters
+			// so a malicious v1 layout can never hide executables or dominant
+			// video payloads behind a clean v2 file tree.
+			v1TotalSize += size
+			if hasDropper {
+				v1HardDroppers++
+			}
+			if hasCarrier {
+				v1Carriers++
+			}
+			if hasVideo {
+				v1TotalVideoBytes += size
+				if size > v1MaxVideoBytes {
+					v1MaxVideoBytes = size
+				}
+			}
 		}
-		if !isAllowedMediaExt(rawExt) && !processors.IsAllowedMediaSidecarExt(rawExt) {
-			return negcache.ReasonNoAllowedMedia, "unsupported_media_sidecar"
+		for _, fam := range allFamilies {
+			fam.checkEntry(ext, rawExt, hasDistinctRaw, size, countBytes, requirePrimary)
 		}
-		return negcache.ReasonNone, ""
 	}
 
-	failResult := func(reason negcache.Reason, detail string) Stage0Result {
+	buildSummary := func(digest string) v1.FullFileSummary {
+		return v1.FullFileSummary{
+			TotalFiles:         int64(filesCount),
+			PaddingFilesCount:  int64(paddingFilesCount),
+			PaddingBytes:       paddingBytes,
+			HardDropperCount:   max(hardDropperCount, v1HardDroppers),
+			CarrierCount:       max(carrierCount, v1Carriers),
+			MaxVideoBytes:      max(maxVideoBytes, v1MaxVideoBytes),
+			FullFileListSHA256: digest,
+			ScannerVersion:     processors.Stage0ScannerVersion,
+		}
+	}
+
+	failResult := func(reason negcache.Reason, detail, digest string) Stage0Result {
 		return Stage0Result{
-			Allowed:           false,
-			Reason:            reason,
-			Detail:            detail,
-			PrimaryExt:        primaryExt,
-			TotalSize:         totalSize,
-			FilesCount:        filesCount,
-			PaddingFilesCount: paddingFilesCount,
-			PaddingBytes:      paddingBytes,
+			Allowed:            false,
+			Reason:             reason,
+			Detail:             detail,
+			PrimaryExt:         primaryExt,
+			TotalSize:          totalSize,
+			FilesCount:         filesCount,
+			PaddingFilesCount:  paddingFilesCount,
+			PaddingBytes:       paddingBytes,
+			FullFileListSHA256: digest,
+			FullFileSummary:    buildSummary(digest),
 		}
 	}
 
 	// Always validate root-level attributes and padding flags across ALL layouts
 	// (single-file v1, multi-file v1, hybrid single/multi-file, and pure v2).
 	if validated.HasUnsafeFileAttributes() || hasUnsafeAttr(info.Attr, len(info.SymlinkPath) > 0) {
-		return failResult(negcache.ReasonUnsafePayload, "unsafe_file_attributes")
+		return failResult(negcache.ReasonUnsafePayload, "unsafe_file_attributes", "")
 	}
 	if strings.ContainsAny(info.Attr, "pP") {
-		return failResult(negcache.ReasonUnsafePayload, "invalid_padding_file")
+		return failResult(negcache.ReasonUnsafePayload, "invalid_padding_file", "")
 	}
 
 	if isSingleFile {
 		// Single-file v1 torrent.
 		if info.Length <= 0 {
-			return failResult(negcache.ReasonNoAllowedMedia, "zero_size")
+			return failResult(negcache.ReasonNoAllowedMedia, "zero_size", "")
 		}
 		totalSize = info.Length
 		filesCount = 1
-		ext, reason, detail := validateEntrySafety(bestName, info.Length, info.Attr, len(info.SymlinkPath) > 0)
+		ext, reason, detail := validateUniversalEntry(bestName, info.Length, info.Attr, len(info.SymlinkPath) > 0)
 		if reason != negcache.ReasonNone {
-			return failResult(reason, detail)
+			return failResult(reason, detail, "")
 		}
 		rawAlias := ""
-		if info.NameUtf8 != "" && info.Name != "" && info.Name != info.NameUtf8 {
+		rawExt := ""
+		hasDistinctRaw := info.NameUtf8 != "" && info.Name != "" && info.Name != info.NameUtf8
+		if hasDistinctRaw {
 			rawAlias = info.Name
-			if r, d := validateRawAliasAllowlist(info.Name, ext, info.Length, info.Attr, len(info.SymlinkPath) > 0, true); r != negcache.ReasonNone {
-				return failResult(r, d)
+			var r negcache.Reason
+			var d string
+			rawExt, r, d = validateUniversalEntry(info.Name, info.Length, info.Attr, len(info.SymlinkPath) > 0)
+			if r != negcache.ReasonNone {
+				return failResult(r, d, "")
 			}
 		}
 		hashFileEntry("single", 0, bestName, rawAlias, info.Length, info.Attr, false)
-		if reason, detail := checkMediaOrSidecar(ext, info.Length); reason != negcache.ReasonNone {
-			return failResult(reason, detail)
-		}
+		recordNonPaddingEntry(ext, rawExt, hasDistinctRaw, info.Length, true, true)
 	} else {
 		realFilePaths = make([]string, 0, len(files))
 		var v1Offset int64
@@ -297,62 +421,62 @@ func EvaluateStage0WithCuration(
 			p := strings.Join(parts, "/")
 			hasSymlink := len(f.SymlinkPath) > 0
 
-			// Always validate every file entry (size, attributes, path, dangerous
-			// extensions — including raw Path when PathUtf8 differs) BEFORE any
-			// padding check so malicious entries disguised as padding never bypass Stage 0.
-			ext, reason, detail := validateEntrySafety(p, f.Length, f.Attr, hasSymlink)
+			// Always validate every file entry (size, attributes, path — including
+			// raw Path when PathUtf8 differs) BEFORE any padding check so malicious
+			// entries disguised as padding never bypass Stage 0.
+			ext, reason, detail := validateUniversalEntry(p, f.Length, f.Attr, hasSymlink)
 			if reason != negcache.ReasonNone {
-				return failResult(reason, detail)
+				return failResult(reason, detail, "")
 			}
 			hasDistinctRaw := len(f.Path) > 0 && len(f.PathUtf8) > 0 && !slices.Equal(f.Path, f.PathUtf8)
 			rawJoined := ""
+			rawExt := ""
 			if hasDistinctRaw {
 				rawJoined = strings.Join(f.Path, "/")
-				if _, rawReason, rawDetail := validateEntrySafety(rawJoined, f.Length, f.Attr, hasSymlink); rawReason != negcache.ReasonNone {
-					return failResult(rawReason, rawDetail)
+				var rawReason negcache.Reason
+				var rawDetail string
+				rawExt, rawReason, rawDetail = validateUniversalEntry(rawJoined, f.Length, f.Attr, hasSymlink)
+				if rawReason != negcache.ReasonNone {
+					return failResult(rawReason, rawDetail, "")
 				}
 			}
 
 			claimsPadding := model.HasPaddingMarker(f.Attr, parts) ||
 				(len(f.Path) > 0 && model.HasPaddingMarker(f.Attr, f.Path))
 			if claimsPadding {
+				// Padding entries MUST NEVER carry dangerous extensions (even when game_pc is enabled).
+				if processors.IsDangerousMediaExt(ext) || (hasDistinctRaw && processors.IsDangerousMediaExt(rawExt)) {
+					return failResult(negcache.ReasonUnsafePayload, "unsafe_media_payload", "")
+				}
 				validPad := !info.HasV2() &&
 					model.IsValidPaddingFile(f.Attr, parts, f.Length, v1Offset, info.PieceLength, hasSymlink) &&
 					(len(f.Path) == 0 || model.IsValidPaddingPath(f.Attr, f.Path))
 				if !validPad {
-					return failResult(negcache.ReasonUnsafePayload, "invalid_padding_file")
+					return failResult(negcache.ReasonUnsafePayload, "invalid_padding_file", "")
 				}
 				paddingFilesCount++
 				paddingBytes += f.Length
 				hashFileEntry("file", idx, p, rawJoined, f.Length, f.Attr, true)
 				if v1Offset > math.MaxInt64-f.Length {
-					return failResult(negcache.ReasonUnsafePayload, "file_size_overflow")
+					return failResult(negcache.ReasonUnsafePayload, "file_size_overflow", "")
 				}
 				v1Offset += f.Length
 				continue
 			}
 
-			if hasDistinctRaw {
-				if rawReason, rawDetail := validateRawAliasAllowlist(rawJoined, ext, f.Length, f.Attr, hasSymlink, false); rawReason != negcache.ReasonNone {
-					return failResult(rawReason, rawDetail)
-				}
-			}
-
 			hashFileEntry("file", idx, p, rawJoined, f.Length, f.Attr, false)
 			if !info.HasV2() && f.Length > 0 {
 				if v1Offset > math.MaxInt64-f.Length {
-					return failResult(negcache.ReasonUnsafePayload, "file_size_overflow")
+					return failResult(negcache.ReasonUnsafePayload, "file_size_overflow", "")
 				}
 				v1Offset += f.Length
 			}
 			filesCount++
 			if totalSize > math.MaxInt64-f.Length {
-				return failResult(negcache.ReasonUnsafePayload, "file_size_overflow")
+				return failResult(negcache.ReasonUnsafePayload, "file_size_overflow", "")
 			}
 			totalSize += f.Length
-			if reason, detail := checkMediaOrSidecar(ext, f.Length); reason != negcache.ReasonNone {
-				return failResult(reason, detail)
-			}
+			recordNonPaddingEntry(ext, rawExt, hasDistinctRaw, f.Length, true, false)
 			if p != "" {
 				realFilePaths = append(realFilePaths, p)
 			}
@@ -361,7 +485,7 @@ func EvaluateStage0WithCuration(
 		// Hybrid torrents carry an additional v1 layout (single-file or multi-file)
 		// that v1-only peers read directly. Validate every v1 entry (including root
 		// single-file raw info.Name and v1 padding files) against the same safety
-		// and allowlist rules.
+		// and independent per-family allowlist rules.
 		if validated.Identities.V1 != nil && validated.Identities.V2 != nil {
 			var hybridOffset int64
 			v1Idx := 0
@@ -380,42 +504,45 @@ func EvaluateStage0WithCuration(
 					vHasSymlink = len(info.SymlinkPath) > 0
 				}
 				vp := strings.Join(vParts, "/")
-				vExt, reason, detail := validateEntrySafety(vp, vf.Length, vAttr, vHasSymlink)
+				vExt, reason, detail := validateUniversalEntry(vp, vf.Length, vAttr, vHasSymlink)
 				if reason != negcache.ReasonNone {
-					return failResult(reason, detail)
+					return failResult(reason, detail, "")
 				}
 				vHasDistinctRaw := len(rawParts) > 0 && !slices.Equal(rawParts, vParts)
 				vRawJoined := ""
+				vRawExt := ""
 				if vHasDistinctRaw {
 					vRawJoined = strings.Join(rawParts, "/")
-					if _, rawReason, rawDetail := validateEntrySafety(vRawJoined, vf.Length, vAttr, vHasSymlink); rawReason != negcache.ReasonNone {
-						return failResult(rawReason, rawDetail)
+					var rawReason negcache.Reason
+					var rawDetail string
+					vRawExt, rawReason, rawDetail = validateUniversalEntry(vRawJoined, vf.Length, vAttr, vHasSymlink)
+					if rawReason != negcache.ReasonNone {
+						return failResult(rawReason, rawDetail, "")
 					}
 				}
 				claimsPadding := model.HasPaddingMarker(vAttr, vParts) ||
 					(len(rawParts) > 0 && model.HasPaddingMarker(vAttr, rawParts))
 				if claimsPadding {
+					if processors.IsDangerousMediaExt(vExt) || (vHasDistinctRaw && processors.IsDangerousMediaExt(vRawExt)) {
+						return failResult(negcache.ReasonUnsafePayload, "unsafe_media_payload", "")
+					}
 					validPad := !isSingleHybridV1 &&
 						strings.Contains(vAttr, "p") &&
 						model.IsValidPaddingFile(vAttr, vParts, vf.Length, hybridOffset, info.PieceLength, vHasSymlink) &&
 						(len(rawParts) == 0 || model.IsValidPaddingPath(vAttr, rawParts))
 					if !validPad {
-						return failResult(negcache.ReasonUnsafePayload, "invalid_padding_file")
+						return failResult(negcache.ReasonUnsafePayload, "invalid_padding_file", "")
 					}
 					paddingFilesCount++
 					paddingBytes += vf.Length
 					hashFileEntry("v1", v1Idx, vp, vRawJoined, vf.Length, vAttr, true)
 				} else {
-					if vHasDistinctRaw {
-						if rawReason, rawDetail := validateRawAliasAllowlist(vRawJoined, vExt, vf.Length, vAttr, vHasSymlink, isSingleHybridV1); rawReason != negcache.ReasonNone {
-							return failResult(rawReason, rawDetail)
-						}
-					}
+					recordNonPaddingEntry(vExt, vRawExt, vHasDistinctRaw, vf.Length, false, isSingleHybridV1)
 					hashFileEntry("v1", v1Idx, vp, vRawJoined, vf.Length, vAttr, false)
 				}
 				if vf.Length > 0 {
 					if hybridOffset > math.MaxInt64-vf.Length {
-						return failResult(negcache.ReasonUnsafePayload, "file_size_overflow")
+						return failResult(negcache.ReasonUnsafePayload, "file_size_overflow", "")
 					}
 					hybridOffset += vf.Length
 				}
@@ -425,23 +552,74 @@ func EvaluateStage0WithCuration(
 	}
 
 	fullDigest := hex.EncodeToString(listHasher.Sum(nil))
+	summary := buildSummary(fullDigest)
 
-	if totalSize <= 0 || mediaBytes <= totalSize/2 {
-		return Stage0Result{
-			Allowed:            false,
-			Reason:             negcache.ReasonNoAllowedMedia,
-			Detail:             "missing_allowed_media_payload",
-			PrimaryExt:         primaryExt,
-			TotalSize:          totalSize,
-			FilesCount:         filesCount,
-			PaddingFilesCount:  paddingFilesCount,
-			PaddingBytes:       paddingBytes,
-			FullFileListSHA256: fullDigest,
+	if summary.HardDropperCount > 0 {
+		return failResult(negcache.ReasonUnsafePayload, "unsafe_media_payload", "")
+	}
+
+	// Determine independently matched families.
+	matched := make([]string, 0, len(allFamilies))
+	pcBlockedByVideoLure := false
+	for _, fam := range allFamilies {
+		if !fam.enabled || !fam.ok {
+			continue
+		}
+		if fam.name == processors.FamilyGamePC {
+			// Require genuine PC game payload bytes (never lone non-game carriers
+			// such as .docm/.ps1/.url) and block dominant-video + carrier lures
+			// across total video bytes in both primary and hybrid v1 trees.
+			v2DominantVideo := totalSize > 0 && totalVideoBytes > totalSize/2
+			v1DominantVideo := v1TotalSize > 0 && v1TotalVideoBytes > v1TotalSize/2
+			if v2DominantVideo || v1DominantVideo {
+				pcBlockedByVideoLure = true
+				continue
+			}
+			if totalSize > 0 && fam.payloadBytes > 0 {
+				matched = append(matched, fam.name)
+			}
+			continue
+		}
+		if totalSize > 0 && fam.payloadBytes > totalSize/2 {
+			matched = append(matched, fam.name)
 		}
 	}
 
+	if len(matched) == 0 {
+		anyDangerous := false
+		anyUnsupported := false
+		for _, fam := range allFamilies {
+			if !fam.enabled {
+				continue
+			}
+			if fam.sawDangerous {
+				anyDangerous = true
+			}
+			if fam.sawUnsupportedSide {
+				anyUnsupported = true
+			}
+		}
+		// Report unsafe_media_payload when strict families rejected dangerous files
+		// OR when a dominant-video + carrier lure was rejected under game_pc.
+		if (anyDangerous && !pcFam.enabled) || (pcBlockedByVideoLure && (anyDangerous || summary.CarrierCount > 0)) {
+			return failResult(negcache.ReasonUnsafePayload, "unsafe_media_payload", "")
+		}
+		if anyUnsupported {
+			return failResult(negcache.ReasonNoAllowedMedia, "unsupported_media_sidecar", "")
+		}
+		return failResult(negcache.ReasonNoAllowedMedia, "missing_allowed_media_payload", fullDigest)
+	}
+
 	if curationPolicy != nil {
-		if dec := curationPolicy.EvaluatePreMap(bestName, realFilePaths); !dec.Allowed {
+		// Apply full video curation when video matched; apply explicit adult checks
+		// for non-video families so video-only dub/fansub rules never drop ebooks/ROMs.
+		var dec curation.Decision
+		if slices.Contains(matched, processors.FamilyVideo) {
+			dec = curationPolicy.EvaluatePreMap(bestName, realFilePaths)
+		} else {
+			dec = curationPolicy.EvaluatePreMapAdultOnly(bestName, realFilePaths)
+		}
+		if !dec.Allowed {
 			return Stage0Result{
 				Allowed:            false,
 				Reason:             dec.NegCache,
@@ -452,6 +630,7 @@ func EvaluateStage0WithCuration(
 				PaddingFilesCount:  paddingFilesCount,
 				PaddingBytes:       paddingBytes,
 				FullFileListSHA256: fullDigest,
+				FullFileSummary:    summary,
 			}
 		}
 	}
@@ -466,6 +645,8 @@ func EvaluateStage0WithCuration(
 		PaddingFilesCount:  paddingFilesCount,
 		PaddingBytes:       paddingBytes,
 		FullFileListSHA256: fullDigest,
+		MatchedFamilies:    matched,
+		FullFileSummary:    summary,
 	}
 }
 

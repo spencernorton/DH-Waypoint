@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/spencernorton/DH-Waypoint/internal/serving"
 	"github.com/spencernorton/DH-Waypoint/internal/torznab"
 )
 
@@ -41,6 +42,10 @@ const headerAPIKey = "X-Api-Key"
 // label to per-request metrics. Empty = open-mode (no key configured).
 const ctxKeyAPIKeyName = "torznab_api_key_name"
 
+// gin context key under which a successful auth stashes the server-verified
+// serving.Audience (always AudiencePublic unless a configured MemberAPIKey matched).
+const ctxKeyAudience = "torznab_caller_audience"
+
 var lastTorznabAuthWarnUnix atomic.Int64
 
 // requireAPIKey gates every torznab request against the configured key
@@ -53,10 +58,8 @@ var lastTorznabAuthWarnUnix atomic.Int64
 // per-consumer matches).
 func (h handler) requireAPIKey(ctx *gin.Context) bool {
 	if !h.config.AnyAPIKeyConfigured() {
-		// Open mode — preserves the pre-2026-04-26 behaviour for
-		// operators running dh-waypoint on a trusted private network.
-		// Public-deploy README REQUIRES setting TORZNAB_API_KEY
-		// or TORZNAB_API_KEYS.
+		// Open mode — always restricted strictly to AudiencePublic.
+		ctx.Set(ctxKeyAudience, serving.AudiencePublic)
 		return true
 	}
 
@@ -65,8 +68,9 @@ func (h handler) requireAPIKey(ctx *gin.Context) bool {
 		got = ctx.GetHeader(headerAPIKey)
 	}
 
-	if name, ok := h.config.LookupAPIKey(got); ok {
+	if name, aud, ok := h.config.LookupAPIKeyWithAudience(got); ok {
 		ctx.Set(ctxKeyAPIKeyName, name)
+		ctx.Set(ctxKeyAudience, aud)
 		return true
 	}
 
@@ -87,6 +91,17 @@ func (h handler) requireAPIKey(ctx *gin.Context) bool {
 	ctx.Status(http.StatusUnauthorized)
 	_, _ = ctx.Writer.Write(body)
 	return false
+}
+
+// resolvedAudience returns the server-verified audience stashed by
+// requireAPIKey, failing closed to AudiencePublic when unset.
+func resolvedAudience(ctx *gin.Context) serving.Audience {
+	if v, ok := ctx.Get(ctxKeyAudience); ok {
+		if aud, ok2 := v.(serving.Audience); ok2 {
+			return serving.NormalizeAudience(aud)
+		}
+	}
+	return serving.AudiencePublic
 }
 
 // resolvedAPIKeyName returns the name stashed by requireAPIKey, or

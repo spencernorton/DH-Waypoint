@@ -153,11 +153,11 @@ func (s *Syncer) shouldIndexNewRecord(rec exportedTorrentRow, nowUnix uint32) bo
 	if s.policy == nil {
 		return true
 	}
+	if s.policy.RequiresPublicationReview() && !rec.pubOK {
+		return false
+	}
 	if s.policy.RequiresPayloadEvidence() {
 		return rec.payloadExp > nowUnix
-	}
-	if s.policy.RequiresPublicationReview() {
-		return rec.pubOK
 	}
 	return true
 }

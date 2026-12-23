@@ -23,6 +23,9 @@ func TestServingAdultExclusionIsExplicitAndDefaultsOff(t *testing.T) {
 func TestRequiredPublicationReviewEnvironmentIsPinned(t *testing.T) {
 	cfg := resolveSectionFromEnv(t, "serving", serving.Config{}, map[string]string{
 		"SERVING_REQUIRE_ENGLISH_MAIN_AUDIO":                "true",
+		"SERVING_REQUIRE_BOOK_ENGLISH_TEXT":                 "true",
+		"SERVING_GAME_PC_MIN_PIN_AGE_HOURS":                 "48",
+		"SERVING_MEMBER_AUTH_TOKEN":                         strings.Repeat("m", 32),
 		"SERVING_REQUIRED_PROCESSOR":                        "synthetic-reviewer",
 		"SERVING_REQUIRED_PROCESSOR_ARTIFACT_DIGEST":        strings.Repeat("a", 64),
 		"SERVING_PREVIOUS_PROCESSOR_ARTIFACT_DIGEST":        strings.Repeat("d", 64),
@@ -31,6 +34,9 @@ func TestRequiredPublicationReviewEnvironmentIsPinned(t *testing.T) {
 		"SERVING_PREVIOUS_PAYLOAD_VERIFIER_ARTIFACT_DIGEST": strings.Repeat("c", 64),
 	}).(serving.Config)
 	require.True(t, cfg.RequireEnglishMainAudio)
+	require.True(t, cfg.RequireBookEnglishText)
+	require.Equal(t, 48, cfg.GamePCMinPinAgeHours)
+	require.Equal(t, strings.Repeat("m", 32), cfg.MemberAuthToken)
 	require.Equal(t, "synthetic-reviewer", cfg.RequiredProcessor)
 	require.Equal(t, strings.Repeat("a", 64), cfg.RequiredProcessorArtifactDigest)
 	require.Equal(t, strings.Repeat("d", 64), cfg.PreviousProcessorArtifactDigest)

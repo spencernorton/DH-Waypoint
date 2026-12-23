@@ -5,6 +5,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/99designs/gqlgen/graphql"
@@ -36,15 +37,17 @@ type Result struct {
 func New(p Params) Result {
 	return Result{
 		Option: &builder{
-			schema:        p.Schema,
-			audioRequired: p.Serving.RequireEnglishMainAudio,
+			schema:          p.Schema,
+			audioRequired:   p.Serving.RequireEnglishMainAudio,
+			memberAuthToken: strings.TrimSpace(p.Serving.MemberAuthToken),
 		},
 	}
 }
 
 type builder struct {
-	audioRequired bool
-	schema        lazy.Lazy[graphql.ExecutableSchema]
+	audioRequired   bool
+	memberAuthToken string
+	schema          lazy.Lazy[graphql.ExecutableSchema]
 }
 
 func (builder) Key() string {
@@ -63,6 +66,16 @@ func (b builder) Apply(e *gin.Engine) error {
 		if b.audioRequired {
 			c.Header("X-Publication-Audio", serving.PublicationAudioContract)
 			c.Header("Cache-Control", "no-store")
+		}
+		if b.memberAuthToken != "" {
+			c.Writer.Header().Add("Vary", "Authorization")
+			c.Writer.Header().Add("Vary", serving.HeaderMemberToken)
+		}
+		if serving.MatchMemberToken(b.memberAuthToken, serving.ExtractMemberTokenFromHTTP(c.Request)) {
+			c.Request = c.Request.WithContext(serving.WithCallerAudience(c.Request.Context(), serving.AudienceMemberOnly))
+			c.Header("Cache-Control", "private, no-store")
+		} else {
+			c.Request = c.Request.WithContext(serving.WithCallerAudience(c.Request.Context(), serving.AudiencePublic))
 		}
 		mediaType, _, err := mime.ParseMediaType(c.GetHeader("Content-Type"))
 		if err != nil || mediaType != "application/json" {

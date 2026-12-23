@@ -406,6 +406,7 @@ CREATE TABLE label_evidence (info_hash bytea, source text, category text);
 CREATE TABLE torrent_canonical_labels (info_hash bytea PRIMARY KEY, category text);
 CREATE TABLE torrent_tags (info_hash bytea, name text);
 CREATE TABLE processor_publication_holds (info_hash bytea PRIMARY KEY, held boolean NOT NULL);
+CREATE TABLE processor_publication_reviews (info_hash bytea NOT NULL, audience text NOT NULL DEFAULT 'public');
 `)
 	require.NoError(t, err)
 
