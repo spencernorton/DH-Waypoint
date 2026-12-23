@@ -91,9 +91,26 @@ func getExternalLinkURL(contentType ContentType, source, id string) NullString {
 		if safeExternalPathSegment(clean) {
 			return NewNullString("https://hardcover.app/books/" + url.PathEscape(clean))
 		}
+	case SourceSteam:
+		clean := strings.TrimSpace(id)
+		if isDigitsOnly(clean) {
+			return NewNullString("https://store.steampowered.com/app/" + clean)
+		}
 	}
 
 	return NullString{}
+}
+
+func isDigitsOnly(s string) bool {
+	if s == "" || len(s) > 12 {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func safeExternalPathSegment(s string) bool {
@@ -127,11 +144,12 @@ func (c *Content) UpdateTsv() {
 	}
 
 	for _, a := range c.Attributes {
-		if a.Key == "id" || a.Key == "isbn_13" || strings.HasPrefix(a.Key, "isbn_13:") || a.Key == "isbn_10" {
+		if a.Key == "id" || a.Key == "isbn_13" || strings.HasPrefix(a.Key, "isbn_13:") || a.Key == "isbn_10" ||
+			a.Key == "title_id" || a.Key == "dat_sha1" || a.Key == "dat_crc32" {
 			tsv.AddText(a.Value, fts.TsvectorWeightD)
 		}
 
-		if a.Key == "author" || a.Key == "series" {
+		if a.Key == "author" || a.Key == "series" || a.Key == "platform" || a.Key == "platform_label" || strings.HasPrefix(a.Key, "platform:") {
 			tsv.AddText(a.Value, fts.TsvectorWeightB)
 		}
 

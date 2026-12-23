@@ -5,11 +5,85 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/spencernorton/DH-Waypoint/internal/classifier/parsers"
 	"github.com/spencernorton/DH-Waypoint/internal/database/search"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
 	"github.com/spencernorton/DH-Waypoint/internal/torznab"
 	"time"
 )
+
+func consoleSubcategoryForPlatform(platform string) (int, bool) {
+	switch parsers.CanonicalGamePlatform(platform) {
+	case parsers.GamePlatformNDS:
+		return torznab.CategoryConsoleNDS.ID, true
+	case parsers.GamePlatformPSP:
+		return torznab.CategoryConsolePSP.ID, true
+	case parsers.GamePlatformWii:
+		return torznab.CategoryConsoleWii.ID, true
+	case parsers.GamePlatformXbox:
+		return torznab.CategoryConsoleXbox.ID, true
+	case parsers.GamePlatformXbox360:
+		return torznab.CategoryConsoleXbox360.ID, true
+	case parsers.GamePlatformPS3:
+		return torznab.CategoryConsolePS3.ID, true
+	case parsers.GamePlatform3DS:
+		return torznab.CategoryConsole3DS.ID, true
+	case parsers.GamePlatformXboxOne:
+		return torznab.CategoryConsoleXboxOne.ID, true
+	case parsers.GamePlatformPS4:
+		// 1180 is strictly PlayStation 4 ONLY.
+		return torznab.CategoryConsolePS4.ID, true
+	case parsers.GamePlatformSwitch, parsers.GamePlatformWiiU,
+		parsers.GamePlatformPS5, parsers.GamePlatformXboxSeries,
+		parsers.GamePlatformGameCube, parsers.GamePlatformGBA,
+		parsers.GamePlatformGBC, parsers.GamePlatformGB,
+		parsers.GamePlatformNES, parsers.GamePlatformSNES,
+		parsers.GamePlatformN64, parsers.GamePlatformPS1,
+		parsers.GamePlatformPS2, parsers.GamePlatformDreamcast:
+		// Nintendo Switch, PS5, Wii U, Xbox Series, and retro consoles use 1090 Console/Other + platform attr.
+		return torznab.CategoryConsoleOther.ID, true
+	default:
+		return 0, false
+	}
+}
+
+func consoleCategoryNameForSubID(subID int) string {
+	switch subID {
+	case torznab.CategoryConsoleNDS.ID:
+		return torznab.CategoryConsoleNDS.Name
+	case torznab.CategoryConsolePSP.ID:
+		return torznab.CategoryConsolePSP.Name
+	case torznab.CategoryConsoleWii.ID:
+		return torznab.CategoryConsoleWii.Name
+	case torznab.CategoryConsoleXbox.ID:
+		return torznab.CategoryConsoleXbox.Name
+	case torznab.CategoryConsoleXbox360.ID:
+		return torznab.CategoryConsoleXbox360.Name
+	case torznab.CategoryConsolePS3.ID:
+		return torznab.CategoryConsolePS3.Name
+	case torznab.CategoryConsoleOther.ID:
+		return torznab.CategoryConsoleOther.Name
+	case torznab.CategoryConsole3DS.ID:
+		return torznab.CategoryConsole3DS.Name
+	case torznab.CategoryConsoleXboxOne.ID:
+		return torznab.CategoryConsoleXboxOne.Name
+	case torznab.CategoryConsolePS4.ID:
+		return torznab.CategoryConsolePS4.Name
+	default:
+		return torznab.CategoryConsole.Name
+	}
+}
+
+func resolveGamePlatformForTorrentContent(tc model.TorrentContent) string {
+	if tc.ReleaseAttributes != nil && tc.ReleaseAttributes.GamePlatform != "" {
+		return parsers.CanonicalGamePlatform(tc.ReleaseAttributes.GamePlatform)
+	}
+	return ""
+}
+
+func resolveGamePlatformForResult(item search.TorrentContentResultItem) string {
+	return resolveGamePlatformForTorrentContent(item.TorrentContent)
+}
 
 func torrentContentResultToTorznabResult(
 	req torznab.SearchRequest,
@@ -85,7 +159,12 @@ func torrentContentResultItemToTorznabResultItem(item search.TorrentContentResul
 		case model.ContentTypeSoftware:
 			categoryID = torznab.CategoryPC.ID
 		case model.ContentTypeGame:
-			categoryID = torznab.CategoryPCGames.ID
+			if subID, isConsole := consoleSubcategoryForPlatform(resolveGamePlatformForResult(item)); isConsole {
+				categoryID = torznab.CategoryConsole.ID
+				category = consoleCategoryNameForSubID(subID)
+			} else {
+				categoryID = torznab.CategoryPCGames.ID
+			}
 		case model.ContentTypeXxx:
 			categoryID = torznab.CategoryXXX.ID
 		}
@@ -153,6 +232,52 @@ func torrentContentResultItemToTorznabResultItem(item search.TorrentContentResul
 			AttrName:  torznab.AttrCategory,
 			AttrValue: strconv.Itoa(torznab.CategoryBooksEBook.ID),
 		})
+	}
+	if item.ContentType.Valid && item.ContentType.ContentType == model.ContentTypeGame {
+		plat := resolveGamePlatformForResult(item)
+		if subID, isConsole := consoleSubcategoryForPlatform(plat); isConsole {
+			attrs = append(attrs, torznab.SearchResultItemTorznabAttr{
+				AttrName:  torznab.AttrCategory,
+				AttrValue: strconv.Itoa(subID),
+			})
+		} else {
+			attrs = append(attrs, torznab.SearchResultItemTorznabAttr{
+				AttrName:  torznab.AttrCategory,
+				AttrValue: strconv.Itoa(torznab.CategoryPC.ID),
+			})
+		}
+		if label := parsers.GamePlatformLabel(plat); label != "" {
+			attrs = append(attrs, torznab.SearchResultItemTorznabAttr{
+				AttrName:  torznab.AttrPlatform,
+				AttrValue: label,
+			})
+		}
+		if item.ReleaseAttributes != nil {
+			if item.ReleaseAttributes.DATVerified {
+				attrs = append(attrs, torznab.SearchResultItemTorznabAttr{
+					AttrName:  torznab.AttrDATVerified,
+					AttrValue: "true",
+				})
+			}
+			if item.ReleaseAttributes.OriginID != "" {
+				attrs = append(attrs, torznab.SearchResultItemTorznabAttr{
+					AttrName:  torznab.AttrOrigin,
+					AttrValue: item.ReleaseAttributes.OriginID,
+				})
+			}
+			if item.ReleaseAttributes.OriginCheckedAt != "" {
+				attrs = append(attrs, torznab.SearchResultItemTorznabAttr{
+					AttrName:  torznab.AttrOriginCheckedAt,
+					AttrValue: item.ReleaseAttributes.OriginCheckedAt,
+				})
+			}
+			if item.ReleaseAttributes.OriginProvenance != "" {
+				attrs = append(attrs, torznab.SearchResultItemTorznabAttr{
+					AttrName:  torznab.AttrProvenance,
+					AttrValue: item.ReleaseAttributes.OriginProvenance,
+				})
+			}
+		}
 	}
 
 	attrs = append(attrs, torznab.SearchResultItemTorznabAttr{

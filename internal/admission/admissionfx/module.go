@@ -15,6 +15,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dhtms"
 	"github.com/spencernorton/DH-Waypoint/internal/database/search"
+	"github.com/spencernorton/DH-Waypoint/internal/gamescatalog"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
 	"github.com/spencernorton/DH-Waypoint/internal/negcache"
@@ -92,6 +93,17 @@ func New() fx.Option {
 						bookMapper.OpenLibrary = openlibrary.NewHTTPClient(p.Config.OpenLibraryBaseURL, nil)
 						bookMapper.AllowLiveLookup = true
 					}
+					gameMapper := &admission.GameCatalogMapper{
+						Local: localSearch,
+					}
+					if p.Config.IGDBEnabled {
+						gameMapper.IGDB = gamescatalog.NewIGDBClient(p.Config.IGDBBaseURL, p.Config.IGDBClientID, p.Config.IGDBAccessToken, nil)
+						gameMapper.AllowLiveLookup = true
+					}
+					if p.Config.SteamEnabled {
+						gameMapper.Steam = gamescatalog.NewSteamClient(p.Config.SteamBaseURL, nil)
+						gameMapper.AllowLiveLookup = true
+					}
 					return &admission.CompositeCatalogMapper{
 						Video: &admission.VideoCatalogMapper{
 							Local:         localSearch,
@@ -100,6 +112,7 @@ func New() fx.Option {
 							AllowLiveTMDB: allowLiveTMDB,
 						},
 						Book: bookMapper,
+						Game: gameMapper,
 					}
 				}))
 				procCaller := admission.NewRegistryProcessorCaller(p.ProcessorStore, p.ServingConfig)

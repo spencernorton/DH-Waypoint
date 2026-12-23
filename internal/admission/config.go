@@ -82,6 +82,17 @@ type Config struct {
 
 	// OpenLibraryBaseURL overrides the Open Library API base URL (default https://openlibrary.org).
 	OpenLibraryBaseURL string `yaml:"openlibrary_base_url"`
+
+	// IGDBEnabled opts in to live IGDB v4 HTTP lookups during Stage 2 game
+	// catalog mapping when local PostgreSQL / offline DAT indexes miss.
+	IGDBEnabled     bool   `yaml:"igdb_enabled"`
+	IGDBBaseURL     string `yaml:"igdb_base_url"`
+	IGDBClientID    string `yaml:"igdb_client_id"`
+	IGDBAccessToken string `yaml:"igdb_access_token"`
+
+	// SteamEnabled opts in to live Steam Store HTTP lookups for PC game catalog mapping.
+	SteamEnabled bool   `yaml:"steam_enabled"`
+	SteamBaseURL string `yaml:"steam_base_url"`
 }
 
 func NewDefaultConfig() Config {

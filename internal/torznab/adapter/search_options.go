@@ -195,11 +195,57 @@ func searchRequestToQueryOptionsWithIdentifiers(r torznab.SearchRequest, include
 				// per-result 5070 category the adapter emits on anime results.
 				catCriteria = append(catCriteria, search.TorrentContentAnimeCriteria())
 			}
+		case torznab.CategoryConsole.Has(cat):
+			switch cat {
+			case torznab.CategoryConsole.ID:
+				catCriteria = append(catCriteria, search.TorrentContentConsoleGamesCriteria())
+			case torznab.CategoryConsoleNDS.ID:
+				catCriteria = append(catCriteria, search.TorrentContentGamePlatformsCriteria(parsers.GamePlatformNDS))
+			case torznab.CategoryConsolePSP.ID:
+				catCriteria = append(catCriteria, search.TorrentContentGamePlatformsCriteria(parsers.GamePlatformPSP))
+			case torznab.CategoryConsoleWii.ID:
+				catCriteria = append(catCriteria, search.TorrentContentGamePlatformsCriteria(parsers.GamePlatformWii))
+			case torznab.CategoryConsoleXbox.ID:
+				catCriteria = append(catCriteria, search.TorrentContentGamePlatformsCriteria(parsers.GamePlatformXbox))
+			case torznab.CategoryConsoleXbox360.ID:
+				catCriteria = append(catCriteria, search.TorrentContentGamePlatformsCriteria(parsers.GamePlatformXbox360))
+			case torznab.CategoryConsolePS3.ID:
+				catCriteria = append(catCriteria, search.TorrentContentGamePlatformsCriteria(parsers.GamePlatformPS3))
+			case torznab.CategoryConsole3DS.ID:
+				catCriteria = append(catCriteria, search.TorrentContentGamePlatformsCriteria(parsers.GamePlatform3DS))
+			case torznab.CategoryConsoleXboxOne.ID:
+				catCriteria = append(catCriteria, search.TorrentContentGamePlatformsCriteria(parsers.GamePlatformXboxOne))
+			case torznab.CategoryConsolePS4.ID:
+				// 1180 is strictly PlayStation 4 ONLY (never Switch or PS5).
+				catCriteria = append(catCriteria, search.TorrentContentGamePlatformsCriteria(parsers.GamePlatformPS4))
+			case torznab.CategoryConsoleOther.ID:
+				// 1090 Console/Other covers Nintendo Switch, PS5, Wii U, Xbox Series, and retro console platforms.
+				catCriteria = append(catCriteria, search.TorrentContentGamePlatformsCriteria(
+					parsers.GamePlatformSwitch,
+					parsers.GamePlatformWiiU,
+					parsers.GamePlatformPS5,
+					parsers.GamePlatformXboxSeries,
+					parsers.GamePlatformGameCube,
+					parsers.GamePlatformGBA,
+					parsers.GamePlatformGBC,
+					parsers.GamePlatformGB,
+					parsers.GamePlatformNES,
+					parsers.GamePlatformSNES,
+					parsers.GamePlatformN64,
+					parsers.GamePlatformPS1,
+					parsers.GamePlatformPS2,
+					parsers.GamePlatformDreamcast,
+				))
+			}
 		case torznab.CategoryXXX.Has(cat):
 			catCriteria = append(catCriteria, search.TorrentContentTypeCriteria(model.ContentTypeXxx))
+		case cat == torznab.CategoryPCGames.ID:
+			catCriteria = append(catCriteria, search.TorrentContentPCGamesCriteria())
 		case torznab.CategoryPC.Has(cat):
-			catCriteria = append(catCriteria,
-				search.TorrentContentTypeCriteria(model.ContentTypeSoftware, model.ContentTypeGame))
+			catCriteria = append(catCriteria, query.Or(
+				search.TorrentContentTypeCriteria(model.ContentTypeSoftware),
+				search.TorrentContentPCGamesCriteria(),
+			))
 		case torznab.CategoryAudioAudiobook.Has(cat):
 			catCriteria = append(catCriteria, search.TorrentContentTypeCriteria(model.ContentTypeAudiobook))
 		case torznab.CategoryAudio.Has(cat):

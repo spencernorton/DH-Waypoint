@@ -107,6 +107,14 @@ func (l localSearch) ContentByID(ctx context.Context, ref model.ContentRef) (mod
 				ID:     ref.ID,
 			}),
 		))
+	} else if ref.Source == model.SourceIGDB || ref.Source == model.SourceSteam || ref.Source == model.SourceNoIntro || ref.Source == model.SourceRedump {
+		options = append(options, query.Where(
+			search.ContentIdentifierCriteria(model.ContentRef{
+				Type:   ref.Type,
+				Source: ref.Source,
+				ID:     ref.ID,
+			}),
+		))
 	} else {
 		options = append(options, query.Where(
 			search.ContentAlternativeIdentifierCriteria(model.ContentRef{

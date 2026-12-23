@@ -11,15 +11,54 @@ const ReleaseAttributesParser = "release-attributes-v1"
 // ReleaseAttributes contains advertised filename claims, never verified media
 // tracks. A nil value means no supported explicit evidence was retained.
 type ReleaseAttributes struct {
-	Version          int      `json:"version"`
-	Parser           string   `json:"parser"`
-	SourceNameSHA256 string   `json:"sourceNameSha256"`
-	HDRFormats       []string `json:"hdrFormats,omitempty"`
-	AudioFormats     []string `json:"audioFormats,omitempty"`
-	AudioChannels    *string  `json:"audioChannels,omitempty"`
-	AudioFeatures    []string `json:"audioFeatures,omitempty"`
-	Revisions        []string `json:"revisions,omitempty"`
-	Encoder          *string  `json:"encoder,omitempty"`
+	Version           int      `json:"version"`
+	Parser            string   `json:"parser"`
+	SourceNameSHA256  string   `json:"sourceNameSha256"`
+	HDRFormats        []string `json:"hdrFormats,omitempty"`
+	AudioFormats      []string `json:"audioFormats,omitempty"`
+	AudioChannels     *string  `json:"audioChannels,omitempty"`
+	AudioFeatures     []string `json:"audioFeatures,omitempty"`
+	Revisions         []string `json:"revisions,omitempty"`
+	Encoder           *string  `json:"encoder,omitempty"`
+	GamePlatform      string   `json:"gamePlatform,omitempty"`
+	GamePlatformLabel string   `json:"gamePlatformLabel,omitempty"`
+	GameRegion        string   `json:"gameRegion,omitempty"`
+	GameTitleID       string   `json:"gameTitleId,omitempty"`
+	GameFormat        string   `json:"gameFormat,omitempty"`
+	DATVerified       bool     `json:"datVerified,omitempty"`
+	OriginID          string   `json:"originId,omitempty"`
+	OriginCheckedAt   string   `json:"originCheckedAt,omitempty"`
+	OriginProvenance  string   `json:"originProvenance,omitempty"`
+}
+
+// NewGameReleaseAttributes builds a constraint-valid ReleaseAttributes record
+// carrying per-torrent game platform, region, format, and cryptographic DAT
+// verification metadata (datVerified MUST be true only after full decode +
+// cryptographic DAT hash match).
+func NewGameReleaseAttributes(
+	sourceName string,
+	platform string,
+	platformLabel string,
+	region string,
+	titleID string,
+	format string,
+	datVerified bool,
+) *ReleaseAttributes {
+	if platform == "" && platformLabel == "" && region == "" && titleID == "" && format == "" && !datVerified {
+		return nil
+	}
+	digest := sha256.Sum256([]byte(sourceName))
+	return &ReleaseAttributes{
+		Version:           1,
+		Parser:            ReleaseAttributesParser,
+		SourceNameSHA256:  hex.EncodeToString(digest[:]),
+		GamePlatform:      platform,
+		GamePlatformLabel: platformLabel,
+		GameRegion:        region,
+		GameTitleID:       titleID,
+		GameFormat:        format,
+		DATVerified:       datVerified,
+	}
 }
 
 const (
