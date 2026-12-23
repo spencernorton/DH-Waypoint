@@ -1,6 +1,7 @@
 package processors
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -9,7 +10,6 @@ import (
 	"slices"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -226,43 +226,28 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 		}
 	}
 	payloadEnd := len(hashes)
-	// The repeated cursor bound keeps both probes on index ranges: without it
-	// the plan merge-joins from the start of the hash space.
-	catchUp := `SELECT t.info_hash FROM torrents t WHERE t.info_hash>$1 AND EXISTS(SELECT 1 FROM torrent_contents c WHERE c.info_hash=t.info_hash AND c.info_hash>$1)
- AND NOT EXISTS(SELECT 1 FROM processor_reprocess_requests r WHERE r.info_hash=t.info_hash AND r.state='waiting_core' AND r.info_hash>$1)
- ORDER BY t.info_hash LIMIT $2`
-	if s.publication.RequiredProcessor != "" {
-		// Torrents that fail fileEvidenceSQL are left out: a source trigger
-		// queues them when their files arrive.
-		catchUp = strings.Replace(catchUp, `WHERE `, `WHERE `+fileEvidenceSQL+` AND `, 1)
-	}
-	normalCount := 0
+	// Source triggers queue every changed torrent, so catch-up only finds work
+	// lost some other way. It rests between laps unless the plan changes.
+	var next []byte
 	ranCatchUp := false
-	if backfillCap > 0 {
-		if catchUpLimit := max(0, s.cfg.ScanBatch-len(hashes)); catchUpLimit > 0 {
-			ranCatchUp = true
-			rows, e = tx.Query(ctx, catchUp, after, catchUpLimit)
-			if e != nil {
-				return 0, e
-			}
-			for rows.Next() {
-				var h []byte
-				if e = rows.Scan(&h); e != nil {
-					rows.Close()
-					return 0, e
-				}
-				normalCount++
-				if !priority[string(h)] {
-					hashes = append(hashes, h)
-				}
-			}
-			rows.Close()
-			if e = rows.Err(); e != nil {
-				return 0, e
+	lap := digest([]any{plan, s.publication})
+	if len(after) == 0 && s.lap != lap {
+		s.lap, s.lapRest = lap, time.Time{}
+	}
+	resting := len(after) == 0 && time.Now().Before(s.lapRest)
+	if catchUpLimit := max(0, s.cfg.ScanBatch-len(hashes)); backfillCap > 0 && catchUpLimit > 0 && !resting {
+		ranCatchUp = true
+		var due [][]byte
+		if due, next, e = s.catchUp(ctx, tx, plan, after, catchUpLimit); e != nil {
+			return 0, e
+		}
+		for _, h := range due {
+			if !priority[string(h)] {
+				hashes = append(hashes, h)
 			}
 		}
 	}
-	admitted, bounded := 0, false
+	admitted, bounded, resume := 0, false, after
 	for i := 0; i < len(hashes); i++ {
 		// Bound the hold, but process at least the first hash of each class
 		// (requests, fresh pending, older pending, payload-backed priority,
@@ -285,11 +270,13 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 				i = payloadEnd - 1
 				continue
 			}
+			next = resume
 			break
 		}
 		// Never let older pending, payload priority, or linear catch-up eat
 		// into the reserved fresh headroom (QueueCapacity - freshReserve).
 		if i >= freshChanged && admitted >= backfillCap {
+			next = resume
 			break
 		}
 		h := hashes[i]
@@ -301,7 +288,7 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 			}
 		}
 		if !priority[string(h)] {
-			after = h
+			resume = h
 		}
 		if !admittedByPolicy(h, plan.Admission) {
 			if _, err := tx.Exec(ctx, `DELETE FROM processor_publication_pending WHERE info_hash=$1`, h); err != nil {
@@ -451,18 +438,20 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 			return 0, err
 		}
 		if admitted >= capacity {
+			next = resume
 			break
 		}
 	}
-	if ranCatchUp && normalCount == 0 && len(priority) == 0 {
-		after = []byte{}
-	}
-	_, e = tx.Exec(ctx, `UPDATE processor_control SET scan_after=$1 WHERE singleton`, after)
-	if e != nil {
-		return 0, e
+	if ranCatchUp && !bytes.Equal(next, after) {
+		if _, e = tx.Exec(ctx, `UPDATE processor_control SET scan_after=$1 WHERE singleton`, next); e != nil {
+			return 0, e
+		}
 	}
 	e = tx.Commit(ctx)
 	if e == nil {
+		if ranCatchUp && len(next) == 0 && s.lap == lap {
+			s.lapRest = time.Now().Add(s.catchUpRest())
+		}
 		if activePayloadDisc != nil {
 			s.payloadCursors.apply(activePayloadDisc, s.payloadDrainBackoff, time.Now())
 		}
@@ -472,6 +461,101 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 		}
 	}
 	return admitted, e
+}
+
+// catchUpPage is how many torrents one Scan checks for lost work.
+const catchUpPage = 500
+
+// catchUpRest is the pause between catch-up laps. A required payload verifier
+// depends on the walk itself: it renews proofs before they expire.
+func (s *Store) catchUpRest() time.Duration {
+	if s.publication.RequiredPayloadVerifierArtifactDigest != "" {
+		return 0
+	}
+	return 6 * time.Hour
+}
+
+// catchUp checks the next page of the catalogue in hash order and returns up to
+// limit torrents in it without a current application and reviews. next is where
+// the following call resumes; it is empty when the catalogue ends here.
+func (s *Store) catchUp(ctx context.Context, tx pgx.Tx, plan Plan, after []byte, limit int) (due [][]byte, next []byte, err error) {
+	query, args, err := s.catchUpSQL(plan, after, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	rows, err := tx.Query(ctx, query, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	next = []byte{}
+	for rows.Next() {
+		var h []byte
+		var isDue bool
+		if err = rows.Scan(&h, &isDue); err != nil {
+			return nil, nil, err
+		}
+		if isDue {
+			due = append(due, h)
+		} else {
+			next = h
+		}
+	}
+	if len(due) == limit {
+		next = due[limit-1]
+	}
+	return due, next, rows.Err()
+}
+
+// catchUpSQL returns the due torrents of one page, then the page's last hash
+// unless the catalogue ends inside it.
+func (s *Store) catchUpSQL(plan Plan, after []byte, limit int) (string, []any, error) {
+	page, where, args := catchUpPage, "", []any{after}
+	if s.publication.RequiredProcessor != "" {
+		// Torrents that fail fileEvidenceSQL are left out: a source trigger
+		// queues them when their files arrive.
+		where = " AND " + fileEvidenceSQL
+	}
+	if s.publication.RequiredPayloadVerifierArtifactDigest != "" {
+		page = limit // every torrent is visited, see catchUpRest
+	} else {
+		ids, identities, generations, retry := []string{}, []string{}, []int64{}, ""
+		for _, st := range plan.Steps {
+			if st.Entry.Mode != "apply" || !slices.Contains(st.EffectiveCapabilities(), v1.Policy) {
+				continue
+			}
+			identity, err := json.Marshal(st.Entry.Manifest.Processor)
+			if err != nil {
+				return "", nil, err
+			}
+			ids, identities, generations = append(ids, st.Entry.ID), append(identities, string(identity)), append(generations, st.Entry.ExecutionGeneration)
+		}
+		if s.publication.RequireEnglishMainAudio {
+			retry = ` AND r.release_audio_v1 IS DISTINCT FROM 'retry_requested'`
+		}
+		// Scan repeats this check exactly; v2-only torrents run a narrower plan
+		// and always go to it. A core receipt has no source trigger, so one newer
+		// than the application makes the torrent due.
+		where += ` AND NOT (octet_length(t.info_hash)=20
+ AND EXISTS(SELECT 1 FROM processor_applications a WHERE a.info_hash=t.info_hash AND a.pipeline_revision=$2
+  AND NOT EXISTS(SELECT 1 FROM processor_core_receipts c WHERE c.info_hash=a.info_hash AND c.recorded_at>a.applied_at))
+ AND (SELECT count(*) FROM processor_publication_sources s
+  JOIN processor_publication_reviews r ON r.info_hash=s.info_hash AND r.source_revision=s.revision
+  JOIN unnest($3::text[],$4::bigint[],$5::text[]) step(id,generation,identity)
+   ON step.id=r.processor_id AND step.generation=r.execution_generation AND step.identity::jsonb=r.processor_identity
+  WHERE s.info_hash=t.info_hash AND r.policy_contract=$6` + retry + `)=cardinality($3::text[]))`
+		args = append(args, digest(plan), ids, generations, identities, serving.PublicationReviewPolicy)
+	}
+	return fmt.Sprintf(`WITH page AS MATERIALIZED (
+ SELECT info_hash FROM torrents WHERE info_hash>$1 ORDER BY info_hash LIMIT %d
+), due AS (
+ SELECT t.info_hash FROM page JOIN torrents t USING(info_hash)
+ WHERE EXISTS(SELECT 1 FROM torrent_contents c WHERE c.info_hash=t.info_hash)
+ AND NOT EXISTS(SELECT 1 FROM processor_reprocess_requests r WHERE r.info_hash=t.info_hash AND r.state='waiting_core')%s
+ ORDER BY t.info_hash LIMIT %d
+)
+(SELECT info_hash,true FROM due ORDER BY info_hash)
+UNION ALL (SELECT info_hash,false FROM page ORDER BY info_hash OFFSET %d)`, page, where, limit, page-1), args, nil
 }
 
 // freshQueueReserve returns the number of QueueCapacity slots reserved for

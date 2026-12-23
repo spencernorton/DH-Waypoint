@@ -26,9 +26,13 @@ func (s *Store) RecordCore(ctx context.Context, rs []processingstate.Receipt) {
 		return
 	}
 	for _, r := range rs {
-		_, e = p.Exec(ctx, `WITH saved AS (INSERT INTO processor_core_receipts(info_hash,source_digest,content_id,outcome,core_policy,processing_outcome)
+		// A receipt that says the same keeps its date: catchUp takes a newer one
+		// for a torrent that needs another look.
+		_, e = p.Exec(ctx, `WITH saved AS (INSERT INTO processor_core_receipts AS old(info_hash,source_digest,content_id,outcome,core_policy,processing_outcome)
  SELECT $1,$2,$3,$4,$5,$6 WHERE EXISTS(SELECT 1 FROM torrent_contents WHERE info_hash=$1 AND id=$3)
- ON CONFLICT(info_hash) DO UPDATE SET source_digest=$2,content_id=$3,outcome=$4,core_policy=$5,processing_outcome=$6,recorded_at=clock_timestamp() RETURNING *)
+ ON CONFLICT(info_hash) DO UPDATE SET source_digest=$2,content_id=$3,outcome=$4,core_policy=$5,processing_outcome=$6,
+  recorded_at=CASE WHEN (old.source_digest,old.content_id,old.outcome,old.core_policy,old.processing_outcome)=($2,$3,$4,$5,$6)
+   THEN old.recorded_at ELSE clock_timestamp() END RETURNING *)
  UPDATE processor_reprocess_requests SET core_receipt=(SELECT to_jsonb(saved) FROM saved),updated_at=clock_timestamp()
  WHERE request_id=$7 AND info_hash=$1 AND state='waiting_core' AND EXISTS(SELECT 1 FROM saved)`, r.Torrent.InfoHash.Bytes(), llmwork.SourceDigest(r.Torrent), r.ContentID, r.Outcome, s.policy, r.Processing, r.ReprocessRequestID)
 		if e != nil {

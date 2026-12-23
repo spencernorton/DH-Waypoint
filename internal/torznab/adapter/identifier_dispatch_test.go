@@ -197,7 +197,7 @@ func TestTorznabFeedRetriesWithOrdinaryPlanAfterBudget(t *testing.T) {
 			s := &feedTimeoutSearch{}
 			a := New(s).WithDHTMS(nil, policy, nil, nil)
 			_, err = a.Search(ctx, torznab.SearchRequest{
-				Type: torznab.FunctionMovie, Limit: model.NewNullUint(100), Profile: torznab.ProfileDefault,
+				Type: torznab.FunctionMovie, Limit: model.NewNullUint(100), Offset: model.NewNullUint(1000), Profile: torznab.ProfileDefault,
 			})
 			require.NoError(t, err)
 			require.Len(t, s.attempts, 2)

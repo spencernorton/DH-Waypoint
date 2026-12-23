@@ -2,6 +2,7 @@ package classifier
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -15,7 +16,26 @@ import (
 type tmdbTitleQuery struct {
 	title                              string
 	year                               model.Year
+	season                             int
+	dated                              bool
 	fuzzy, includeAdult, preferEnglish bool
+	exactOnly                          bool
+	country                            string
+	local                              []tmdbCandidate
+}
+
+func (q tmdbTitleQuery) yearKnown() bool { return !q.year.IsNil() && !q.dated }
+
+// airYear is the year the named episode aired, if the name tells: "Show
+// 2026.03.02" or "Show S2026E10". Otherwise it is zero.
+func (q tmdbTitleQuery) airYear() int {
+	switch {
+	case q.dated:
+		return int(q.year)
+	case q.season >= 1900:
+		return q.season
+	}
+	return 0
 }
 
 type tmdbCandidate struct {
@@ -23,38 +43,64 @@ type tmdbCandidate struct {
 	titles  []string
 	penalty int
 	tie     candidateTieBreak
+	stored  *model.Content // the row a local candidate came from
 }
 
 func (q tmdbTitleQuery) search(ctx context.Context, client tmdb.Client, tv bool) ([]tmdbCandidate, []scoredMatchCandidate, error) {
+	hits, err := q.hits(ctx, client, tv)
+	if err != nil {
+		return nil, nil, err
+	}
+	return q.rank(hits)
+}
+
+func (q tmdbTitleQuery) hits(ctx context.Context, client tmdb.Client, tv bool) ([]tmdbCandidate, error) {
 	var exactYear model.Year
 	if !q.fuzzy {
 		exactYear = q.year
 	}
 	var hits []tmdbCandidate
 	add := func(id int64, title, original, date, lang string, popularity float32, votes int64) {
+		penalty := yearProximityPenalty(int(q.year), yearFromDateString(date))
+		if tv {
+			penalty = seriesYearPenalty(int(q.year), yearFromDateString(date), q.season, q.dated)
+		}
 		hits = append(hits, tmdbCandidate{
 			id: id, titles: []string{title, original},
-			penalty: yearProximityPenalty(int(q.year), yearFromDateString(date)),
-			tie:     candidateTieBreak{PreferLang: q.preferEnglish && lang == "en", Popularity: popularity, VoteCount: votes},
+			penalty: penalty,
+			tie:     candidateTieBreak{PreferLang: q.preferEnglish && lang == "en", Popularity: popularity, VoteCount: votes, OwnTitles: 2},
 		})
 	}
 	if tv {
 		r, err := client.SearchTv(ctx, tmdb.SearchTvRequest{Query: q.title, IncludeAdult: q.includeAdult, FirstAirDateYear: exactYear})
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		for _, v := range r.Results {
-			add(v.ID, v.Name, v.OriginalName, v.FirstAirDate, v.OriginalLanguage, v.Popularity, v.VoteCount)
+			if q.country == "" || slices.Contains(v.OriginCountry, q.country) {
+				add(v.ID, v.Name, v.OriginalName, v.FirstAirDate, v.OriginalLanguage, v.Popularity, v.VoteCount)
+			}
 		}
 	} else {
 		r, err := client.SearchMovie(ctx, tmdb.SearchMovieRequest{Query: q.title, IncludeAdult: q.includeAdult, Year: exactYear})
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		for _, v := range r.Results {
 			add(v.ID, v.Title, v.OriginalTitle, v.ReleaseDate, v.OriginalLanguage, v.Popularity, v.VoteCount)
 		}
 	}
+	for _, l := range q.local {
+		if i := slices.IndexFunc(hits, func(h tmdbCandidate) bool { return h.id == l.id }); i >= 0 {
+			hits[i].titles, hits[i].stored = append(hits[i].titles, l.titles...), l.stored // its former title included
+		} else {
+			hits = append(hits, l)
+		}
+	}
+	return hits, nil
+}
+
+func (q tmdbTitleQuery) rank(hits []tmdbCandidate) ([]tmdbCandidate, []scoredMatchCandidate, error) {
 	ranked, scores := rankMatchCandidatesScored(q.title, hits,
 		func(h tmdbCandidate) []string { return h.titles },
 		func(h tmdbCandidate) int { return h.penalty },
@@ -68,7 +114,7 @@ func (q tmdbTitleQuery) search(ctx context.Context, client tmdb.Client, tv bool)
 const maxSeriesProbes = 3
 
 func (c executionContext) tmdbSearchTitle(title string, year model.Year, tv bool) (model.Content, error) {
-	q := tmdbTitleQuery{title: title, year: year, fuzzy: c.fuzzyMatchEnabled, includeAdult: true}
+	q := tmdbTitleQuery{title: title, year: year, season: latestSeason(c.result.Episodes), fuzzy: c.fuzzyMatchEnabled, includeAdult: true}
 	ranked, _, err := q.search(c.Context, c.tmdbClient, tv)
 	if err != nil {
 		return model.Content{}, err

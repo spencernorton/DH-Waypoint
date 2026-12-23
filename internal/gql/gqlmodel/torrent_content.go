@@ -241,13 +241,25 @@ func (t TorrentContentQuery) Search(
 		fullOrderBy.Set(field, direction)
 	}
 
+	newest := input.newestFirst()
+	if newest {
+		fullOrderBy.Set(search.TorrentContentOrderByPublishedAt, search.OrderDirectionDescending)
+	}
+
 	options = append(options, search.TorrentContentFullOrderBy(fullOrderBy).Option())
 
 	if input.GroupByContent.Valid && input.GroupByContent.Bool {
 		options = append(options, search.TorrentContentGroupByContentOption())
 	}
 
-	result, resultErr := t.TorrentContentSearch.TorrentContent(ctx, options...)
+	var result search.TorrentContentResult
+	var resultErr error
+	// The walk suits a page: the planner cannot estimate a total through it.
+	if newest && !input.TotalCount.Bool && t.ServingPolicy.RequiresPublicationReview() && !t.ServingPolicy.RequiresPayloadEvidence() {
+		result, resultErr = search.NewestTorrentContent(ctx, t.TorrentContentSearch, options...)
+	} else {
+		result, resultErr = t.TorrentContentSearch.TorrentContent(ctx, options...)
+	}
 	if resultErr != nil {
 		return TorrentContentSearchResult{}, resultErr
 	}

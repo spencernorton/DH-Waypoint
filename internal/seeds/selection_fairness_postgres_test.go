@@ -234,3 +234,32 @@ func TestPostgresSelectStaleKeysetCursorSkipsStuckExcludedAndPrioritizesPayloadA
 	}
 	require.Equal(t, 3, newInBatch2, "keyset cursor must advance to the 3 unseen tail stale rows before wrapping")
 }
+
+func TestPostgresSweepFindsDueRowsAcrossWindowsAndResumes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	pool := seedsTestPool(t)
+	defer func(n int) { minSweepWindow = n }(minSweepWindow)
+	minSweepWindow = 0 // a limit of 1 then reads 20 rows at a time
+	_, err := pool.Exec(ctx, `insert into torrents(info_hash) select decode(lpad(to_hex(i),40,'0'),'hex') from generate_series(1,100) i`)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `insert into torrent_tracker_seeds(info_hash,checked_at)
+ select info_hash, now() - case when get_byte(info_hash,19) in (45,46,99) then interval '48 hours' else interval '1 hour' end from torrents`)
+	require.NoError(t, err)
+	store := NewStore(lazy.New(func() (*pgxpool.Pool, error) { return pool, nil }))
+	var cursor []byte
+	var got []int
+	for range 4 {
+		hashes, next, err := store.sweep(ctx, pool, recheckLane(24*time.Hour), 1, cursor, map[string]struct{}{})
+		require.NoError(t, err)
+		require.Len(t, hashes, 1)
+		got = append(got, int(hashes[0][19]))
+		cursor = next
+	}
+	require.Equal(t, []int{45, 46, 99, 45}, got)
+	_, err = pool.Exec(ctx, `update torrent_tracker_seeds set checked_at=now()`)
+	require.NoError(t, err)
+	hashes, _, err := store.sweep(ctx, pool, recheckLane(24*time.Hour), 1, cursor, map[string]struct{}{})
+	require.NoError(t, err)
+	require.Empty(t, hashes, "a full lap without due rows ends")
+}

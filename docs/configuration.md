@@ -138,7 +138,7 @@ own inference runtimes, prompts, credentials, caches and budgets. See
 | `PROCESSORS_REQUEST_TIMEOUT` | `10s` | Hard request deadline; allowed 100ms–60s. |
 | `PROCESSORS_MAX_ATTEMPTS` | `3` | Per-step dispatch limit, at most 5. Apply-mode policy failures remain deferred after each bounded retry group with a 30s cooldown. |
 | `PROCESSORS_POLL_INTERVAL` | `1s` | Optional admission/worker cadence. A worker runs ready steps back to back while they succeed, settles stale leases without waiting, and waits one interval when the queue is empty or a step fails. |
-| `PROCESSORS_SCAN_BATCH` | `32` | Maximum existing torrents inspected per catch-up scan, at most 256. |
+| `PROCESSORS_SCAN_BATCH` | `32` | Maximum existing torrents one catch-up scan queues, at most 256. Each scan checks up to 500. |
 | `PROCESSORS_RETENTION` | `168h` | Terminal job retention, at most 30 days. |
 
 The `processors` worker is included by `worker run --all`. Explicit worker lists

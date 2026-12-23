@@ -3,6 +3,8 @@ package classifier
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/classification"
@@ -138,26 +140,43 @@ func (l localSearch) ContentBySearch(
 	}
 
 	episodes := searchEpisodesFromContext(ctx)
+	abstainAmbig := abstainAmbiguousNoYearFromContext(ctx)
+	checkSeasons := ct == model.ContentTypeTvShow && hasPositiveSeasonOrEpisode(episodes)
 	filtered := items
-	var graceOnly map[model.ContentRef]bool
-	if ct == model.ContentTypeTvShow && hasPositiveSeasonOrEpisode(episodes) {
+	misfit := make(map[model.ContentRef]int)
+	if checkSeasons {
 		filtered = items[:0]
-		graceOnly = make(map[model.ContentRef]bool)
 		for _, item := range items {
-			strictOK, graceOK := contentEpisodeFeasibility(item.Content, episodes)
-			if !graceOK {
-				continue
+			misfit[item.Content.Ref()] = seasonMisfit(item.Content, episodes)
+			if misfit[item.Content.Ref()] < seasonsMissing || abstainAmbig {
+				filtered = append(filtered, item)
 			}
-			if !strictOK {
-				graceOnly[item.Content.Ref()] = true
-			}
-			filtered = append(filtered, item)
 		}
 	}
 
-	baseYearPenalty := localContentYearPenalty(ct, year)
+	dated := searchAirDatedFromContext(ctx)
+	baseYearPenalty := localContentYearPenalty(ct, year, latestSeason(episodes), dated)
 	preferEnglish := preferEnglishFromContext(ctx)
-	abstainAmbig := abstainAmbiguousNoYearFromContext(ctx)
+	tieBreak := func(item search.ContentResultItem) candidateTieBreak {
+		var pop float32
+		if item.Popularity.Valid {
+			pop = item.Popularity.Float32
+		}
+		var votes int64
+		if item.VoteCount.Valid {
+			votes = int64(item.VoteCount.Uint)
+		}
+		prefLang := preferEnglish && item.OriginalLanguage.Valid && item.OriginalLanguage.Language == model.Language("en")
+		own := 1
+		if item.OriginalTitle.Valid {
+			own = 2
+		}
+		listed := slices.ContainsFunc(item.Attributes, func(a model.ContentAttribute) bool { return a.Source == model.SourceTvdb })
+		return candidateTieBreak{
+			PreferLang: prefLang, Popularity: pop, VoteCount: votes, OwnTitles: own,
+			Unlisted: ct == model.ContentTypeTvShow && !listed,
+		}
+	}
 	ranked, scored := rankMatchCandidatesScored[search.ContentResultItem](
 		baseTitle,
 		filtered,
@@ -165,37 +184,54 @@ func (l localSearch) ContentBySearch(
 			return contentMatchCandidates(item, l.altTitleMatch)
 		},
 		func(item search.ContentResultItem) int {
-			p := 0
-			if baseYearPenalty != nil {
-				p += baseYearPenalty(item)
+			penalty := baseYearPenalty(item) + misfit[item.Content.Ref()]
+			if !abstainAmbig && penalty < incompatibleYearPenalty {
+				penalty *= 10 // without a tie rule, votes must not outweigh a better fit
 			}
-			if graceOnly[item.Content.Ref()] {
-				p += 50
-			}
-			return p
+			return penalty
 		},
-		func(item search.ContentResultItem) candidateTieBreak {
-			var pop float32
-			if item.Popularity.Valid {
-				pop = item.Popularity.Float32
-			}
-			var votes int64
-			if item.VoteCount.Valid {
-				votes = int64(item.VoteCount.Uint)
-			}
-			prefLang := preferEnglish && item.OriginalLanguage.Valid && item.OriginalLanguage.Language == model.Language("en")
-			return candidateTieBreak{PreferLang: prefLang, Popularity: pop, VoteCount: votes}
-		},
+		tieBreak,
 		l.fuzzyMatchEnabled,
 	)
 	if len(ranked) == 0 {
 		return model.Content{}, classification.ErrUnmatched
 	}
-	if abstainAmbig && year.IsNil() && ambiguousTop(scored) {
+	if !abstainAmbig {
+		return ranked[0].Content, nil
+	}
+	exactOnly := searchExactTitleFromContext(ctx)
+	if !scored[0].stands(ct, baseTitle, exactOnly) {
 		return model.Content{}, classification.ErrUnmatched
 	}
+	best := ranked[0].Content
+	ambiguous := ambiguousTop(ct, scored, !year.IsNil() && !dated)
+	short := misfit[best.Ref()]
+	// A show saved before season counts were kept has old votes as well, so
+	// they cannot settle which of several namesakes is meant.
+	outdated := false
+	if ct == model.ContentTypeTvShow {
+		for i, c := range scored {
+			outdated = outdated || c.levDist <= scored[0].levDist && c.penalty < incompatibleYearPenalty && !seasonsKnown(ranked[i].Content)
+		}
+	}
+	// TMDB may know a namesake of the named year.
+	distant := baseYearPenalty(ranked[0]) >= distantYearPenalty
+	if ambiguous || outdated || distant || short > 0 {
+		tie := &AmbiguousTitleError{}
+		if !ambiguous && !(exactOnly && distant) && (short == 0 || short < seasonsMissing && !exactOnly) {
+			tie.Likely = &best
+		}
+		for _, item := range ranked {
+			if id, err := strconv.ParseInt(item.ID, 10, 64); err == nil && item.Source == model.SourceTmdb {
+				tie.candidates = append(tie.candidates, tmdbCandidate{
+					id: id, titles: contentMatchCandidates(item, l.altTitleMatch), penalty: baseYearPenalty(item), tie: tieBreak(item), stored: &item.Content,
+				})
+			}
+		}
+		return model.Content{}, tie
+	}
 
-	return ranked[0].Content, nil
+	return best, nil
 }
 
 type contentSearchPass struct {
@@ -262,12 +298,14 @@ func (l localSearch) contentCandidates(
 func localContentYearPenalty(
 	ct model.ContentType,
 	year model.Year,
+	season int,
+	dated bool,
 ) func(search.ContentResultItem) int {
-	if ct == model.ContentTypeTvShow {
-		return nil
-	}
 	queryYear := int(year)
 	return func(item search.ContentResultItem) int {
+		if ct == model.ContentTypeTvShow {
+			return seriesYearPenalty(queryYear, int(item.Content.ReleaseYear), season, dated)
+		}
 		return yearProximityPenalty(queryYear, int(item.Content.ReleaseYear))
 	}
 }
@@ -430,6 +468,9 @@ type searchCtxKey int
 const (
 	searchCtxPreferEnglish searchCtxKey = iota + 1
 	searchCtxAbstainAmbiguousNoYear
+	searchCtxAirDated
+	searchCtxExactTitle
+	searchCtxCountry
 )
 
 // WithSearchPreferEnglish instructs local candidate ranking to prefer
@@ -440,10 +481,42 @@ func WithSearchPreferEnglish(ctx context.Context, prefer bool) context.Context {
 }
 
 // WithSearchAbstainAmbiguousNoYear instructs local search to abstain
-// (returning classification.ErrUnmatched) when year is unknown and the top two
-// candidates tie identically on title distance, penalty, and language preference.
+// (returning classification.ErrUnmatched) when the best candidate's lead over a
+// namesake is too small or, for a film, its year does not fit.
 func WithSearchAbstainAmbiguousNoYear(ctx context.Context, abstain bool) context.Context {
 	return context.WithValue(ctx, searchCtxAbstainAmbiguousNoYear, abstain)
+}
+
+// WithSearchAirDated marks the search year as the air date of an episode, as in
+// "Show 2026.03.02", so it does not hint at when the show premiered.
+func WithSearchAirDated(ctx context.Context, dated bool) context.Context {
+	return context.WithValue(ctx, searchCtxAirDated, dated)
+}
+
+func searchAirDatedFromContext(ctx context.Context) bool {
+	v, _ := ctx.Value(searchCtxAirDated).(bool)
+	return v
+}
+
+// WithSearchExactTitle refuses near misses. Callers set it for titles they guessed.
+func WithSearchExactTitle(ctx context.Context) context.Context {
+	return context.WithValue(ctx, searchCtxExactTitle, true)
+}
+
+func searchExactTitleFromContext(ctx context.Context) bool {
+	v, _ := ctx.Value(searchCtxExactTitle).(bool)
+	return v
+}
+
+// WithSearchCountry limits live series searches to one country of origin, as an
+// ISO 3166-1 code.
+func WithSearchCountry(ctx context.Context, country string) context.Context {
+	return context.WithValue(ctx, searchCtxCountry, country)
+}
+
+func searchCountryFromContext(ctx context.Context) string {
+	v, _ := ctx.Value(searchCtxCountry).(string)
+	return v
 }
 
 // WithSearchEpisodes exports episode-feasibility context propagation for

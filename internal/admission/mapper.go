@@ -17,7 +17,6 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/classification"
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/parsers"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
-	"github.com/spencernorton/DH-Waypoint/internal/titlenorm"
 	"github.com/spencernorton/DH-Waypoint/internal/tmdb"
 	v1 "github.com/spencernorton/DH-Waypoint/processorapi/v1"
 )
@@ -73,7 +72,7 @@ const (
 type cachedMapEntry struct {
 	content   model.Content
 	strategy  string
-	unmatched bool
+	err       error // unmatched, with the tied shows if that was the reason
 	expiresAt time.Time
 }
 
@@ -215,10 +214,7 @@ func (m *VideoCatalogMapper) lookupCached(
 			if now.Before(ent.expiresAt) {
 				m.cacheHits++
 				m.cacheMu.Unlock()
-				if ent.unmatched {
-					return model.Content{}, "", classification.ErrUnmatched
-				}
-				return ent.content, ent.strategy, nil
+				return ent.content, ent.strategy, ent.err
 			}
 			delete(m.cache, key)
 		}
@@ -283,7 +279,7 @@ func (m *VideoCatalogMapper) lookupCached(
 				}
 			} else {
 				m.cache[key] = cachedMapEntry{
-					unmatched: true,
+					err:       err,
 					expiresAt: time.Now().Add(mapCacheMissTTL),
 				}
 			}
@@ -500,20 +496,24 @@ func (m *VideoCatalogMapper) Map(ctx context.Context, cand MapCandidate) (Mapped
 		}
 	}
 
+	if cand.ContentType == model.ContentTypeTvShow && len(attrs.Episodes) == 0 {
+		attrs.Episodes = parsers.EpisodesInWords(cand.Torrent)
+	}
+
+	var tie *classifier.AmbiguousTitleError
 	// Pass 1: Enhanced Go NoiseV2 extracted (BaseTitle, Year, Episodes).
 	if attrs.BaseTitle.Valid && strings.TrimSpace(attrs.BaseTitle.String) != "" {
 		if content, strategy, err := m.resolveCatalog(
 			ctx,
 			cand.ContentType,
-			attrs.BaseTitle.String,
-			attrs.Date.Year,
-			attrs.Episodes,
+			parsers.Reading{Title: attrs.BaseTitle.String, Year: attrs.Date.Year, Episodes: attrs.Episodes},
 			cand.Torrent.Name,
 			cand.EnglishConfirmed,
+			false,
 			"go",
 		); err == nil {
 			return MappedResult{Content: content, Attributes: attrs, Strategy: strategy}, nil
-		} else if !errors.Is(err, classification.ErrUnmatched) {
+		} else if !errors.As(err, &tie) && !errors.Is(err, classification.ErrUnmatched) {
 			return MappedResult{}, err
 		}
 	}
@@ -536,11 +536,10 @@ func (m *VideoCatalogMapper) Map(ctx context.Context, cand MapCandidate) (Mapped
 			if content, strategy, err := m.resolveCatalog(
 				ctx,
 				cand.ContentType,
-				cleanedTitle,
-				procYear,
-				attrs.Episodes,
+				parsers.Reading{Title: cleanedTitle, Year: procYear, Episodes: attrs.Episodes},
 				cand.Torrent.Name,
 				cand.EnglishConfirmed,
+				false,
 				"proc",
 			); err == nil {
 				attrs.BaseTitle = model.NewNullString(cleanedTitle)
@@ -551,6 +550,25 @@ func (m *VideoCatalogMapper) Map(ctx context.Context, cand MapCandidate) (Mapped
 			} else if !errors.Is(err, classification.ErrUnmatched) {
 				return MappedResult{}, err
 			}
+		}
+	}
+
+	// Pass 3: other readings of the name, held to an exact catalogue title.
+	for _, r := range parsers.AlternateReadings(cand.Torrent, cand.ContentType) {
+		if len(r.Episodes) == 0 {
+			r.Episodes = attrs.Episodes
+		}
+		// Pass 1 asked this already. As a guess it can only settle a tie.
+		if tie == nil && r.Country == "" && r.Year == attrs.Date.Year && strings.EqualFold(r.Title, attrs.BaseTitle.String) &&
+			episodesCacheKey(r.Episodes) == episodesCacheKey(attrs.Episodes) {
+			continue
+		}
+		content, strategy, err := m.resolveCatalog(ctx, cand.ContentType, r, cand.Torrent.Name, cand.EnglishConfirmed, true, "alt")
+		if err == nil {
+			attrs.BaseTitle, attrs.Date.Year, attrs.Episodes = model.NewNullString(r.Title), r.Year, r.Episodes
+			return MappedResult{Content: content, Attributes: attrs, Strategy: strategy}, nil
+		} else if !errors.Is(err, classification.ErrUnmatched) {
+			return MappedResult{}, err
 		}
 	}
 
@@ -609,13 +627,13 @@ func (m *VideoCatalogMapper) resolveExternalID(
 func (m *VideoCatalogMapper) resolveCatalog(
 	ctx context.Context,
 	ct model.ContentType,
-	title string,
-	year model.Year,
-	episodes model.Episodes,
+	reading parsers.Reading,
 	rawTorrentName string,
 	preferEnglish bool,
+	guess bool,
 	passPrefix string,
 ) (model.Content, string, error) {
+	title, year, episodes := reading.Title, reading.Year, reading.Episodes
 	query := title
 
 	// 1. Curated anime alias resolver (fail-closed on known adult aliases).
@@ -651,15 +669,21 @@ func (m *VideoCatalogMapper) resolveCatalog(
 		}
 	}
 
-	normKey := titlenorm.NormalizeTitleForMatch(query)
-	if normKey == "" {
-		normKey = strings.ToLower(strings.TrimSpace(query))
-	}
+	// The literal wording ranks namesakes, so "The Orchard" is not "Orchard".
+	titleKey := strings.ToLower(strings.TrimSpace(query))
 	epKey := episodesCacheKey(episodes)
-	cacheKey := fmt.Sprintf("title|%s|%s|%d|%v|%s|%v", ct, normKey, year, preferEnglish, epKey, m.AllowLiveTMDB)
+	dated := ct == model.ContentTypeTvShow && len(episodes) == 0 && !year.IsNil() && dailyAirDate(rawTorrentName).Year == year
+	cacheKey := fmt.Sprintf("title|%s|%s|%d|%v|%v|%s|%v|%v|%s", ct, titleKey, year, dated, preferEnglish, epKey, m.AllowLiveTMDB, guess, reading.Country)
 	c, suffix, err := m.lookupCached(ctx, cacheKey, func(callCtx context.Context) (model.Content, string, error) {
-		// 2. Local PostgreSQL content/alt_title catalog search.
-		if m.Local != nil {
+		callCtx = classifier.WithSearchAirDated(callCtx, dated)
+		if guess {
+			callCtx = classifier.WithSearchExactTitle(callCtx)
+		}
+		callCtx = classifier.WithSearchCountry(callCtx, reading.Country)
+		// 2. Local PostgreSQL content/alt_title catalog search. It does not know
+		// where a show was made.
+		var tie *classifier.AmbiguousTitleError
+		if m.Local != nil && reading.Country == "" {
 			sctx := classifier.WithSearchEpisodes(callCtx, episodes)
 			sctx = classifier.WithSearchPreferEnglish(sctx, preferEnglish)
 			sctx = classifier.WithSearchAbstainAmbiguousNoYear(sctx, true)
@@ -670,23 +694,50 @@ func (m *VideoCatalogMapper) resolveCatalog(
 			if err != nil && !errors.Is(err, classification.ErrUnmatched) {
 				return model.Content{}, "", err
 			}
+			errors.As(err, &tie)
 		}
 
 		// 3. Optional live TMDB API fallback.
 		if m.AllowLiveTMDB && m.TMDB != nil {
-			c, err := classifier.LookupTMDBBySearch(callCtx, m.TMDB, ct, query, year, episodes, preferEnglish, true)
+			c, err := classifier.LookupTMDBBySearch(callCtx, m.TMDB, ct, query, year, episodes, preferEnglish, true, tie)
 			if err == nil && isSafeMappedContent(c) {
 				return c, "_tmdb", nil
 			}
-			if err != nil && !errors.Is(err, classification.ErrUnmatched) {
+			if err == nil {
+				err = classification.ErrUnmatched
+			}
+			if errors.Is(err, classification.ErrUnmatched) {
 				return model.Content{}, "", err
 			}
+			if tie == nil || tie.Likely == nil {
+				return model.Content{}, "", err
+			}
+		}
+		if tie != nil && tie.Likely != nil && isSafeMappedContent(*tie.Likely) {
+			return *tie.Likely, "_local", nil
 		}
 
 		return model.Content{}, "", classification.ErrUnmatched
 	})
+	// Not cached: other releases of the episode may not give its title.
+	if tie := (*classifier.AmbiguousTitleError)(nil); !guess && errors.As(err, &tie) {
+		settleCtx, cancel := context.WithTimeout(ctx, mapSingleflightTimeout)
+		defer cancel()
+		settled, settleErr := tie.SettleByEpisode(settleCtx, m.TMDB, episodes, rawTorrentName)
+		if settleErr == nil && isSafeMappedContent(settled) {
+			c, suffix, err = settled, "_episode", nil
+		} else if settleErr != nil && !errors.Is(settleErr, classification.ErrUnmatched) {
+			err = settleErr
+		}
+	}
 	if err != nil {
 		return model.Content{}, "", err
+	}
+	// An alternate title can lead to a blocked one.
+	if m.AnimeResolver != nil {
+		if alias, ok := m.AnimeResolver.Lookup(c.Title, c.OriginalTitle.String, ""); ok && alias.Adult {
+			return model.Content{}, "", classification.ErrUnmatched
+		}
 	}
 	return c, passPrefix + suffix, nil
 }

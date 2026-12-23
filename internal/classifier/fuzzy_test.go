@@ -294,12 +294,34 @@ func TestYearProximityPenalty(t *testing.T) {
 		{2010, 2012, 100},
 		{2010, 2007, 100},
 		{0, 2010, 0}, // zero queryYear -> no penalty (unknown year)
-		{2010, 0, 0}, // zero candidateYear -> no penalty (unknown year)
+		{2010, 0, 2}, // zero candidateYear -> loses to a year that fits
 	}
 	for _, tc := range cases {
 		t.Run("", func(t *testing.T) {
 			got := yearProximityPenalty(tc.query, tc.candidate)
 			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestSeriesYearPenalty(t *testing.T) {
+	cases := []struct {
+		name                          string
+		query, premiere, season, want int
+		dated                         bool
+	}{
+		{"no year in the name", 0, 1999, 4, 0, false},
+		{"premiere year on a late season", 2005, 2005, 9, 0, false},
+		{"year the season aired", 2013, 2011, 3, 1, false},
+		{"older namesake of the same season", 2013, 2004, 3, distantYearPenalty, false},
+		{"premiered after the named year", 2001, 2026, 1, incompatibleYearPenalty, false},
+		{"unknown premiere", 2013, 0, 3, distantYearPenalty, false},
+		{"dated episode of an old show", 2026, 1984, 0, 0, true},
+		{"dated episode before the premiere", 2023, 2024, 0, incompatibleYearPenalty, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, seriesYearPenalty(tc.query, tc.premiere, tc.season, tc.dated))
 		})
 	}
 }

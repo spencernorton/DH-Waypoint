@@ -3,13 +3,15 @@ package seeds
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/spencernorton/DH-Waypoint/internal/database/swarm"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
 )
@@ -21,17 +23,13 @@ type Store struct {
 	pool  lazy.Lazy[*pgxpool.Pool]
 	names *namepolicy.Policy
 
-	// Keyset cursors allow successive SelectStale cycles to advance past
-	// permanently excluded rows (private/adult/name-policy) and already-scraped
-	// prefixes instead of re-scanning them from the start of the index every
-	// cycle. Each cursor wraps cleanly back to empty when a pass exhausts its
-	// partition.
-	cursorMu            sync.Mutex
-	recheckCursorAt     time.Time
-	recheckCursorH      []byte
-	hotRecheckCursorAt  time.Time
-	hotRecheckCursorH   []byte
-	neverCursorH        []byte
+	// Each lane walks its table in info_hash order and resumes here on the next
+	// cycle, so permanently excluded rows (private/adult/name-policy) never
+	// block the ones behind them. An empty cursor is the start of the table.
+	cursorMu sync.Mutex
+	cursors
+	before cursors // where the last selection started
+
 	payloadTableMu      sync.Mutex
 	payloadTableChecked bool
 	hasPayloadTable     bool
@@ -39,6 +37,8 @@ type Store struct {
 	demandMu sync.Mutex
 	demand   map[string]time.Time
 }
+
+type cursors struct{ recheckCursor, hotCursor, neverCursor []byte }
 
 const (
 	maxDemandQueueSize = 2048
@@ -183,79 +183,13 @@ limit $3::bigint`
 	return neverHashes, recheckHashes, nil
 }
 
-// queryAdaptiveHotRechecks selects up to limit stale previously-checked hashes
-// prioritized by swarm activity/popularity (active seeders, peak_seeders >= 10)
-// or recent mapped release age (< 7 days) so user-relevant releases stay fresh
-// ahead of long-dead backlogs. Uses its own keyset cursor so cycles keep advancing.
-func (s *Store) queryAdaptiveHotRechecks(
-	ctx context.Context,
-	pool *pgxpool.Pool,
-	minAge time.Duration,
-	limit int,
-	afterAt time.Time,
-	afterHash []byte,
-	seen map[string]struct{},
-) (hashes [][]byte, lastAt time.Time, lastHash []byte, rawCount int, err error) {
-	if limit <= 0 {
-		return nil, afterAt, afterHash, 0, nil
-	}
-	const hotFilter = `(s.seeders > 0 or coalesce(s.peak_seeders, 0) >= 10 or (t.created_at >= now() - interval '7 days' and exists (select 1 from torrent_contents c where c.info_hash = t.info_hash)))`
-	var sql string
-	var args []any
-	if !afterAt.IsZero() && len(afterHash) > 0 {
-		adm, admArgs := s.selectionAdmissionAt(5)
-		sql = `
-select t.info_hash, s.checked_at
-from torrent_tracker_seeds s
-join torrents t on t.info_hash = s.info_hash
-where s.checked_at < now() - make_interval(secs => $1)
-  and ` + hotFilter + `
-  and (s.checked_at > $3 or (s.checked_at = $3 and t.info_hash > $4))
-  AND ` + adm + `
-order by s.checked_at asc, t.info_hash asc
-limit $2::bigint`
-		args = append([]any{minAge.Seconds(), limit, afterAt, afterHash}, admArgs...)
-	} else {
-		adm, admArgs := s.selectionAdmissionAt(3)
-		sql = `
-select t.info_hash, s.checked_at
-from torrent_tracker_seeds s
-join torrents t on t.info_hash = s.info_hash
-where s.checked_at < now() - make_interval(secs => $1)
-  and ` + hotFilter + `
-  AND ` + adm + `
-order by s.checked_at asc, t.info_hash asc
-limit $2::bigint`
-		args = append([]any{minAge.Seconds(), limit}, admArgs...)
-	}
-	rows, qErr := pool.Query(ctx, sql, args...)
-	if qErr != nil {
-		return nil, time.Time{}, nil, 0, qErr
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var h []byte
-		var checkedAt time.Time
-		if scanErr := rows.Scan(&h, &checkedAt); scanErr != nil {
-			return nil, time.Time{}, nil, rawCount, scanErr
-		}
-		rawCount++
-		lastAt = checkedAt
-		lastHash = append([]byte(nil), h...)
-		if _, dup := seen[string(h)]; dup {
-			continue
-		}
-		seen[string(h)] = struct{}{}
-		hashes = append(hashes, h)
-	}
-	if rowsErr := rows.Err(); rowsErr != nil {
-		return nil, time.Time{}, nil, rawCount, rowsErr
-	}
-	return hashes, lastAt, lastHash, rawCount, nil
-}
-
+// NewStore starts the recheck walks at a random hash. A lap takes hours, so a
+// process that always began at the lowest hash would never reach the highest
+// ones if it restarts more often than that.
 func NewStore(pool lazy.Lazy[*pgxpool.Pool], names ...*namepolicy.Policy) *Store {
-	s := &Store{pool: pool}
+	start := make([]byte, 20)
+	_, _ = rand.Read(start)
+	s := &Store{pool: pool, cursors: cursors{start, start, start}}
 	if len(names) > 0 {
 		s.names = names[0]
 	}
@@ -283,67 +217,96 @@ func (s *Store) payloadReviewsAvailable(ctx context.Context, pool *pgxpool.Pool)
 	return exists
 }
 
-func (s *Store) queryRechecks(
-	ctx context.Context,
-	pool *pgxpool.Pool,
-	minAge time.Duration,
-	limit int,
-	afterAt time.Time,
-	afterHash []byte,
-	seen map[string]struct{},
-) (hashes [][]byte, lastAt time.Time, lastHash []byte, rawCount int, err error) {
+// sweepLane is one hash-ordered walk: the table it follows and the test that
+// makes a row due. t is the torrents row in every lane. The planner does not
+// carry a range across a join, so each lane bounds the ledger side as well.
+type sweepLane struct{ table, join, due string }
+
+const ledgerRange = "s.info_hash > $1 AND s.info_hash <= $2"
+
+var neverLane = sweepLane{
+	table: "torrents",
+	join:  "torrents t",
+	due:   "NOT EXISTS (SELECT 1 FROM torrent_tracker_seeds s WHERE s.info_hash = t.info_hash AND " + ledgerRange + ")",
+}
+
+// minSweepWindow is the fewest rows one sweep step reads.
+var minSweepWindow = 10_000
+
+// afterEveryHash sorts behind any 20- or 32-byte hash.
+var afterEveryHash = bytes.Repeat([]byte{0xff}, 33)
+
+func recheckLane(minAge time.Duration) sweepLane {
+	return sweepLane{
+		table: "torrent_tracker_seeds",
+		join:  "torrent_tracker_seeds s JOIN torrents t ON t.info_hash = s.info_hash",
+		due:   ledgerRange + fmt.Sprintf(" AND s.checked_at < now() - make_interval(secs => %f)", minAge.Seconds()),
+	}
+}
+
+// hotLane rechecks swarms people are likely to want (seeded, once popular, or
+// mapped within the last week) ahead of the long-dead backlog.
+func hotLane(minAge time.Duration) sweepLane {
+	l := recheckLane(minAge)
+	l.due += ` AND (s.seeders > 0 OR s.peak_seeders >= 10 OR (t.created_at >= now() - interval '7 days'
+  AND EXISTS (SELECT 1 FROM torrent_contents c WHERE c.info_hash = t.info_hash)))`
+	return l
+}
+
+// sweep returns up to limit due hashes after cursor, in info_hash order, and
+// where the next call resumes. Hash order keeps a batch on neighbouring pages.
+// It reads the table one window at a time and stops at the first window with
+// anything due, so a catalogue that is already fresh costs little; it only
+// comes back empty after a full lap.
+func (s *Store) sweep(ctx context.Context, pool *pgxpool.Pool, lane sweepLane, limit int, cursor []byte, seen map[string]struct{}) ([][]byte, []byte, error) {
 	if limit <= 0 {
-		return nil, afterAt, afterHash, 0, nil
+		return nil, cursor, nil
 	}
-	var sql string
-	var args []any
-	if !afterAt.IsZero() && len(afterHash) > 0 {
-		adm, admArgs := s.selectionAdmissionAt(5)
-		sql = `
-select t.info_hash, s.checked_at
-from torrent_tracker_seeds s
-join torrents t on t.info_hash = s.info_hash
-where s.checked_at < now() - make_interval(secs => $1)
-  and (s.checked_at > $3 or (s.checked_at = $3 and t.info_hash > $4))
-  AND ` + adm + `
-order by s.checked_at asc, t.info_hash asc
-limit $2::bigint`
-		args = append([]any{minAge.Seconds(), limit, afterAt, afterHash}, admArgs...)
-	} else {
-		adm, admArgs := s.selectionAdmissionAt(3)
-		sql = `
-select t.info_hash, s.checked_at
-from torrent_tracker_seeds s
-join torrents t on t.info_hash = s.info_hash
-where s.checked_at < now() - make_interval(secs => $1) AND ` + adm + `
-order by s.checked_at asc, t.info_hash asc
-limit $2::bigint`
-		args = append([]any{minAge.Seconds(), limit}, admArgs...)
-	}
-	rows, qErr := pool.Query(ctx, sql, args...)
-	if qErr != nil {
-		return nil, time.Time{}, nil, 0, qErr
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var h []byte
-		var checkedAt time.Time
-		if scanErr := rows.Scan(&h, &checkedAt); scanErr != nil {
-			return nil, time.Time{}, nil, rawCount, scanErr
+	window := max(20*limit, minSweepWindow)
+	adm, admArgs := s.selectionAdmissionAt(4)
+	due := `SELECT t.info_hash FROM ` + lane.join + `
+WHERE t.info_hash > $1 AND t.info_hash <= $2 AND ` + lane.due + ` AND ` + adm + `
+ORDER BY t.info_hash LIMIT $3`
+	start := append([]byte{}, cursor...)
+	at, wrapped := start, false
+	var hashes [][]byte
+	for {
+		var end []byte
+		err := pool.QueryRow(ctx, `SELECT info_hash FROM `+lane.table+` WHERE info_hash > $1 ORDER BY info_hash OFFSET $2 LIMIT 1`, at, window-1).Scan(&end)
+		last := errors.Is(err, pgx.ErrNoRows) // the table ends inside this window
+		if last {
+			end = afterEveryHash
+		} else if err != nil {
+			return nil, cursor, err
 		}
-		rawCount++
-		lastAt = checkedAt
-		lastHash = append([]byte(nil), h...)
-		if _, dup := seen[string(h)]; dup {
+		want := limit - len(hashes)
+		rows, err := pool.Query(ctx, due, append([]any{at, end, want}, admArgs...)...)
+		if err != nil {
+			return nil, cursor, err
+		}
+		got, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
+		if err != nil {
+			return nil, cursor, err
+		}
+		for _, h := range got {
+			if _, dup := seen[string(h)]; !dup {
+				seen[string(h)] = struct{}{}
+				hashes = append(hashes, h)
+			}
+		}
+		switch {
+		case len(got) == want:
+			return hashes, got[len(got)-1], nil
+		case last && (wrapped || len(start) == 0):
+			return hashes, nil, nil
+		case last:
+			at, wrapped = []byte{}, true
 			continue
+		case len(hashes) > 0 || (wrapped && bytes.Compare(end, start) >= 0):
+			return hashes, end, nil
 		}
-		seen[string(h)] = struct{}{}
-		hashes = append(hashes, h)
+		at = end
 	}
-	if rowsErr := rows.Err(); rowsErr != nil {
-		return nil, time.Time{}, nil, rawCount, rowsErr
-	}
-	return hashes, lastAt, lastHash, rawCount, nil
 }
 
 // queryFreshNeverChecked selects up to limit never-checked public movie/TV
@@ -393,65 +356,6 @@ limit $1::bigint`
 		return nil, rowsErr
 	}
 	return hashes, nil
-}
-
-func (s *Store) queryNeverChecked(
-	ctx context.Context,
-	pool *pgxpool.Pool,
-	limit int,
-	afterHash []byte,
-	exclude [][]byte,
-	seen map[string]struct{},
-) (hashes [][]byte, lastHash []byte, rawCount int, err error) {
-	if limit <= 0 {
-		return nil, afterHash, 0, nil
-	}
-	var sql string
-	var args []any
-	nextParam := 2
-	where := `not exists (select 1 from torrent_tracker_seeds s where s.info_hash = t.info_hash)`
-	args = append(args, limit)
-	if len(afterHash) > 0 {
-		where = fmt.Sprintf(`t.info_hash > $%d and %s`, nextParam, where)
-		args = append(args, afterHash)
-		nextParam++
-	}
-	if len(exclude) > 0 {
-		where = fmt.Sprintf(`%s and not (t.info_hash = any($%d::bytea[]))`, where, nextParam)
-		args = append(args, exclude)
-		nextParam++
-	}
-	adm, admArgs := s.selectionAdmissionAt(nextParam)
-	sql = `
-select t.info_hash
-from torrents t
-where ` + where + `
-  AND ` + adm + `
-order by t.info_hash asc
-limit $1::bigint`
-	args = append(args, admArgs...)
-	rows, qErr := pool.Query(ctx, sql, args...)
-	if qErr != nil {
-		return nil, nil, 0, qErr
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var h []byte
-		if scanErr := rows.Scan(&h); scanErr != nil {
-			return nil, nil, rawCount, scanErr
-		}
-		rawCount++
-		lastHash = append([]byte(nil), h...)
-		if _, dup := seen[string(h)]; dup {
-			continue
-		}
-		seen[string(h)] = struct{}{}
-		hashes = append(hashes, h)
-	}
-	if rowsErr := rows.Err(); rowsErr != nil {
-		return nil, nil, rawCount, rowsErr
-	}
-	return hashes, lastHash, rawCount, nil
 }
 
 // queryPriorityApproved selects up to limit hashes that carry active approved
@@ -506,51 +410,12 @@ limit $2::bigint`
 	return neverHashes, recheckHashes, nil
 }
 
-func (s *Store) queryRechecksWithWrap(
-	ctx context.Context,
-	pool *pgxpool.Pool,
-	minAge time.Duration,
-	limit int,
-	startAt time.Time,
-	startH []byte,
-	seen map[string]struct{},
-) (hashes [][]byte, nextAt time.Time, nextH []byte, err error) {
-	nextAt, nextH = startAt, startH
-	if limit <= 0 {
-		return nil, nextAt, nextH, nil
-	}
-	got, lastAt, lastH, rawN, qErr := s.queryRechecks(ctx, pool, minAge, limit, startAt, startH, seen)
-	if qErr != nil {
-		return nil, nextAt, nextH, qErr
-	}
-	hashes = append(hashes, got...)
-	if rawN == limit && !lastAt.IsZero() && len(lastH) > 0 {
-		return hashes, lastAt, lastH, nil
-	}
-	if !startAt.IsZero() && len(startH) > 0 {
-		// Exhausted the tail past the cursor; wrap cleanly to the start.
-		nextAt, nextH = time.Time{}, nil
-		if rem := limit - len(hashes); rem > 0 {
-			wrapGot, wAt, wH, wRaw, wErr := s.queryRechecks(ctx, pool, minAge, rem, time.Time{}, nil, seen)
-			if wErr != nil {
-				return nil, nextAt, nextH, wErr
-			}
-			hashes = append(hashes, wrapGot...)
-			if wRaw == rem && !wAt.IsZero() && len(wH) > 0 {
-				nextAt, nextH = wAt, wH
-			}
-		}
-	}
-	return hashes, nextAt, nextH, nil
-}
-
 // SelectStale returns up to limit info-hashes that have never been scraped or
-// whose last scrape is older than minAge. Up to a quarter of multi-item
-// batches prioritizes active payload-verified torrents so user-facing results
-// stay fresh ahead of large backlogs. Half of remaining capacity is reserved
-// for oldest previously checked hashes so a continuous never-checked backlog
-// cannot starve rechecks, while keyset cursors skip permanently excluded
-// prefixes across successive cycles. A one-item batch retains never-checked
+// whose last scrape is older than minAge. Up to a quarter of multi-item batches
+// goes to recent searches and payload-verified torrents. Half of the batch is
+// reserved for rechecks, so a continuous never-checked backlog cannot starve
+// them, and half of that for swarms people are likely to want. Capacity a lane
+// does not use flows on to the next. A one-item batch retains never-checked
 // priority.
 func (s *Store) SelectStale(ctx context.Context, minAge time.Duration, limit int) ([][]byte, error) {
 	if limit < 0 {
@@ -564,161 +429,50 @@ func (s *Store) SelectStale(ctx context.Context, minAge time.Duration, limit int
 		return nil, fmt.Errorf("seeds: acquire pool: %w", err)
 	}
 
-	s.cursorMu.Lock()
-	startRecheckAt := s.recheckCursorAt
-	startRecheckH := append([]byte(nil), s.recheckCursorH...)
-	startHotAt := s.hotRecheckCursorAt
-	startHotH := append([]byte(nil), s.hotRecheckCursorH...)
-	startNeverH := append([]byte(nil), s.neverCursorH...)
-	s.cursorMu.Unlock()
-
 	seen := make(map[string]struct{}, limit)
 	var demandNever, demandRecheck [][]byte
 	var priorityNever, priorityRecheck [][]byte
 	if limit >= 4 {
-		demandLimit := max(1, limit/8)
-		dNever, dRecheck, dErr := s.queryDemandHashes(ctx, pool, minAge, demandLimit, seen)
-		if dErr != nil {
-			return nil, fmt.Errorf("seeds: select demand hashes: %w", dErr)
+		if demandNever, demandRecheck, err = s.queryDemandHashes(ctx, pool, minAge, max(1, limit/8), seen); err != nil {
+			return nil, fmt.Errorf("seeds: select demand hashes: %w", err)
 		}
-		demandNever = dNever
-		demandRecheck = dRecheck
-
-		prioLimit := limit / 4
-		if remPrio := prioLimit - len(demandNever) - len(demandRecheck); remPrio > 0 {
-			pNever, pRecheck, pErr := s.queryPriorityApproved(ctx, pool, minAge, remPrio, seen)
-			if pErr != nil {
-				return nil, fmt.Errorf("seeds: select priority approved: %w", pErr)
-			}
-			priorityNever = pNever
-			priorityRecheck = pRecheck
+		if priorityNever, priorityRecheck, err = s.queryPriorityApproved(ctx, pool, minAge, limit/4-len(seen), seen); err != nil {
+			return nil, fmt.Errorf("seeds: select priority approved: %w", err)
 		}
 	}
 
-	recheckTarget := limit / 2
-	recheckLimit := recheckTarget - len(demandRecheck) - len(priorityRecheck)
-	if recheckLimit < 0 {
-		recheckLimit = 0
-	}
-	var hotRechecks [][]byte
-	nextHotAt := startHotAt
-	nextHotH := startHotH
-	if limit >= 4 && recheckLimit > 1 {
-		hotLimit := recheckLimit / 2
-		hGot, hAt, hH, hRaw, hErr := s.queryAdaptiveHotRechecks(ctx, pool, minAge, hotLimit, startHotAt, startHotH, seen)
-		if hErr != nil {
-			return nil, fmt.Errorf("seeds: select adaptive hot rechecks: %w", hErr)
-		}
-		hotRechecks = append(hotRechecks, hGot...)
-		if hRaw == hotLimit && !hAt.IsZero() && len(hH) > 0 {
-			nextHotAt = hAt
-			nextHotH = hH
-		} else if !startHotAt.IsZero() && len(startHotH) > 0 {
-			nextHotAt = time.Time{}
-			nextHotH = nil
-		}
-		recheckLimit -= len(hotRechecks)
-	}
-
-	var rechecks [][]byte
-	nextRecheckAt := startRecheckAt
-	nextRecheckH := startRecheckH
-
-	if recheckLimit > 0 {
-		got, nAt, nH, qErr := s.queryRechecksWithWrap(ctx, pool, minAge, recheckLimit, startRecheckAt, startRecheckH, seen)
-		if qErr != nil {
-			return nil, fmt.Errorf("seeds: select stale rechecks: %w", qErr)
-		}
-		rechecks = append(rechecks, got...)
-		nextRecheckAt, nextRecheckH = nAt, nH
-	}
-
-	neverLimit := limit - len(demandNever) - len(demandRecheck) - len(priorityNever) - len(priorityRecheck) - len(hotRechecks) - len(rechecks)
-	if neverLimit < 0 {
-		neverLimit = 0
-	}
-	var freshNever [][]byte
-	if neverLimit > 0 {
-		freshLimit := (neverLimit + 1) / 2
-		fGot, fErr := s.queryFreshNeverChecked(ctx, pool, freshLimit, seen)
-		if fErr != nil {
-			return nil, fmt.Errorf("seeds: select fresh never-checked: %w", fErr)
-		}
-		freshNever = fGot
-	}
-	linearNeverLimit := neverLimit - len(freshNever)
-	var excludeNever [][]byte
-	if len(demandNever) > 0 || len(priorityNever) > 0 || len(freshNever) > 0 {
-		excludeNever = make([][]byte, 0, len(demandNever)+len(priorityNever)+len(freshNever))
-		excludeNever = append(excludeNever, demandNever...)
-		excludeNever = append(excludeNever, priorityNever...)
-		excludeNever = append(excludeNever, freshNever...)
-	}
-	var neverChecked [][]byte
-	nextNeverH := startNeverH
-
-	if linearNeverLimit > 0 {
-		got, lastH, rawN, qErr := s.queryNeverChecked(ctx, pool, linearNeverLimit, startNeverH, excludeNever, seen)
-		if qErr != nil {
-			return nil, fmt.Errorf("seeds: select never-checked: %w", qErr)
-		}
-		neverChecked = append(neverChecked, got...)
-		if rawN == linearNeverLimit && len(lastH) > 0 {
-			nextNeverH = lastH
-		} else if len(startNeverH) > 0 {
-			// Exhausted the tail past the cursor; wrap cleanly to the start.
-			nextNeverH = nil
-			if rem := linearNeverLimit - len(neverChecked); rem > 0 {
-				wrapGot, wH, wRaw, wErr := s.queryNeverChecked(ctx, pool, rem, nil, excludeNever, seen)
-				if wErr != nil {
-					return nil, fmt.Errorf("seeds: select never-checked wrap: %w", wErr)
-				}
-				neverChecked = append(neverChecked, wrapGot...)
-				if wRaw == rem && len(wH) > 0 {
-					nextNeverH = wH
-				}
-			}
-		}
-	}
-
-	extraLimit := limit - len(demandNever) - len(demandRecheck) - len(priorityNever) - len(priorityRecheck) - len(hotRechecks) - len(rechecks) - len(freshNever) - len(neverChecked)
-	if extraLimit > 0 {
-		got, nAt, nH, qErr := s.queryRechecksWithWrap(ctx, pool, minAge, extraLimit, nextRecheckAt, nextRecheckH, seen)
-		if qErr != nil {
-			return nil, fmt.Errorf("seeds: select extra rechecks: %w", qErr)
-		}
-		rechecks = append(rechecks, got...)
-		nextRecheckAt, nextRecheckH = nAt, nH
-	}
-
+	// One cycle at a time: the cursors move with what this call selects.
 	s.cursorMu.Lock()
-	// Only advance cursors if they were not concurrently overwritten by another caller.
-	if s.recheckCursorAt.Equal(startRecheckAt) && bytes.Equal(s.recheckCursorH, startRecheckH) {
-		s.recheckCursorAt = nextRecheckAt
-		s.recheckCursorH = append([]byte(nil), nextRecheckH...)
+	defer s.cursorMu.Unlock()
+	s.before = s.cursors
+	recheckLimit := limit/2 - len(demandRecheck) - len(priorityRecheck)
+	var hot, rechecks, fresh, never, extra [][]byte
+	if limit >= 4 {
+		if hot, s.hotCursor, err = s.sweep(ctx, pool, hotLane(minAge), recheckLimit/2, s.hotCursor, seen); err != nil {
+			return nil, fmt.Errorf("seeds: select hot rechecks: %w", err)
+		}
 	}
-	if s.hotRecheckCursorAt.Equal(startHotAt) && bytes.Equal(s.hotRecheckCursorH, startHotH) {
-		s.hotRecheckCursorAt = nextHotAt
-		s.hotRecheckCursorH = append([]byte(nil), nextHotH...)
+	if rechecks, s.recheckCursor, err = s.sweep(ctx, pool, recheckLane(minAge), recheckLimit-len(hot), s.recheckCursor, seen); err != nil {
+		return nil, fmt.Errorf("seeds: select rechecks: %w", err)
 	}
-	if bytes.Equal(s.neverCursorH, startNeverH) {
-		s.neverCursorH = append([]byte(nil), nextNeverH...)
+	if fresh, err = s.queryFreshNeverChecked(ctx, pool, (limit-len(seen)+1)/2, seen); err != nil {
+		return nil, fmt.Errorf("seeds: select fresh never-checked: %w", err)
 	}
-	s.cursorMu.Unlock()
+	if never, s.neverCursor, err = s.sweep(ctx, pool, neverLane, limit-len(seen), s.neverCursor, seen); err != nil {
+		return nil, fmt.Errorf("seeds: select never-checked: %w", err)
+	}
+	if extra, s.recheckCursor, err = s.sweep(ctx, pool, recheckLane(minAge), limit-len(seen), s.recheckCursor, seen); err != nil {
+		return nil, fmt.Errorf("seeds: select extra rechecks: %w", err)
+	}
+	return slices.Concat(demandNever, priorityNever, fresh, never, demandRecheck, priorityRecheck, hot, rechecks, extra), nil
+}
 
-	// Preserve priority order: recently-searched demand & payload-approved first,
-	// then fresh never-checked & linear backlog, then active/popular rechecks,
-	// then oldest long-tail rechecks.
-	out := make([][]byte, 0, len(demandNever)+len(priorityNever)+len(freshNever)+len(neverChecked)+len(demandRecheck)+len(priorityRecheck)+len(hotRechecks)+len(rechecks))
-	out = append(out, demandNever...)
-	out = append(out, priorityNever...)
-	out = append(out, freshNever...)
-	out = append(out, neverChecked...)
-	out = append(out, demandRecheck...)
-	out = append(out, priorityRecheck...)
-	out = append(out, hotRechecks...)
-	out = append(out, rechecks...)
-	return out, nil
+// rewind takes the walks back to where the last selection started. Its hashes
+// were not checked, and would otherwise wait for the next lap.
+func (s *Store) rewind() {
+	s.cursorMu.Lock()
+	defer s.cursorMu.Unlock()
+	s.cursors = s.before
 }
 
 // Every write is guarded by `where exists (select 1 from torrents ...)` so a
@@ -774,7 +528,7 @@ delete from torrents_torrent_sources where source = 'tracker' and info_hash = $1
 // Returns how many source rows were actually upserted and cleared. hashes
 // fixes the iteration order so batch results map back deterministically.
 func (s *Store) Persist(ctx context.Context, hashes [][]byte, outcomes map[string]*ScrapeOutcome) (upserted, cleared int, err error) {
-	err = s.withAdmission(ctx, hashes, true, func(tx pgx.Tx, allowed [][]byte) error {
+	err = s.withAdmission(ctx, hashes, func(tx pgx.Tx, allowed [][]byte) error {
 		var e error
 		upserted, cleared, e = persist(ctx, tx, allowed, outcomes, 0)
 		return e
@@ -854,28 +608,6 @@ func persist(ctx context.Context, tx pgx.Tx, hashes [][]byte, outcomes map[strin
 		}
 	}
 	return upserted, cleared, nil
-}
-
-// SyncDenormalizedCounts refreshes torrent_contents.seeders/leechers for the
-// cycle's hashes from the just-written source rows. Without this the
-// denormalized columns (what torznab ordering, the zero-seeder filter, and the
-// UI read) stay frozen at classify time — measured at 62% drift against the
-// ledger before this existed. Returns how many rows actually changed.
-func (s *Store) SyncDenormalizedCounts(ctx context.Context, hashes [][]byte) (int64, error) {
-	if len(hashes) == 0 {
-		return 0, nil
-	}
-
-	var synced int64
-	err := s.withAdmission(ctx, hashes, true, func(tx pgx.Tx, allowed [][]byte) error {
-		ct, e := tx.Exec(ctx, swarm.SyncCountsSQL, allowed)
-		synced = ct.RowsAffected()
-		return e
-	})
-	if err != nil {
-		return 0, err
-	}
-	return synced, nil
 }
 
 // CoverageCounts returns standing ledger coverage for the gauges: total rows

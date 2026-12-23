@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/anacrolix/torrent/types/infohash"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
@@ -33,7 +34,7 @@ func TestRunnerEnqueueImmediateAndRunImmediate(t *testing.T) {
 	// Wire deterministic in-memory scraper hooks and test RunImmediate deduplication
 	// + classification (write=false exercises scrape + stats without a DB pool).
 	var scrapedCount int
-	r.scraper.admit = nil
+	r.admit = func(_ context.Context, h [][]byte, use func(pgx.Tx, [][]byte) error) error { return use(nil, h) }
 	r.scraper.scrape = func(_ context.Context, _ string, hashes []infohash.T) ([]scrapeItem, error) {
 		scrapedCount += len(hashes)
 		out := make([]scrapeItem, len(hashes))

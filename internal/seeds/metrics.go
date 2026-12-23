@@ -12,7 +12,7 @@ import (
 type Metrics struct {
 	cyclesTotal   *dualemit.Counter
 	cycleDuration *dualemit.Histogram
-	cycleErrors   *dualemit.CounterVec // stage: select | scrape | persist
+	cycleErrors   *dualemit.CounterVec // stage: select | scrape | admission | persist
 
 	hashesSelected   *dualemit.Counter
 	positiveTotal    *dualemit.Counter // scrape found seeders/leechers > 0
@@ -20,7 +20,7 @@ type Metrics struct {
 	leecherOnlyTotal *dualemit.Counter // scrape found seeders == 0 && leechers > 0
 	knownZeroTotal   *dualemit.Counter // a tracker knows the hash but reports zero active peers
 	unknownTotal     *dualemit.Counter // no tracker in the pool established knowledge of the hash
-	wavesPersisted   *dualemit.Counter // incremental scrape waves persisted to PostgreSQL
+	wavesPersisted   *dualemit.Counter // scraped packets whose results were committed
 	sourcesUpserted  *dualemit.Counter // authoritative 'tracker' source rows written
 	sourcesCleared   *dualemit.Counter // stale 'tracker' source rows removed
 	denormSynced     *dualemit.Counter // torrent_contents rows refreshed from sources
@@ -63,14 +63,14 @@ func NewMetrics() *Metrics {
 			Help:    "Wall-clock duration of one seeds refresh cycle.",
 			Buckets: prometheus.ExponentialBuckets(0.5, 2, 12),
 		}),
-		cycleErrors:      cv("cycle_errors_total", "Cycle errors by stage: select | scrape | persist | denorm.", []string{"stage"}),
+		cycleErrors:      cv("cycle_errors_total", "Refresh errors by stage: select | scrape | admission (packet skipped on a lock conflict) | persist.", []string{"stage"}),
 		hashesSelected:   c("hashes_selected_total", "Info-hashes selected for scraping across all cycles."),
 		positiveTotal:    c("positive_total", "Scrapes that found a live swarm (seeders or leechers > 0)."),
 		seededTotal:      c("seeded_total", "Scrapes that found at least one complete seeder (seeders > 0)."),
 		leecherOnlyTotal: c("leecher_only_total", "Scrapes that found active leechers with zero seeders."),
 		knownZeroTotal:   c("known_zero_total", "Scrapes where a tracker knew the hash but reported zero active peers; not a confirmed-dead verdict."),
 		unknownTotal:     c("unknown_total", "Scrapes where no tracker in the pool established knowledge of the hash, including failed coverage."),
-		wavesPersisted:   c("waves_persisted_total", "Incremental tracker scrape waves persisted to PostgreSQL."),
+		wavesPersisted:   c("waves_persisted_total", "Scraped packets whose results were committed to PostgreSQL."),
 		sourcesUpserted:  c("sources_upserted_total", "Authoritative 'tracker' source rows written."),
 		sourcesCleared:   c("sources_cleared_total", "Stale 'tracker' source rows removed after a non-positive re-scrape."),
 		denormSynced:     c("denorm_synced_total", "torrent_contents rows whose denormalized seeders/leechers were refreshed."),

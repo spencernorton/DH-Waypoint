@@ -152,8 +152,11 @@ func TestPostgresOfflineCircuitBreakerPreservesExistingSeeders(t *testing.T) {
 		return nil, errors.New("network unreachable")
 	}
 
+	start := r.store.cursors
+	require.NotEqual(t, start, NewStore(nil).cursors, "a restart must not always begin at the same hash")
 	st, err := r.RunBatch(ctx, true)
 	require.ErrorIs(t, err, ErrAllTrackersUnreachable)
+	require.Equal(t, start, r.store.cursors, "unchecked hashes must not wait for the next lap")
 	require.Zero(t, st.RespondedTrackers)
 	require.Zero(t, st.SourcesCleared)
 	require.Zero(t, st.SourcesUpserted)

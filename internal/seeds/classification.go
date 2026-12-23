@@ -172,21 +172,6 @@ func (r *trackerHealthRegistry) RecordFailure(url string, enableCooldown bool) {
 	}
 }
 
-// IsSlow reports whether a tracker has historically been slow or recently
-// failed, so it should be isolated to the slow-tracker lane.
-func (r *trackerHealthRegistry) IsSlow(url string) bool {
-	if r == nil {
-		return false
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	st := r.byURL[url]
-	if st == nil {
-		return false
-	}
-	return st.consecutiveFails > 0 || st.emaRTT > slowTrackerThreshold
-}
-
 // SelectActive filters out trackers in adaptive cooldown while guaranteeing at
 // least minQuorum trackers remain eligible so a degraded pool never stalls
 // quorum recovery. Returned URLs are ordered fastest-first (lowest EMA RTT).

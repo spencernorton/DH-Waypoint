@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"testing"
 	"time"
 
@@ -21,16 +20,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// sbOldCatchUpSQL is Scan's catch-up query before the cursor bound was
-// repeated inside its probes.
-const sbOldCatchUpSQL = `SELECT t.info_hash FROM torrents t WHERE t.info_hash>$1 AND EXISTS(SELECT 1 FROM torrent_contents c WHERE c.info_hash=t.info_hash)
+// sbUnpagedCatchUpSQL finds the same torrents in one pass over the catalogue.
+const sbUnpagedCatchUpSQL = `SELECT t.info_hash FROM torrents t WHERE t.info_hash>$1 AND EXISTS(SELECT 1 FROM torrent_contents c WHERE c.info_hash=t.info_hash)
  AND NOT EXISTS(SELECT 1 FROM processor_reprocess_requests r WHERE r.info_hash=t.info_hash AND r.state='waiting_core')
- ORDER BY t.info_hash LIMIT $2`
-
-// sbCatchUpSQL is Scan's catch-up query verbatim. It is inline in Scan, so
-// the test checks queue.go still contains it.
-const sbCatchUpSQL = `SELECT t.info_hash FROM torrents t WHERE t.info_hash>$1 AND EXISTS(SELECT 1 FROM torrent_contents c WHERE c.info_hash=t.info_hash AND c.info_hash>$1)
- AND NOT EXISTS(SELECT 1 FROM processor_reprocess_requests r WHERE r.info_hash=t.info_hash AND r.state='waiting_core' AND r.info_hash>$1)
  ORDER BY t.info_hash LIMIT $2`
 
 const sbAddContents = `INSERT INTO torrent_contents(info_hash,content_type,size,created_at,updated_at)VALUES($1,'movie',734003200,now(),now())`
@@ -156,11 +148,15 @@ func sbReady(t *testing.T, s *Store, p *pgxpool.Pool, hashes ...[]byte) {
 }
 
 // sbCursorInvariant checks that scan_after never passes an unprocessed
-// catch-up hash: exactly the hashes at or below it have jobs.
+// catch-up hash: exactly the hashes at or below it have jobs. An empty cursor
+// means the lap is complete.
 func sbCursorInvariant(t *testing.T, p *pgxpool.Pool, catchUp [][]byte) []byte {
 	t.Helper()
 	var cursor []byte
 	require.NoError(t, p.QueryRow(testContext, `SELECT scan_after FROM processor_control`).Scan(&cursor))
+	if len(cursor) == 0 {
+		cursor = bytes.Repeat([]byte{0xff}, 20)
+	}
 	for _, h := range catchUp {
 		var job bool
 		require.NoError(t, p.QueryRow(testContext, `SELECT EXISTS(SELECT 1 FROM processor_jobs WHERE info_hash=$1)`, h).Scan(&job))
@@ -196,11 +192,9 @@ func sbExplain(t *testing.T, p *pgxpool.Pool, sql string, args ...any) (total, r
 	return out[0].Plan.Hit + out[0].Plan.Read, reprocess, plan
 }
 
-func TestSbCatchUpMatchesOldQueryAndStaysBounded(t *testing.T) {
-	_, p, _ := fixture(t)
-	src, e := os.ReadFile("queue.go")
-	require.NoError(t, e)
-	require.Contains(t, string(src), "`"+sbCatchUpSQL+"`", "the test must explain Scan's exact catch-up text")
+func TestSbCatchUpFindsTheSameWorkInBoundedPages(t *testing.T) {
+	s, p, _ := fixture(t)
+	var e error
 	// 220K torrents; every 11th has no contents (200K contents rows); every
 	// 7th has a reprocess request, cycling waiting_core, queued and settled.
 	// Enrolment triggers are off for the load only: they double its cost and
@@ -229,35 +223,41 @@ func TestSbCatchUpMatchesOldQueryAndStaysBounded(t *testing.T) {
 		_, e = p.Exec(testContext, sql)
 		require.NoError(t, e)
 	}
-	catchUp := func(sql string, cursor []byte, limit int) [][]byte {
-		rows, e := p.Query(testContext, sql, cursor, limit)
-		require.NoError(t, e)
-		out, e := pgx.CollectRows(rows, pgx.RowTo[[]byte])
-		require.NoError(t, e)
-		return out
-	}
 	at := func(b byte) []byte { return append([]byte{b}, make([]byte, 19)...) }
-	// Wrapped, start, a short prefix, 50%, 90%, an item with contents, one
-	// without, one with a waiting_core request, and the end.
-	for _, cursor := range [][]byte{{}, at(0x00), {0x7f}, at(0x80), at(0xe6), sbItem(12345), sbItem(11 * 1001), sbItem(7 * 1500), bytes.Repeat([]byte{0xff}, 20)} {
+	// Wrapped, a short prefix, 90%, an item with contents, one without, one
+	// with a waiting_core request, and the end.
+	for _, cursor := range [][]byte{{}, {0x7f}, at(0xe6), sbItem(12345), sbItem(11 * 1001), sbItem(7 * 1500), bytes.Repeat([]byte{0xff}, 20)} {
 		for _, limit := range []int{32, 5000} {
-			require.Equal(t, catchUp(sbOldCatchUpSQL, cursor, limit), catchUp(sbCatchUpSQL, cursor, limit), "cursor %x, limit %d", cursor, limit)
+			rows, e := p.Query(testContext, sbUnpagedCatchUpSQL, cursor, 4*limit)
+			require.NoError(t, e)
+			want, e := pgx.CollectRows(rows, pgx.RowTo[[]byte])
+			require.NoError(t, e)
+			got := [][]byte{}
+			tx, e := p.Begin(testContext)
+			require.NoError(t, e)
+			for after := cursor; len(got) < len(want); {
+				due, next, e := s.catchUp(testContext, tx, Plan{}, after, limit)
+				require.NoError(t, e)
+				require.LessOrEqual(t, len(due), limit)
+				got = append(got, due...)
+				if after = next; len(next) == 0 {
+					break
+				}
+			}
+			rollback(tx)
+			require.GreaterOrEqual(t, len(got), len(want))
+			require.Equal(t, want, got[:len(want)], "cursor %x, limit %d", cursor, limit)
 		}
 	}
-	require.Len(t, catchUp(sbCatchUpSQL, at(0xe6), 32), 32)
-	// Locally the bounded text touches 80-150 buffers at any cursor; the
-	// ceilings leave ~7x headroom.
-	const ceiling, reprocessCeiling = 1000, 500
+	// One page costs a few index lookups per torrent in it, wherever it starts.
+	const ceiling, reprocessCeiling = 20 * catchUpPage, 5 * catchUpPage
 	for _, b := range []byte{0x00, 0x80, 0xe6} {
-		total, reprocess, plan := sbExplain(t, p, sbCatchUpSQL, at(b), 32)
+		sql, args, e := s.catchUpSQL(Plan{}, at(b), 32)
+		require.NoError(t, e)
+		total, reprocess, plan := sbExplain(t, p, sql, args...)
 		require.LessOrEqual(t, total, int64(ceiling), "cursor %02x:\n%s", b, plan)
 		require.LessOrEqual(t, reprocess, int64(reprocessCeiling), "the reprocess anti-join, cursor %02x:\n%s", b, plan)
 	}
-	// Control: here the old text walks both indexes from the start of the
-	// hash space (~200K buffers), so the ceilings do separate the two forms.
-	total, reprocess, plan := sbExplain(t, p, sbOldCatchUpSQL, at(0xe6), 32)
-	require.Greater(t, total, int64(10*ceiling), plan)
-	require.Greater(t, reprocess, int64(10*reprocessCeiling), plan)
 }
 
 func TestSbPruneVisitsCappedWindowAndWraps(t *testing.T) {

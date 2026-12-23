@@ -64,20 +64,9 @@ func NewPGCommitter(
 
 var dailyDateToken = regexp.MustCompile(`\b(?:1[89]|2[0-9])[0-9]{2}[. -][0-9]{2}[. -][0-9]{2}\b`)
 
-// mappedReleaseDate keeps a TV air date separate from the year used to
-// match a series. A year alone would normalize to November 30 of the
-// previous year when model.Date.Value calls time.Date with month/day zero.
-func mappedReleaseDate(mapped *MappedResult, name string) model.Date {
-	attrs := &mapped.Attributes
-	if mapped.Content.Type != model.ContentTypeTvShow || attrs.Date.IsValid() {
-		return attrs.Date
-	}
-	if len(attrs.Episodes) != 0 {
-		return model.Date{}
-	}
-
-	// Only infer dates for unnumbered releases with one unambiguous,
-	// year-first calendar token. Never interpret short locale-specific dates.
+// dailyAirDate reads the calendar date of an unnumbered episode. Only one
+// unambiguous, year-first token counts: never short locale-specific dates.
+func dailyAirDate(name string) model.Date {
 	matches := dailyDateToken.FindAllStringIndex(strings.ReplaceAll(name, "_", " "), 2)
 	if len(matches) != 1 {
 		return model.Date{}
@@ -91,6 +80,20 @@ func mappedReleaseDate(mapped *MappedResult, name string) model.Date {
 		return model.Date{}
 	}
 	return date
+}
+
+// mappedReleaseDate keeps a TV air date separate from the year used to
+// match a series. A year alone would normalize to November 30 of the
+// previous year when model.Date.Value calls time.Date with month/day zero.
+func mappedReleaseDate(mapped *MappedResult, name string) model.Date {
+	attrs := &mapped.Attributes
+	if mapped.Content.Type != model.ContentTypeTvShow || attrs.Date.IsValid() {
+		return attrs.Date
+	}
+	if len(attrs.Episodes) != 0 {
+		return model.Date{}
+	}
+	return dailyAirDate(name)
 }
 
 func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) error {
@@ -229,18 +232,20 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 		}
 
 		// 3. Upsert canonical content row & attributes (if newly fetched from TMDB).
+		// A repeat fetch refreshes them: votes and season counts decide later matches.
 		if content.CreatedAt.IsZero() {
 			contentCopy := content
 			if err := newDB().Clauses(clause.OnConflict{
 				Columns:   []clause.Column{{Name: "type"}, {Name: "source"}, {Name: "id"}},
-				DoNothing: true,
+				UpdateAll: true,
 			}).Omit(clause.Associations).Create(&contentCopy).Error; err != nil {
 				return fmt.Errorf("commit content: %w", err)
 			}
 			if attrsCopy := normalizeContentAttributes(contentCopy); len(attrsCopy) > 0 {
 				if err := newDB().Clauses(clause.OnConflict{
 					Columns:   []clause.Column{{Name: "content_type"}, {Name: "content_source"}, {Name: "content_id"}, {Name: "source"}, {Name: "key"}},
-					DoNothing: true,
+					DoUpdates: clause.AssignmentColumns([]string{"value", "updated_at"}),
+					Where:     clause.Where{Exprs: []clause.Expression{clause.Expr{SQL: "content_attributes.value <> excluded.value"}}},
 				}).Create(&attrsCopy).Error; err != nil {
 					return fmt.Errorf("commit content_attributes: %w", err)
 				}

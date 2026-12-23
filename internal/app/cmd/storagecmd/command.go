@@ -1,15 +1,17 @@
-// Package storagecmd exposes the compact-file-bundles backfill command.
+// Package storagecmd exposes the storage maintenance commands.
 package storagecmd
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/spencernorton/DH-Waypoint/internal/database/compact"
 	"github.com/spencernorton/DH-Waypoint/internal/database/filebundles"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/urfave/cli/v2"
@@ -117,6 +119,58 @@ func New(p Params) (Result, error) {
 						return err
 					}
 					return json.NewEncoder(ctx.App.Writer).Encode(report)
+				},
+			},
+			{
+				Name:  "search-indexes",
+				Usage: "Show, drop or restore the PostgreSQL indexes that are only used when DH-TMS does not answer searches",
+				Description: "Dropping them saves space and makes seeder and leecher updates much cheaper. Do it only with DH_TMS_READ_MODE=serve.\n" +
+					"While DH-TMS is unavailable, PostgreSQL still answers searches, but sorting and filtering are slower.",
+				Flags: []cli.Flag{
+					&cli.BoolFlag{Name: "drop", Usage: "drop the indexes"},
+					&cli.BoolFlag{Name: "restore", Usage: "build the missing indexes again"},
+				},
+				Action: func(ctx *cli.Context) error {
+					if ctx.Bool("drop") && ctx.Bool("restore") {
+						return errors.New("use either --drop or --restore")
+					}
+					pool, err := p.Pool.Get()
+					if err != nil {
+						return err
+					}
+					if ctx.Bool("drop") {
+						err = compact.DropSearchIndexes(ctx.Context, pool)
+					} else if ctx.Bool("restore") {
+						err = compact.RestoreSearchIndexes(ctx.Context, pool)
+					}
+					if err != nil {
+						return err
+					}
+					indexes, err := compact.SearchIndexes(ctx.Context, pool)
+					if err != nil {
+						return err
+					}
+					return json.NewEncoder(ctx.App.Writer).Encode(indexes)
+				},
+			},
+			{
+				Name:  "rewrite-tables",
+				Usage: "Rewrite tables in info-hash order to shrink them and speed up refreshes and exports",
+				Description: "Each table is locked against reads and writes while it is rewritten, about a minute per few million torrents.\n" +
+					"Keep twice the size of the largest table free, plus its indexes and as much write-ahead log.",
+				Flags: []cli.Flag{
+					&cli.StringSliceFlag{Name: "table", Usage: "rewrite only this table (repeatable)"},
+					&cli.DurationFlag{Name: "lock-timeout", Value: 10 * time.Second, Usage: "give up if a table cannot be locked within this time"},
+				},
+				Action: func(ctx *cli.Context) error {
+					pool, err := p.Pool.Get()
+					if err != nil {
+						return err
+					}
+					enc := json.NewEncoder(ctx.App.Writer)
+					return compact.RewriteTables(ctx.Context, pool, ctx.StringSlice("table"), ctx.Duration("lock-timeout"), func(r compact.Rewrite) {
+						_ = enc.Encode(r)
+					})
 				},
 			},
 		},

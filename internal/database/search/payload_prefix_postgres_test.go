@@ -226,7 +226,7 @@ SET release_audio_v1 = CASE WHEN job_id = 'job-180' THEN 'foreign' ELSE 'english
 			query.WithTotalCount(false), query.WithHasNextPage(true),
 		}
 
-		feedCtx := WithTorznabFeed(ctx)
+		feedCtx := context.WithValue(ctx, newestPageKey{}, true)
 		first, err := s.TorrentContent(feedCtx, append(opts, query.Limit(10))...)
 		require.NoError(t, err)
 		require.True(t, first.HasNextPage)

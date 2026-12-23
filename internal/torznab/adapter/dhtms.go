@@ -30,6 +30,15 @@ func (a Adapter) WithDHTMS(
 	return a
 }
 
+const (
+	// dhtmsMaxRows is the most rows the daemon returns for one request.
+	dhtmsMaxRows = 500
+	// dhtmsMaxFeedReads bounds one feed page when the filters drop nearly
+	// everything. It reads past the default 10000-row offset cap even when
+	// two rows in three are dropped.
+	dhtmsMaxFeedReads = 64
+)
+
 func (a Adapter) canServeFromDHTMS(req torznab.SearchRequest) bool {
 	if a.dhtms == nil || !a.dhtms.Config().ShouldServe() {
 		return false
@@ -64,7 +73,7 @@ func (a Adapter) trySearchDHTMS(
 	postFilter := req.Year.Valid || a.liveness != nil || a.verdicts != nil || !a.freshness.IsZero()
 	delegateOffset := isRSS && !postFilter
 	// Leave room for the extra row that tells us whether another page exists.
-	if limit >= 500 || (!delegateOffset && offset >= 500-limit) {
+	if limit >= dhtmsMaxRows || (!isRSS && offset >= dhtmsMaxRows-limit) {
 		a.dhtmsMetrics.RecordRead("torznab", "bypass")
 		return search.TorrentContentResult{}, false
 	}
@@ -98,6 +107,26 @@ func (a Adapter) trySearchDHTMS(
 				items = append(items, search.TorrentContentResultItem{TorrentContent: tc})
 			}
 		}
+	}
+
+	var res search.TorrentContentResult
+	// keep moves the hits read so far into the result, less the ones the
+	// liveness and freshness rules drop.
+	keep := func() {
+		chunk := search.TorrentContentResult{Items: items}
+		items = nil
+		if a.liveness != nil || a.verdicts != nil {
+			filtered, ferr := a.applyLivenessFilter(ctx, chunk)
+			if ferr == nil {
+				chunk = filtered
+			} else if errSink, ok := a.livenessMetrics.(LivenessErrorMetrics); ok {
+				errSink.TorznabLookupError()
+			}
+		}
+		if !a.freshness.IsZero() {
+			chunk = a.applyFreshnessFilterForRSS(chunk, isRSS)
+		}
+		res.Items = append(res.Items, chunk.Items...)
 	}
 
 	recordErr := func(err error) {
@@ -186,33 +215,32 @@ func (a Adapter) trySearchDHTMS(
 			rssOffset = int(offset)
 			fetchLimit = int(limit + 1)
 		}
-		rss, err := a.dhtms.RSS(ctx, dhtms.RSSRequest{
-			ContentType: ctOpt,
-			AnyClauses:  anyClauses,
-			Tier:        tier,
-			Limit:       fetchLimit,
-			Offset:      rssOffset,
-			RequireV1:   true,
-		})
-		if err != nil {
-			recordErr(err)
-			return search.TorrentContentResult{}, false
+		fetchLimit = min(fetchLimit, dhtmsMaxRows)
+		// The filters run after the read, so one read can leave a page short
+		// or empty. Read on until the page is full or the feed ends.
+		for range dhtmsMaxFeedReads {
+			rss, err := a.dhtms.RSS(ctx, dhtms.RSSRequest{
+				ContentType: ctOpt,
+				AnyClauses:  anyClauses,
+				Tier:        tier,
+				Limit:       fetchLimit,
+				Offset:      rssOffset,
+				RequireV1:   true,
+			})
+			if err != nil {
+				recordErr(err)
+				return search.TorrentContentResult{}, false
+			}
+			addHits(rss.Docs, model.ContentRef{}, false)
+			keep()
+			if delegateOffset || len(rss.Docs) < fetchLimit || len(res.Items) > int(offset+limit) {
+				break
+			}
+			rssOffset += fetchLimit
 		}
-		addHits(rss.Docs, model.ContentRef{}, false)
 	}
+	keep()
 
-	res := search.TorrentContentResult{Items: items}
-	if a.liveness != nil || a.verdicts != nil {
-		filtered, ferr := a.applyLivenessFilter(ctx, res)
-		if ferr == nil {
-			res = filtered
-		} else if errSink, ok := a.livenessMetrics.(LivenessErrorMetrics); ok {
-			errSink.TorznabLookupError()
-		}
-	}
-	if !a.freshness.IsZero() {
-		res = a.applyFreshnessFilterForRSS(res, isRSS)
-	}
 	if a.reranker != nil && !isRSS {
 		res.Items = rerankPreservingLinkedFirst(ctx, a.reranker, res.Items, isIDQuery)
 	}

@@ -307,6 +307,63 @@ func (_c *Client_TvDetails_Call) RunAndReturn(run func(context.Context, tmdb.TvD
 	return _c
 }
 
+// TvSeason provides a mock function with given fields: _a0, _a1
+func (_m *Client) TvSeason(_a0 context.Context, _a1 tmdb.TvSeasonRequest) (tmdb.TvSeasonResponse, error) {
+	ret := _m.Called(_a0, _a1)
+
+	if len(ret) == 0 {
+		panic("no return value specified for TvSeason")
+	}
+
+	var r0 tmdb.TvSeasonResponse
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, tmdb.TvSeasonRequest) (tmdb.TvSeasonResponse, error)); ok {
+		return rf(_a0, _a1)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, tmdb.TvSeasonRequest) tmdb.TvSeasonResponse); ok {
+		r0 = rf(_a0, _a1)
+	} else {
+		r0 = ret.Get(0).(tmdb.TvSeasonResponse)
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, tmdb.TvSeasonRequest) error); ok {
+		r1 = rf(_a0, _a1)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// Client_TvSeason_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'TvSeason'
+type Client_TvSeason_Call struct {
+	*mock.Call
+}
+
+// TvSeason is a helper method to define mock.On call
+//   - _a0 context.Context
+//   - _a1 tmdb.TvSeasonRequest
+func (_e *Client_Expecter) TvSeason(_a0 interface{}, _a1 interface{}) *Client_TvSeason_Call {
+	return &Client_TvSeason_Call{Call: _e.mock.On("TvSeason", _a0, _a1)}
+}
+
+func (_c *Client_TvSeason_Call) Run(run func(_a0 context.Context, _a1 tmdb.TvSeasonRequest)) *Client_TvSeason_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(tmdb.TvSeasonRequest))
+	})
+	return _c
+}
+
+func (_c *Client_TvSeason_Call) Return(_a0 tmdb.TvSeasonResponse, _a1 error) *Client_TvSeason_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *Client_TvSeason_Call) RunAndReturn(run func(context.Context, tmdb.TvSeasonRequest) (tmdb.TvSeasonResponse, error)) *Client_TvSeason_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ValidateAPIKey provides a mock function with given fields: _a0
 func (_m *Client) ValidateAPIKey(_a0 context.Context) error {
 	ret := _m.Called(_a0)

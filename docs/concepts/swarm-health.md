@@ -53,25 +53,28 @@ coverage: how much of your catalog public trackers know about at all.
 ### One cycle
 
 1. **Select.** Take up to `SEEDS_BATCH_SIZE` infohashes that have never been
-   scraped or whose last scrape is older than `SEEDS_MIN_RESCRAPE_AGE`,
-   least-recently-checked first. Never-checked hashes sort ahead of stale ones.
-2. **Scrape.** Fan out across the tracker pool, `SEEDS_CONCURRENCY` trackers at
-   a time, chunking each batch into `SEEDS_MAX_HASHES_PER_PACKET` hashes per
-   datagram and pacing packets to one tracker by `SEEDS_PER_TRACKER_INTERVAL`.
-   A tracker that fails its first packet is abandoned for the cycle — it is
-   almost certainly down or does not answer scrape — and the error is counted
-   once rather than retried into a ban.
+   scraped or whose last scrape is older than `SEEDS_MIN_RESCRAPE_AGE`. Recent
+   searches and releases come first. The rest is a walk through the catalogue in
+   infohash order, which keeps the rows of a batch close together on disk.
+2. **Scrape.** Split the batch into packets of `SEEDS_MAX_HASHES_PER_PACKET`
+   hashes and keep `SEEDS_CONCURRENCY` packets in flight. Each packet asks every
+   tracker at the same time, and packets to one tracker are spaced by
+   `SEEDS_PER_TRACKER_INTERVAL`. A tracker that keeps failing is left out for the
+   rest of the cycle, so a dead one costs a few timeouts, not the whole cycle.
 3. **Merge.** Take the **maximum** across the whole pool per hash, so a hash
    known to any single tracker is found. `best_tracker` records which one
    reported the winning seeder count. A tracker answering all zeros is treated
    as not knowing the hash, not as reporting a dead swarm.
-4. **Persist.** Write the ledger row for every hash in the batch, including the
+4. **Persist.** Write the ledger row for every hash in the packet, including the
    ones no tracker knew — `checked_at` advances regardless, so an unknown hash is
    not re-scraped every single cycle.
 5. **Sync.** Recompute the denormalized `torrent_contents.seeders/leechers` for
-   the batch. Without this step the columns that Torznab ordering, the
+   the packet. Without this step the columns that Torznab ordering, the
    zero-seeder filter and API consumers actually read stay frozen at classify
-   time.
+   time. Steps 2 to 6 commit together for each packet, so counts are visible
+   seconds after a tracker reported them. A packet that meets a locked row is
+   tried again at the end of the batch, and otherwise left for a later cycle. Any
+   other database error ends the batch, and the packets already stored stay.
 6. **Feed liveness.** Positive scrapes revive suspect rows in the evidence
    liveness ladder; authoritative zeros record a suspect observation. Promotion
    all the way to *dead* stays with the liveness revalidator — a scrape alone
@@ -143,9 +146,9 @@ Worker settings, env prefix `SEEDS_`:
 | `SEEDS_INTERVAL` | `1h` | Between cycles. First cycle is offset 30s after boot so it does not pile onto startup. |
 | `SEEDS_MIN_RESCRAPE_AGE` | `12h` | A hash checked more recently than this is skipped. Trackers only update swarm counts periodically; scraping faster wastes packets. |
 | `SEEDS_BATCH_SIZE` | `2000` | Hashes per cycle. Size this against catalog size and interval so a full sweep lands on the cadence you want. |
-| `SEEDS_CONCURRENCY` | `4` | Trackers scraped in parallel. |
+| `SEEDS_CONCURRENCY` | `4` | Packets in flight. Each asks every tracker in parallel and uses one database connection. |
 | `SEEDS_MAX_HASHES_PER_PACKET` | `70` | Wire limit is ~74 (MTU / 20 bytes per hash); 70 leaves headroom. |
-| `SEEDS_SCRAPE_TIMEOUT` | `15s` | One connect+scrape round trip. |
+| `SEEDS_SCRAPE_TIMEOUT` | `3s` | How long to wait for a tracker's answer before asking once more. |
 | `SEEDS_PER_TRACKER_INTERVAL` | `1s` | Politeness spacing per tracker. |
 | `SEEDS_TRACKER_URLS` | built-in pool | Comma-separated UDP announce URLs. Trackers that are down or do not answer scrape are counted and skipped, so a generous list is fine. |
 
@@ -170,9 +173,9 @@ dh-waypoint refresh-seeds
 dh-waypoint refresh-seeds --limit 50000
 ```
 
-Backfill is resumable — each batch stamps `checked_at`, so a re-run picks up
-where the last one stopped once `SEEDS_MIN_RESCRAPE_AGE` has elapsed for the
-earlier rows.
+Backfill is resumable: each batch stamps `checked_at`, and a run passes over
+hashes checked within `SEEDS_MIN_RESCRAPE_AGE`. Every run starts at a random
+info hash, so frequent restarts do not favour one part of the catalogue.
 
 ## What to watch
 

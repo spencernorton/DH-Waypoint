@@ -9,9 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -22,6 +23,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/worker"
 	"go.uber.org/fx"
 	"go.uber.org/zap"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -95,6 +97,7 @@ type Syncer struct {
 	lastRegistrySig           string
 	audioCatchupThrough       int64
 	lastSeenSeq               int64
+	undrained                 bool // the queue may hold changes the serving generation must have before it answers
 }
 
 // NewSyncer creates a Syncer bound to a PostgreSQL pool, DH-TMS client, and serving policy.
@@ -194,14 +197,16 @@ WHERE id = $1`
 // DH-Waypoint's canonical serving.Policy predicates inside PostgreSQL (ensuring
 // exact visibility parity by construction), streams NDJSON to dh-tmsd's
 // /v1/generation/build over HTTP chunked transfer, and prunes consumed outbox rows.
+// The new generation answers once SyncOnce has applied what changed meanwhile.
 func (s *Syncer) FullBuild(ctx context.Context) (*BuildGenerationResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	resp, _, err := s.fullBuildLocked(ctx, !s.bootstrapped)
-	return resp, err
+	return s.fullBuildLocked(ctx, !s.bootstrapped)
 }
 
-func (s *Syncer) fullBuildLocked(ctx context.Context, policyChanged bool) (*BuildGenerationResponse, bool, error) {
+// fullBuildLocked leaves the new generation closed. The caller drains the outbox
+// and then renews the lease.
+func (s *Syncer) fullBuildLocked(ctx context.Context, policyChanged bool) (*BuildGenerationResponse, error) {
 	needPolicyFence := policyChanged || !s.bootstrapped
 	if s.policy.RequiresEnglishMainAudio() && needPolicyFence {
 		s.client.AwaitPolicyBuild()
@@ -218,18 +223,10 @@ func (s *Syncer) fullBuildLocked(ctx context.Context, policyChanged bool) (*Buil
 		leaseMS = uint64(defaultLeaseTTL / time.Millisecond)
 	}
 
-	keepaliveLSN := s.lastLSN
-	if keepaliveLSN == 0 {
-		keepaliveLSN = 1
-	}
 	var (
-		renewCancel        context.CancelFunc
-		renewDone          chan struct{}
-		keepaliveCutoffSeq atomic.Int64
-		keepaliveRevoked   atomic.Bool
+		renewCancel context.CancelFunc
+		renewDone   chan struct{}
 	)
-	keepaliveCutoffSeq.Store(s.lastSeenSeq)
-
 	stopRenew := func() {
 		if renewCancel != nil {
 			renewCancel()
@@ -239,77 +236,39 @@ func (s *Syncer) fullBuildLocked(ctx context.Context, policyChanged bool) (*Buil
 		}
 	}
 	defer stopRenew()
+	expireLease := func(lsn uint64) {
+		expireCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		_, _ = s.client.PolicyLease(expireCtx, PolicyLeaseRequest{PGLSN: lsn, TTLMS: 0})
+	}
 
-	// On routine rebuilds where the active generation already enforces the
-	// current policy signature, keep the active generation's governance lease
-	// renewed so consumers see zero downtime across long builds — UNLESS a
-	// delete/policy revocation arrives (or the outbox check fails), in which
-	// case immediately expire the active lease fail-closed.
+	// The active generation keeps serving through a routine rebuild: each tick
+	// applies the policy changes committed since the last one, then renews the
+	// lease. A tick that cannot finish expires the lease, and reads stay closed
+	// until a later one succeeds.
 	if s.bootstrapped && !policyChanged {
-		expectedGen := s.lastGenerationID
-		expectedDurableLSN := s.lastDurablePolicyLSN
+		k := buildKeepalive{
+			gen: s.lastGenerationID, durableLSN: s.lastDurablePolicyLSN,
+			lsn: max(s.lastLSN, 1), registrySig: s.lastRegistrySig, leaseMS: leaseMS,
+			applied: []int64{},
+		}
 		renewCtx, cancel := context.WithCancel(ctx)
 		renewCancel = cancel
 		renewDone = make(chan struct{})
-		renewInterval := leaseTTL / 3
-		if renewInterval < 50*time.Millisecond {
-			renewInterval = 50 * time.Millisecond
-		}
+		interval := max(min(leaseTTL/3, s.cfg.SyncInterval), 50*time.Millisecond)
 		go func() {
 			defer close(renewDone)
-			ticker := time.NewTicker(renewInterval)
+			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 			for {
 				select {
 				case <-renewCtx.Done():
 					return
 				case <-ticker.C:
-					reqCtx, reqCancel := context.WithTimeout(renewCtx, 5*time.Second)
-					h, herr := s.client.Health(reqCtx)
-					if herr != nil || h.GenerationID != expectedGen || (expectedDurableLSN > 0 && h.EffectivePolicyWALLSN() < expectedDurableLSN) {
-						keepaliveRevoked.Store(true)
-						expireLSN := uint64(0)
-						if herr == nil && h != nil {
-							expireLSN = h.PGLSN
-						}
-						expireCtx, expireCancel := context.WithTimeout(ctx, 5*time.Second)
-						_, _ = s.client.PolicyLease(expireCtx, PolicyLeaseRequest{
-							PGLSN: expireLSN,
-							TTLMS: 0,
-						})
-						expireCancel()
-						reqCancel()
-						return
-					}
-					var pendingRevoke bool
-					cutoff := keepaliveCutoffSeq.Load()
-					chkErr := s.pool.QueryRow(
-						reqCtx,
-						`SELECT EXISTS(SELECT 1 FROM dhtms_outbox WHERE op IN ('delete', 'policy') AND seq > $1)`,
-						cutoff,
-					).Scan(&pendingRevoke)
-					if chkErr != nil || pendingRevoke {
-						keepaliveRevoked.Store(true)
-						expireCtx, expireCancel := context.WithTimeout(ctx, 5*time.Second)
-						_, _ = s.client.PolicyLease(expireCtx, PolicyLeaseRequest{
-							PGLSN: keepaliveLSN,
-							TTLMS: 0,
-						})
-						expireCancel()
-						reqCancel()
-						return
-					}
-					if _, lerr := s.client.PolicyLease(reqCtx, PolicyLeaseRequest{
-						PGLSN:                keepaliveLSN,
-						TTLMS:                leaseMS,
-						ExpectedGenerationID: expectedGen,
-						ExpectedMinWALLSN:    expectedDurableLSN,
-					}); lerr != nil {
-						keepaliveRevoked.Store(true)
-						reqCancel()
-						return
-					}
-					reqCancel()
+				}
+				if err := s.keepServing(renewCtx, &k); err != nil && renewCtx.Err() == nil {
+					s.logger.Warnw("could not keep the serving generation current during a rebuild; reads fall back", "error", err)
+					expireLease(k.lsn)
 				}
 			}
 		}()
@@ -321,7 +280,7 @@ func (s *Syncer) fullBuildLocked(ctx context.Context, policyChanged bool) (*Buil
 	})
 	if err != nil {
 		s.metrics.RecordSync("full_build", "error")
-		return nil, false, fmt.Errorf("dhtms sync: begin snapshot tx: %w", err)
+		return nil, fmt.Errorf("dhtms sync: begin snapshot tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
 
@@ -331,14 +290,14 @@ func (s *Syncer) fullBuildLocked(ctx context.Context, policyChanged bool) (*Buil
 	)
 	if err := tx.QueryRow(ctx, `SELECT pg_current_wal_lsn()::text, clock_timestamp()`).Scan(&lsnText, &snapshotCatalogAt); err != nil {
 		s.metrics.RecordSync("full_build", "error")
-		return nil, false, fmt.Errorf("dhtms sync: read snapshot lsn: %w", err)
+		return nil, fmt.Errorf("dhtms sync: read snapshot lsn: %w", err)
 	}
 	// Capture exact outbox sequence IDs visible to this REPEATABLE READ snapshot so
 	// concurrent transactions holding lower uncommitted seq IDs are never pruned early.
 	seqRows, err := tx.Query(ctx, `SELECT seq FROM dhtms_outbox`)
 	if err != nil {
 		s.metrics.RecordSync("full_build", "error")
-		return nil, false, fmt.Errorf("dhtms sync: read snapshot outbox seqs: %w", err)
+		return nil, fmt.Errorf("dhtms sync: read snapshot outbox seqs: %w", err)
 	}
 	var snapshotSeqs []int64
 	var snapMaxSeq int64
@@ -347,7 +306,7 @@ func (s *Syncer) fullBuildLocked(ctx context.Context, policyChanged bool) (*Buil
 		if err := seqRows.Scan(&seq); err != nil {
 			seqRows.Close()
 			s.metrics.RecordSync("full_build", "error")
-			return nil, false, fmt.Errorf("dhtms sync: scan snapshot outbox seq: %w", err)
+			return nil, fmt.Errorf("dhtms sync: scan snapshot outbox seq: %w", err)
 		}
 		snapshotSeqs = append(snapshotSeqs, seq)
 		if seq > snapMaxSeq {
@@ -357,29 +316,10 @@ func (s *Syncer) fullBuildLocked(ctx context.Context, policyChanged bool) (*Buil
 	if err := seqRows.Err(); err != nil {
 		seqRows.Close()
 		s.metrics.RecordSync("full_build", "error")
-		return nil, false, fmt.Errorf("dhtms sync: iterate snapshot outbox seqs: %w", err)
+		return nil, fmt.Errorf("dhtms sync: iterate snapshot outbox seqs: %w", err)
 	}
 	seqRows.Close()
 
-	if s.bootstrapped && !policyChanged && snapMaxSeq > keepaliveCutoffSeq.Load() {
-		var preSnapRevoke bool
-		preErr := tx.QueryRow(
-			ctx,
-			`SELECT EXISTS(SELECT 1 FROM dhtms_outbox WHERE op IN ('delete', 'policy') AND seq > $1)`,
-			keepaliveCutoffSeq.Load(),
-		).Scan(&preSnapRevoke)
-		if preErr != nil || preSnapRevoke {
-			stopRenew()
-			expireCtx, expireCancel := context.WithTimeout(ctx, 5*time.Second)
-			_, _ = s.client.PolicyLease(expireCtx, PolicyLeaseRequest{
-				PGLSN: keepaliveLSN,
-				TTLMS: 0,
-			})
-			expireCancel()
-		} else {
-			keepaliveCutoffSeq.Store(snapMaxSeq)
-		}
-	}
 	lsnU64, err := ParsePGLSN(lsnText)
 	if err != nil {
 		lsnU64 = s.lastLSN + 1
@@ -397,14 +337,14 @@ FROM content_attributes
 WHERE key = 'id' AND value <> ''`)
 	if err != nil {
 		s.metrics.RecordSync("full_build", "error")
-		return nil, false, fmt.Errorf("dhtms sync: query content_attributes: %w", err)
+		return nil, fmt.Errorf("dhtms sync: query content_attributes: %w", err)
 	}
 	for attrRows.Next() {
 		var ct, csrc, cid, src, val string
 		if err := attrRows.Scan(&ct, &csrc, &cid, &src, &val); err != nil {
 			attrRows.Close()
 			s.metrics.RecordSync("full_build", "error")
-			return nil, false, fmt.Errorf("dhtms sync: scan content_attributes: %w", err)
+			return nil, fmt.Errorf("dhtms sync: scan content_attributes: %w", err)
 		}
 		k := makeCatalogDigest(ct, csrc, cid)
 		altMap[k] = append(altMap[k], [2]string{src, val})
@@ -412,7 +352,7 @@ WHERE key = 'id' AND value <> ''`)
 	if err := attrRows.Err(); err != nil {
 		attrRows.Close()
 		s.metrics.RecordSync("full_build", "error")
-		return nil, false, fmt.Errorf("dhtms sync: iterate content_attributes: %w", err)
+		return nil, fmt.Errorf("dhtms sync: iterate content_attributes: %w", err)
 	}
 	attrRows.Close()
 
@@ -423,7 +363,7 @@ FROM content
 ORDER BY type, source, id`)
 	if err != nil {
 		s.metrics.RecordSync("full_build", "error")
-		return nil, false, fmt.Errorf("dhtms sync: query content catalog: %w", err)
+		return nil, fmt.Errorf("dhtms sync: query content catalog: %w", err)
 	}
 	var nextEntityID uint32 = 1
 	for catRows.Next() {
@@ -433,7 +373,7 @@ ORDER BY type, source, id`)
 		if err := catRows.Scan(&ct, &src, &id, &title, &origTitle, &year, &adult); err != nil {
 			catRows.Close()
 			s.metrics.RecordSync("full_build", "error")
-			return nil, false, fmt.Errorf("dhtms sync: scan content catalog: %w", err)
+			return nil, fmt.Errorf("dhtms sync: scan content catalog: %w", err)
 		}
 		k := makeCatalogDigest(ct, src, id)
 		eid := nextEntityID
@@ -459,23 +399,18 @@ ORDER BY type, source, id`)
 	if err := catRows.Err(); err != nil {
 		catRows.Close()
 		s.metrics.RecordSync("full_build", "error")
-		return nil, false, fmt.Errorf("dhtms sync: iterate content catalog: %w", err)
+		return nil, fmt.Errorf("dhtms sync: iterate content catalog: %w", err)
 	}
 	catRows.Close()
 
 	regSig, err := s.queryRegistrySignature(ctx, tx)
 	if err != nil {
 		s.metrics.RecordSync("full_build", "error")
-		return nil, false, fmt.Errorf("dhtms sync: read processor_registry signature: %w", err)
+		return nil, fmt.Errorf("dhtms sync: read processor_registry signature: %w", err)
 	}
 	if s.bootstrapped && !policyChanged && s.policy != nil && s.policy.RequiresPublicationReview() && regSig != s.lastRegistrySig {
 		stopRenew()
-		expireCtx, expireCancel := context.WithTimeout(ctx, 5*time.Second)
-		_, _ = s.client.PolicyLease(expireCtx, PolicyLeaseRequest{
-			PGLSN: keepaliveLSN,
-			TTLMS: 0,
-		})
-		expireCancel()
+		expireLease(max(s.lastLSN, 1))
 		s.client.AwaitPolicyBuild()
 		s.metrics.observeEligibility(HealthResponse{}, s.policy)
 		s.audioCatchupThrough = -1
@@ -486,7 +421,7 @@ ORDER BY type, source, id`)
 	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM torrent_files LIMIT 1), COALESCE((SELECT reltuples::bigint FROM pg_class WHERE relname = 'torrents'), 0)`).
 		Scan(&hasLegacyFiles, &estTorrents); err != nil {
 		s.metrics.RecordSync("full_build", "error")
-		return nil, false, fmt.Errorf("dhtms sync: inspect torrent_files/estimate: %w", err)
+		return nil, fmt.Errorf("dhtms sync: inspect torrent_files/estimate: %w", err)
 	}
 	s.hasLegacyTorrentFiles = hasLegacyFiles
 	if s.policy != nil && s.policy.RequiresPayloadEvidence() {
@@ -519,7 +454,7 @@ ORDER BY type, source, id`)
 	docRows, err := tx.Query(ctx, docSQL, docArgs...)
 	if err != nil {
 		s.metrics.RecordSync("full_build", "error")
-		return nil, false, fmt.Errorf("dhtms sync: query torrents snapshot: %w", err)
+		return nil, fmt.Errorf("dhtms sync: query torrents snapshot: %w", err)
 	}
 	defer docRows.Close()
 
@@ -535,14 +470,10 @@ ORDER BY type, source, id`)
 			streamErrCh <- e
 		}
 
-		leaseMS := uint64(s.cfg.LeaseTTL / time.Millisecond)
-		if leaseMS == 0 {
-			leaseMS = uint64(defaultLeaseTTL / time.Millisecond)
-		}
 		if err := enc.Encode(BuildHeaderLine{
 			Kind:          "header",
 			PGLSN:         lsnU64,
-			LeaseTTLMS:    leaseMS,
+			LeaseTTLMS:    1, // the daemon makes it a second, in case the call that closes it is lost
 			PGLSNText:     lsnText,
 			IndexTrigrams: &indexTrigrams,
 			UniqueHashes:  true,
@@ -588,13 +519,13 @@ ORDER BY type, source, id`)
 	if buildErr != nil {
 		s.metrics.RecordSync("full_build", "error")
 		if streamErr != nil {
-			return nil, false, fmt.Errorf("dhtms sync: build generation: %w (stream: %v)", buildErr, streamErr)
+			return nil, fmt.Errorf("dhtms sync: build generation: %w (stream: %v)", buildErr, streamErr)
 		}
-		return nil, false, fmt.Errorf("dhtms sync: build generation: %w", buildErr)
+		return nil, fmt.Errorf("dhtms sync: build generation: %w", buildErr)
 	}
 	if streamErr != nil {
 		s.metrics.RecordSync("full_build", "error")
-		return nil, false, fmt.Errorf("dhtms sync: stream snapshot: %w", streamErr)
+		return nil, fmt.Errorf("dhtms sync: stream snapshot: %w", streamErr)
 	}
 
 	_ = tx.Rollback(context.Background())
@@ -621,28 +552,15 @@ ORDER BY type, source, id`)
 	s.pendingRebuild = false
 	s.firstNewHashAt = time.Time{}
 	s.lastRegistrySig = regSig
+	s.undrained = true
 
-	// If a revocation arrived mid-build after the snapshot began, immediately
-	// expire the newly swapped generation's lease BEFORE writing checkpoint or
-	// pruning outbox so reads stay fail-closed with zero added DB latency.
-	postLeaseExpired := false
-	if keepaliveRevoked.Load() {
-		expireLSN := resp.PGLSN
-		if expireLSN == 0 {
-			expireLSN = lsnU64
-		}
-		expireCtx, expireCancel := context.WithTimeout(ctx, 5*time.Second)
-		_, _ = s.client.PolicyLease(expireCtx, PolicyLeaseRequest{
-			PGLSN: expireLSN,
-			TTLMS: 0,
-		})
-		expireCancel()
-		postLeaseExpired = true
-	}
+	// The new generation starts from the snapshot, so it still shows anything
+	// hidden since. Close it before writing the checkpoint or pruning the outbox.
+	expireLease(buildDurableLSN)
 
 	if err := s.saveCheckpointLocked(ctx, resp.NumDocs); err != nil {
 		s.metrics.RecordSync("full_build", "error")
-		return nil, postLeaseExpired, fmt.Errorf("dhtms sync: save checkpoint after full build: %w", err)
+		return nil, fmt.Errorf("dhtms sync: save checkpoint after full build: %w", err)
 	}
 
 	const deleteChunk = 5000
@@ -661,7 +579,267 @@ ORDER BY type, source, id`)
 		"num_docs", resp.NumDocs,
 		"pg_lsn", lsnText,
 	)
-	return resp, postLeaseExpired, nil
+	return resp, nil
+}
+
+// rebuildLocked builds a generation after a restart or a policy change and
+// returns its health, so the same pass can catch up and open it. It returns nil
+// when readers must wait for the next pass.
+func (s *Syncer) rebuildLocked(ctx context.Context, policyChanged bool) (*HealthResponse, error) {
+	if _, err := s.fullBuildLocked(ctx, policyChanged); err != nil || s.client.IsAwaitingPolicyBuild() {
+		return nil, err
+	}
+	return s.client.Health(ctx)
+}
+
+// buildKeepalive is the state one routine rebuild carries between ticks.
+type buildKeepalive struct {
+	gen, durableLSN, lsn, leaseMS uint64
+	registrySig                   string
+	applied                       []int64 // outbox rows the serving generation already reflects
+}
+
+// keepServing applies to the serving generation every policy change it does not
+// have yet, then renews its lease. The rows stay queued: the new generation
+// needs them too.
+func (s *Syncer) keepServing(ctx context.Context, k *buildKeepalive) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	h, err := s.client.Health(ctx)
+	if err != nil {
+		return err
+	}
+	wal := h.EffectivePolicyWALLSN()
+	k.lsn = max(k.lsn, h.PGLSN, wal) + 1 // an expired lease reopens only at a later LSN
+	if h.GenerationID != k.gen || wal < k.durableLSN {
+		return fmt.Errorf("serving generation is %d at policy LSN %d, want %d at %d or later", h.GenerationID, wal, k.gen, k.durableLSN)
+	}
+	sig, err := s.queryRegistrySignature(ctx, s.pool)
+	if err != nil {
+		return err
+	}
+	if sig != k.registrySig {
+		return errors.New("the required processor changed")
+	}
+	for more := true; more; {
+		rows, err := s.pool.Query(ctx, `SELECT seq, info_hash FROM dhtms_outbox
+WHERE op IN ('delete', 'policy', 'meta') AND seq <> ALL($1::bigint[]) LIMIT $2`, k.applied, outboxBatchLimit)
+		if err != nil {
+			return err
+		}
+		var seqs []int64
+		byHex := make(map[string][]byte)
+		for rows.Next() {
+			var seq int64
+			var hash []byte
+			if err := rows.Scan(&seq, &hash); err != nil {
+				rows.Close()
+				return err
+			}
+			seqs = append(seqs, seq)
+			byHex[hex.EncodeToString(hash)] = hash
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if err := s.applyPolicy(ctx, k, byHex); err != nil {
+			return err
+		}
+		k.applied = append(k.applied, seqs...)
+		more = len(seqs) == outboxBatchLimit
+	}
+	_, err = s.client.PolicyLease(ctx, PolicyLeaseRequest{
+		PGLSN: k.lsn, TTLMS: k.leaseMS, ExpectedGenerationID: k.gen, ExpectedMinWALLSN: k.durableLSN,
+	})
+	return err
+}
+
+// applyPolicy sends the current policy of the given torrents to the serving
+// generation; those it does not index wait for the new one.
+func (s *Syncer) applyPolicy(ctx context.Context, k *buildKeepalive, byHex map[string][]byte) error {
+	docs, err := s.resolveDocs(ctx, slices.Collect(maps.Keys(byHex)))
+	if err != nil || len(docs) == 0 {
+		return err
+	}
+	hashes := make([][]byte, 0, len(docs))
+	for hexHash := range docs {
+		hashes = append(hashes, byHex[hexHash])
+	}
+	present, err := s.exportRows(ctx, hashes, false, nil)
+	if err != nil {
+		return err
+	}
+	var ops []PolicyBatchOp
+	for hexHash, docID := range docs {
+		rec, ok := present[hexHash]
+		ops = append(ops, policyOps(docID, rec, ok)...)
+	}
+	k.lsn++
+	_, err = s.client.PolicyBatch(ctx, PolicyBatchRequest{
+		Ops: ops, PGLSN: k.lsn, ExpectedGenerationID: k.gen, ExpectedMinWALLSN: k.durableLSN,
+		Sync: true, RebuildSnapshot: true,
+	})
+	return err
+}
+
+// policyOps brings one indexed torrent's serving policy in line with its
+// current PostgreSQL row, or withdraws it when the row is gone.
+func policyOps(docID uint32, rec exportedTorrentRow, exists bool) []PolicyBatchOp {
+	switch {
+	case !exists:
+		return []PolicyBatchOp{{Op: "revoke", DocID: &docID, Reason: ReasonCsamDelete}}
+	case !rec.baseOK && rec.isPrivate:
+		return []PolicyBatchOp{{Op: "revoke", DocID: &docID, Reason: ReasonPrivacy}}
+	case !rec.baseOK:
+		return []PolicyBatchOp{{Op: "revoke", DocID: &docID, Reason: ReasonExcluded}}
+	}
+	ops := []PolicyBatchOp{
+		{Op: "grant_base", DocID: &docID},
+		{Op: "unrevoke", DocID: &docID, Reason: ReasonExcluded},
+		{Op: "unrevoke", DocID: &docID, Reason: ReasonPrivacy},
+		{Op: "revoke_pub", DocID: &docID},
+		{Op: "revoke_payload", DocID: &docID},
+	}
+	if rec.pubOK {
+		ops[3].Op = "grant_pub"
+	}
+	if rec.payloadExp > 0 {
+		ops[4].Op, ops[4].ExpiresEpoch = "grant_payload", rec.payloadExp
+	}
+	return ops
+}
+
+// resolveDocs maps hex hashes to doc ids in the serving generation, leaving out
+// those it does not index. It works without a lease.
+func (s *Syncer) resolveDocs(ctx context.Context, hexHashes []string) (map[string]uint32, error) {
+	docs := make(map[string]uint32, len(hexHashes))
+	for chunk := range slices.Chunk(hexHashes, 500) {
+		res, err := s.client.SyncResolve(ctx, SyncResolveRequest{InfoHashes: chunk})
+		if err != nil {
+			return nil, fmt.Errorf("dhtms sync: resolve %d hashes: %w", len(chunk), err)
+		}
+		for k, id := range res.Docs {
+			if id != nil {
+				docs[k] = *id
+			}
+		}
+	}
+	return docs, nil
+}
+
+// exportRows reads the current rows for hashes, keyed by v1 and v2 hex hash.
+func (s *Syncer) exportRows(ctx context.Context, hashes [][]byte, legacyFiles bool, entities map[catalogDigest]uint32) (map[string]exportedTorrentRow, error) {
+	present := make(map[string]exportedTorrentRow, len(hashes))
+	if len(hashes) == 0 {
+		return present, nil
+	}
+	query, args := s.buildTorrentExportSQL(true, legacyFiles)
+	rows, err := s.pool.Query(ctx, query, append(args, hashes)...)
+	if err != nil {
+		return nil, fmt.Errorf("dhtms sync: query changed torrents: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		rec, err := scanExportedRow(rows, entities)
+		if err != nil {
+			return nil, fmt.Errorf("dhtms sync: scan changed torrent: %w", err)
+		}
+		present[hex.EncodeToString(rec.infoHash)] = rec
+		if len(rec.infoHashV2) == 32 {
+			present[hex.EncodeToString(rec.infoHashV2)] = rec
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("dhtms sync: iterate changed torrents: %w", err)
+	}
+	return present, nil
+}
+
+// addCounts reads only the swarm counts for hashes: tracker refreshes are most
+// of the outbox and change nothing else.
+func (s *Syncer) addCounts(ctx context.Context, hashes [][]byte, present map[string]exportedTorrentRow) error {
+	if len(hashes) == 0 {
+		return nil
+	}
+	rows, err := s.pool.Query(ctx, `SELECT torrents.info_hash,
+	COALESCE(k.seeders, tc.seeders, -1), COALESCE(k.leechers, tc.leechers, -1),
+	k.info_hash IS NOT NULL, COALESCE(EXTRACT(EPOCH FROM k.updated_at)::bigint, 0)
+FROM torrents
+LEFT JOIN torrents_torrent_sources k ON k.info_hash = torrents.info_hash AND k.source = 'tracker'
+LEFT JOIN LATERAL (
+	SELECT tc0.seeders, tc0.leechers FROM torrent_contents tc0
+	WHERE tc0.info_hash = torrents.info_hash AND (k.seeders IS NULL OR k.leechers IS NULL)
+	ORDER BY (tc0.content_id IS NOT NULL) DESC, tc0.updated_at DESC
+	LIMIT 1
+) tc ON TRUE
+WHERE torrents.info_hash = ANY($1::bytea[])`, hashes)
+	if err != nil {
+		return fmt.Errorf("dhtms sync: query changed counts: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rec exportedTorrentRow
+		var checked int64
+		if err := rows.Scan(&rec.infoHash, &rec.seeders, &rec.leechers, &rec.seedersAuthoritative, &checked); err != nil {
+			return fmt.Errorf("dhtms sync: scan changed counts: %w", err)
+		}
+		rec.trackerCheckedAt = uint32(max(checked, 0))
+		rec.checkedMin = rec.trackerCheckedAt / 60
+		present[hex.EncodeToString(rec.infoHash)] = rec
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("dhtms sync: iterate changed counts: %w", err)
+	}
+	return nil
+}
+
+// swarmItem carries rec's counts to docID. ok is false when there is nothing to
+// say about them.
+func swarmItem(docID uint32, rec exportedTorrentRow) (item SwarmUpdateItem, ok bool) {
+	item = SwarmUpdateItem{
+		DocID:                &docID,
+		CheckedEpochMin:      rec.checkedMin,
+		SeedersAuthoritative: &rec.seedersAuthoritative,
+		TrackerCheckedAt:     &rec.trackerCheckedAt,
+	}
+	if rec.seeders >= 0 {
+		v := uint32(rec.seeders)
+		item.Seeders = &v
+	}
+	if rec.leechers >= 0 {
+		v := uint32(rec.leechers)
+		item.Leechers = &v
+	}
+	return item, item.Seeders != nil || item.Leechers != nil || rec.seedersAuthoritative
+}
+
+// l0Item is rec as a live-overlay document.
+func l0Item(rec exportedTorrentRow) L0UpsertItem {
+	return L0UpsertItem{
+		InfoHashV1:           rec.doc.InfoHashV1,
+		InfoHashV2:           rec.doc.InfoHashV2,
+		Name:                 rec.doc.Name,
+		SizeBytes:            rec.doc.SizeBytes,
+		ContentType:          rec.doc.ContentType,
+		Resolution:           rec.doc.Resolution,
+		IsAnime:              rec.doc.IsAnime,
+		Is3D:                 rec.doc.Is3D,
+		Video3D:              rec.doc.Video3D,
+		VideoSource:          rec.doc.VideoSource,
+		VideoCodec:           rec.doc.VideoCodec,
+		EntityID:             rec.doc.EntityID,
+		Year:                 rec.doc.Year,
+		PublishedEpoch:       rec.doc.PublishedEpoch,
+		CreatedEpoch:         rec.doc.CreatedEpoch,
+		FilesCount:           uint32(len(rec.doc.Files)),
+		FilePaths:            rec.filePaths,
+		Files:                rec.doc.Files,
+		EpisodesJson:         rec.doc.EpisodesJson,
+		ReleaseGroup:         rec.doc.ReleaseGroup,
+		SeedersAuthoritative: rec.seedersAuthoritative,
+		TrackerCheckedAt:     rec.trackerCheckedAt,
+	}
 }
 
 // buildTorrentExportSQL constructs the authoritative PostgreSQL export query
@@ -679,8 +857,19 @@ func (s *Syncer) buildTorrentExportSQL(filterByHashes bool, includeLegacyTorrent
 		nextParam = nxt
 	}
 
+	// Drive full-generation exports from the most selective positive serving gate
+	// when active so multi-million-row unapproved backlogs never stall generation builds.
+	var gate clause.Expr
+	var gatedFullBuild, publicationGated bool
+	if !filterByHashes && s.policy != nil {
+		if gate, gatedFullBuild = s.policy.PayloadGateCondition("torrents"); !gatedFullBuild {
+			gate, gatedFullBuild = s.policy.PublicationGateCondition("torrents")
+			publicationGated = gatedFullBuild
+		}
+	}
+
 	pubSQL := "TRUE"
-	if s.policy != nil {
+	if s.policy != nil && !publicationGated {
 		if pubExpr, ok := s.policy.PublicationApprovedSQL("torrents"); ok {
 			converted, convertedArgs, nxt := GormExprToPG(pubExpr.SQL, pubExpr.Vars, nextParam)
 			pubSQL = converted
@@ -699,26 +888,16 @@ func (s *Syncer) buildTorrentExportSQL(filterByHashes bool, includeLegacyTorrent
 		}
 	}
 
-	whereClause := ""
-	gatedFullBuild := false
+	fromClause, whereClause := "FROM torrents", ""
 	if filterByHashes {
 		whereClause = fmt.Sprintf("WHERE torrents.info_hash = ANY($%d::bytea[]) OR torrents.info_hash_v2 = ANY($%d::bytea[])", nextParam, nextParam)
-	} else if s.policy != nil {
-		// Drive full-generation exports from the most selective positive serving gate
-		// when active so multi-million-row unapproved backlogs never stall generation builds.
-		if payGate, ok := s.policy.PayloadGateCondition("torrents"); ok {
-			converted, convertedArgs, nxt := GormExprToPG(payGate.SQL, payGate.Vars, nextParam)
-			whereClause = "WHERE " + converted
-			args = append(args, convertedArgs...)
-			nextParam = nxt
-			gatedFullBuild = true
-		} else if pubGate, ok := s.policy.PublicationGateCondition("torrents"); ok {
-			converted, convertedArgs, nxt := GormExprToPG(pubGate.SQL, pubGate.Vars, nextParam)
-			whereClause = "WHERE " + converted
-			args = append(args, convertedArgs...)
-			nextParam = nxt
-			gatedFullBuild = true
-		}
+	} else if gatedFullBuild {
+		// The order matters: the joined tables are stored by info_hash, so an
+		// ordered walk reads each of their pages once instead of once per row.
+		converted, convertedArgs, _ := GormExprToPG(gate.SQL, gate.Vars, nextParam)
+		fromClause = `FROM (SELECT torrents.info_hash FROM torrents WHERE ` + converted + ` ORDER BY torrents.info_hash) gate
+JOIN torrents ON torrents.info_hash = gate.info_hash`
+		args = append(args, convertedArgs...)
 	}
 
 	tcJoinSQL := `LEFT JOIN LATERAL (
@@ -783,7 +962,7 @@ func (s *Syncer) buildTorrentExportSQL(filterByHashes bool, includeLegacyTorrent
 	(%s) AS base_ok,
 	(%s) AS pub_ok,
 	(%s) AS payload_exp
-FROM torrents
+%s
 %s
 LEFT JOIN torrents_torrent_sources tts_tracker
 	ON tts_tracker.info_hash = torrents.info_hash AND tts_tracker.source = 'tracker'
@@ -791,7 +970,7 @@ LEFT JOIN content c
 	ON c.type = tc.content_type AND c.source = tc.content_source AND c.id = tc.content_id
 LEFT JOIN torrent_file_bundles fb
 	ON fb.info_hash = torrents.info_hash
-%s`, filePathsExpr, fileSizesExpr, fileExtsExpr, baseSQL, pubSQL, payloadSQL, tcJoinSQL, whereClause)
+%s`, filePathsExpr, fileSizesExpr, fileExtsExpr, baseSQL, pubSQL, payloadSQL, fromClause, tcJoinSQL, whereClause)
 
 	return querySQL, args
 }
@@ -1016,7 +1195,6 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		s.metrics.RecordSync("incremental", "error")
 		return fmt.Errorf("dhtms sync: health check: %w", err)
 	}
-	recovered := false
 	daemonWALLSN := health.EffectivePolicyWALLSN()
 	walRolledBack := s.bootstrapped && s.lastDurablePolicyLSN > 0 && daemonWALLSN < s.lastDurablePolicyLSN
 	if !s.bootstrapped || health.GenerationID == 0 || health.GenerationID != s.lastGenerationID || walRolledBack {
@@ -1043,7 +1221,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 			}
 		}
 		if !s.bootstrapped && s.tryRecoverFromCheckpointLocked(ctx, health) {
-			recovered = true
+			s.undrained = true
 		} else {
 			// Whenever a cold boot or mismatch fails closed to FullBuild against
 			// an existing non-zero generation that still has an active default
@@ -1064,8 +1242,9 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 				}
 			}
 			policyChanged := !s.bootstrapped || health.GenerationID == 0 || s.policy.RequiresEnglishMainAudio() || health.GenerationID != s.lastGenerationID || walRolledBack
-			_, _, err := s.fullBuildLocked(ctx, policyChanged)
-			return err
+			if health, err = s.rebuildLocked(ctx, policyChanged); health == nil {
+				return err
+			}
 		}
 	}
 	s.metrics.SetGeneration(health.GenerationID)
@@ -1086,8 +1265,9 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 				"previous", s.lastRegistrySig,
 				"current", curSig,
 			)
-			_, _, err := s.fullBuildLocked(ctx, true)
-			return err
+			if health, err = s.rebuildLocked(ctx, true); health == nil {
+				return err
+			}
 		}
 	}
 
@@ -1115,8 +1295,8 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	if nextLSN <= health.PGLSN {
 		nextLSN = health.PGLSN + 1
 	}
-	if nextLSN <= daemonWALLSN {
-		nextLSN = daemonWALLSN + 1
+	if wal := health.EffectivePolicyWALLSN(); nextLSN <= wal {
+		nextLSN = wal + 1
 	}
 	if nextLSN <= s.lastLSN {
 		nextLSN = s.lastLSN + 1
@@ -1137,10 +1317,10 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		markRebuild()
 	}
 
-	// When the governance lease is currently closed or we just recovered from a
-	// persisted checkpoint, drain all queued outbox batches before renewing the
-	// lease so every pending revocation and mutation applies before serving.
-	morePending, err := s.drainOutboxLocked(ctx, &nextLSN, !health.LeaseActive || catchingUp || recovered, catchingUp, markRebuild)
+	// When the governance lease is currently closed, or the generation is new or
+	// recovered from a checkpoint, drain all queued outbox batches before renewing
+	// the lease so every pending revocation and mutation applies before serving.
+	morePending, err := s.drainOutboxLocked(ctx, &nextLSN, !health.LeaseActive || catchingUp || s.undrained, catchingUp, markRebuild)
 	if err != nil {
 		return err
 	}
@@ -1149,8 +1329,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	}
 
 	if !catchingUp && s.pendingRebuild && time.Since(s.firstNewHashAt) >= s.cfg.RebuildDebounce {
-		_, postLeaseExpired, err := s.fullBuildLocked(ctx, false)
-		if err != nil {
+		if _, err := s.fullBuildLocked(ctx, false); err != nil {
 			return err
 		}
 		if nextLSN <= s.lastLSN {
@@ -1164,7 +1343,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		}
 		// Immediately drain any revocations or updates committed while the
 		// snapshot build was in flight instead of waiting for the next tick.
-		morePending, err := s.drainOutboxLocked(ctx, &nextLSN, postLeaseExpired || catchingUp, catchingUp, markRebuild)
+		morePending, err := s.drainOutboxLocked(ctx, &nextLSN, true, catchingUp, markRebuild)
 		if err != nil {
 			return err
 		}
@@ -1173,16 +1352,14 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		}
 	}
 
-	if catchingUp {
-		// A new reviewer or source policy may have committed while applying
-		// the fence. The next tick rebuilds before any consumer can use it.
-		sig, err := s.queryRegistrySignature(ctx, s.pool)
-		if err != nil {
-			return err
-		}
-		if sig != s.lastRegistrySig {
-			return nil
-		}
+	// A new reviewer or source policy may have committed during a build or the
+	// drain. The next tick rebuilds before any consumer can use it.
+	sig, err := s.queryRegistrySignature(ctx, s.pool)
+	if err != nil {
+		return err
+	}
+	if sig != s.lastRegistrySig {
+		return nil
 	}
 
 	if s.lastGenerationID != s.persistedGenerationID ||
@@ -1354,6 +1531,7 @@ func (s *Syncer) drainOutboxLocked(
 			return true, nil
 		}
 	}
+	s.undrained = false
 	return false, nil
 }
 
@@ -1516,71 +1694,40 @@ func (s *Syncer) applyOutboxBatchLocked(
 	for hexHash := range changes {
 		hexOrder = append(hexOrder, hexHash)
 	}
-	// Resolve infohashes to doc_ids via authenticated lease-independent /v1/sync/resolve
-	// so an expired lease remains closed until every pending revocation is applied.
-	resolvedDocID := make(map[string]*uint32, len(hexOrder))
-	const resolveChunk = 500
-	for i := 0; i < len(hexOrder); i += resolveChunk {
-		end := min(i+resolveChunk, len(hexOrder))
-		chunk := hexOrder[i:end]
-		res, err := s.client.SyncResolve(ctx, SyncResolveRequest{InfoHashes: chunk})
-		if err != nil {
-			return fmt.Errorf("dhtms sync: resolve %d hashes: %w", len(chunk), err)
-		}
-		for k, docIDPtr := range res.Docs {
-			if docIDPtr != nil {
-				id := *docIDPtr
-				resolvedDocID[k] = &id
-			}
-		}
+	docs, err := s.resolveDocs(ctx, hexOrder)
+	if err != nil {
+		return err
 	}
-	lookups := make(map[string]*HashLookupResponse, len(changes))
-	hashSlice := make([][]byte, 0, len(changes))
+	var full, countsOnly [][]byte
+	lookups := hexOrder[:0]
 	for _, hexHash := range hexOrder {
 		f := changes[hexHash]
-		docID := resolvedDocID[hexHash]
-		hl := &HashLookupResponse{
-			Found: docID != nil,
-			DocID: docID,
-		}
+		_, indexed := docs[hexHash]
 		// When a publication or payload serving gate is active, unindexed raw crawl
 		// inserts/meta/swarm churn without a governance-table event cannot satisfy the gate.
-		if hasGate && (!hl.Found || hl.DocID == nil) && !f.policyTable {
+		if hasGate && !indexed && !f.policyTable {
 			continue
 		}
-		lookups[hexHash] = hl
-		hashSlice = append(hashSlice, f.rawHash)
+		lookups = append(lookups, hexHash)
+		if indexed && f.swarm && !f.policy && !f.meta && !f.deleted {
+			countsOnly = append(countsOnly, f.rawHash)
+		} else {
+			full = append(full, f.rawHash)
+		}
 	}
-	if len(hashSlice) == 0 {
+	if len(lookups) == 0 {
 		return nil
 	}
-
-	querySQL, baseArgs := s.buildTorrentExportSQL(true, s.hasLegacyTorrentFiles)
-	queryArgs := append(baseArgs, hashSlice)
-	rows, err := s.pool.Query(ctx, querySQL, queryArgs...)
+	present, err := s.exportRows(ctx, full, s.hasLegacyTorrentFiles, s.catalogEntity)
 	if err != nil {
-		return fmt.Errorf("dhtms sync: query changed torrents: %w", err)
+		return err
 	}
-	present := make(map[string]exportedTorrentRow, len(hashSlice))
-	for rows.Next() {
-		rec, err := scanExportedRow(rows, s.catalogEntity)
-		if err != nil {
-			rows.Close()
-			return fmt.Errorf("dhtms sync: scan changed torrent: %w", err)
-		}
-		present[hex.EncodeToString(rec.infoHash)] = rec
-		if len(rec.infoHashV2) == 32 {
-			present[hex.EncodeToString(rec.infoHashV2)] = rec
-		}
+	if err := s.addCounts(ctx, countsOnly, present); err != nil {
+		return err
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return fmt.Errorf("dhtms sync: iterate changed torrents: %w", err)
-	}
-	rows.Close()
 
 	var (
-		policyOps  []PolicyBatchOp
+		policy     []PolicyBatchOp
 		l0Items    []L0UpsertItem
 		newL0Items []L0UpsertItem
 		newRecords []exportedTorrentRow
@@ -1597,20 +1744,14 @@ func (s *Syncer) applyOutboxBatchLocked(
 	catalogUpsertUnsupported := false
 	nowUnix := uint32(time.Now().Unix())
 
-	for hexHash, hl := range lookups {
+	for _, hexHash := range lookups {
 		f := changes[hexHash]
+		docID, indexed := docs[hexHash]
 		rec, existsInPG := present[hexHash]
 		if !existsInPG {
-			if hl.Found && hl.DocID != nil {
-				docID := *hl.DocID
-				if _, dup := seenDocID[docID]; !dup {
-					seenDocID[docID] = struct{}{}
-					policyOps = append(policyOps, PolicyBatchOp{
-						Op:     "revoke",
-						DocID:  &docID,
-						Reason: ReasonCsamDelete,
-					})
-				}
+			if _, dup := seenDocID[docID]; indexed && !dup {
+				seenDocID[docID] = struct{}{}
+				policy = append(policy, policyOps(docID, rec, false)...)
 			}
 			continue
 		}
@@ -1632,7 +1773,7 @@ func (s *Syncer) applyOutboxBatchLocked(
 				}
 			}
 		}
-		if !hl.Found || hl.DocID == nil {
+		if !indexed {
 			if !s.shouldIndexNewRecord(rec, nowUnix) {
 				continue
 			}
@@ -1643,124 +1784,27 @@ func (s *Syncer) applyOutboxBatchLocked(
 				continue
 			}
 			seenNew[canonicalKey] = struct{}{}
-			newL0Items = append(newL0Items, L0UpsertItem{
-				InfoHashV1:           rec.doc.InfoHashV1,
-				InfoHashV2:           rec.doc.InfoHashV2,
-				Name:                 rec.doc.Name,
-				SizeBytes:            rec.doc.SizeBytes,
-				ContentType:          rec.doc.ContentType,
-				Resolution:           rec.doc.Resolution,
-				IsAnime:              rec.doc.IsAnime,
-				Is3D:                 rec.doc.Is3D,
-				Video3D:              rec.doc.Video3D,
-				VideoSource:          rec.doc.VideoSource,
-				VideoCodec:           rec.doc.VideoCodec,
-				EntityID:             rec.doc.EntityID,
-				Year:                 rec.doc.Year,
-				PublishedEpoch:       rec.doc.PublishedEpoch,
-				CreatedEpoch:         rec.doc.CreatedEpoch,
-				FilesCount:           uint32(len(rec.doc.Files)),
-				FilePaths:            rec.filePaths,
-				Files:                rec.doc.Files,
-				EpisodesJson:         rec.doc.EpisodesJson,
-				ReleaseGroup:         rec.doc.ReleaseGroup,
-				SeedersAuthoritative: rec.seedersAuthoritative,
-				TrackerCheckedAt:     rec.trackerCheckedAt,
-			})
+			newL0Items = append(newL0Items, l0Item(rec))
 			newRecords = append(newRecords, rec)
 			continue
 		}
 
-		docID := *hl.DocID
 		if _, dup := seenDocID[docID]; dup {
 			continue
 		}
 		seenDocID[docID] = struct{}{}
 
 		if f.policy {
-			if !rec.baseOK {
-				reason := ReasonExcluded
-				if rec.isPrivate {
-					reason = ReasonPrivacy
-				}
-				policyOps = append(policyOps, PolicyBatchOp{
-					Op:     "revoke",
-					DocID:  &docID,
-					Reason: reason,
-				})
-			} else {
-				policyOps = append(policyOps,
-					PolicyBatchOp{Op: "grant_base", DocID: &docID},
-					PolicyBatchOp{Op: "unrevoke", DocID: &docID, Reason: ReasonExcluded},
-					PolicyBatchOp{Op: "unrevoke", DocID: &docID, Reason: ReasonPrivacy},
-				)
-				if rec.pubOK {
-					policyOps = append(policyOps, PolicyBatchOp{Op: "grant_pub", DocID: &docID})
-				} else {
-					policyOps = append(policyOps, PolicyBatchOp{Op: "revoke_pub", DocID: &docID})
-				}
-				if rec.payloadExp > 0 {
-					policyOps = append(policyOps, PolicyBatchOp{
-						Op:           "grant_payload",
-						DocID:        &docID,
-						ExpiresEpoch: rec.payloadExp,
-					})
-				} else {
-					policyOps = append(policyOps, PolicyBatchOp{Op: "revoke_payload", DocID: &docID})
-				}
-			}
+			policy = append(policy, policyOps(docID, rec, true)...)
 		}
-
 		if f.meta {
-			idCopy := docID
-			l0Items = append(l0Items, L0UpsertItem{
-				DocID:                &idCopy,
-				InfoHashV1:           rec.doc.InfoHashV1,
-				InfoHashV2:           rec.doc.InfoHashV2,
-				Name:                 rec.doc.Name,
-				SizeBytes:            rec.doc.SizeBytes,
-				ContentType:          rec.doc.ContentType,
-				Resolution:           rec.doc.Resolution,
-				IsAnime:              rec.doc.IsAnime,
-				Is3D:                 rec.doc.Is3D,
-				Video3D:              rec.doc.Video3D,
-				VideoSource:          rec.doc.VideoSource,
-				VideoCodec:           rec.doc.VideoCodec,
-				EntityID:             rec.doc.EntityID,
-				Year:                 rec.doc.Year,
-				PublishedEpoch:       rec.doc.PublishedEpoch,
-				CreatedEpoch:         rec.doc.CreatedEpoch,
-				FilesCount:           uint32(len(rec.doc.Files)),
-				FilePaths:            rec.filePaths,
-				Files:                rec.doc.Files,
-				EpisodesJson:         rec.doc.EpisodesJson,
-				ReleaseGroup:         rec.doc.ReleaseGroup,
-				SeedersAuthoritative: rec.seedersAuthoritative,
-				TrackerCheckedAt:     rec.trackerCheckedAt,
-			})
+			item := l0Item(rec)
+			item.DocID = &docID
+			l0Items = append(l0Items, item)
 		}
-
 		if f.swarm || f.meta {
-			var sPtr, lPtr *uint32
-			if rec.seeders >= 0 {
-				v := uint32(rec.seeders)
-				sPtr = &v
-			}
-			if rec.leechers >= 0 {
-				v := uint32(rec.leechers)
-				lPtr = &v
-			}
-			if f.swarm || sPtr != nil || lPtr != nil || rec.seedersAuthoritative {
-				authCopy := rec.seedersAuthoritative
-				chkCopy := rec.trackerCheckedAt
-				swarmItems = append(swarmItems, SwarmUpdateItem{
-					DocID:                &docID,
-					Seeders:              sPtr,
-					Leechers:             lPtr,
-					CheckedEpochMin:      rec.checkedMin,
-					SeedersAuthoritative: &authCopy,
-					TrackerCheckedAt:     &chkCopy,
-				})
+			if item, known := swarmItem(docID, rec); known || f.swarm {
+				swarmItems = append(swarmItems, item)
 			}
 		}
 	}
@@ -1788,67 +1832,17 @@ func (s *Syncer) applyOutboxBatchLocked(
 				if i >= len(newRecords) {
 					break
 				}
-				rec := newRecords[i]
-				idCopy := assignedID
-				if !rec.baseOK {
-					reason := ReasonExcluded
-					if rec.isPrivate {
-						reason = ReasonPrivacy
-					}
-					policyOps = append(policyOps, PolicyBatchOp{
-						Op:     "revoke",
-						DocID:  &idCopy,
-						Reason: reason,
-					})
-				} else {
-					policyOps = append(policyOps,
-						PolicyBatchOp{Op: "grant_base", DocID: &idCopy},
-						PolicyBatchOp{Op: "unrevoke", DocID: &idCopy, Reason: ReasonExcluded},
-						PolicyBatchOp{Op: "unrevoke", DocID: &idCopy, Reason: ReasonPrivacy},
-					)
-					if rec.pubOK {
-						policyOps = append(policyOps, PolicyBatchOp{Op: "grant_pub", DocID: &idCopy})
-					} else {
-						policyOps = append(policyOps, PolicyBatchOp{Op: "revoke_pub", DocID: &idCopy})
-					}
-					if rec.payloadExp > 0 {
-						policyOps = append(policyOps, PolicyBatchOp{
-							Op:           "grant_payload",
-							DocID:        &idCopy,
-							ExpiresEpoch: rec.payloadExp,
-						})
-					} else {
-						policyOps = append(policyOps, PolicyBatchOp{Op: "revoke_payload", DocID: &idCopy})
-					}
-				}
-				var sPtr, lPtr *uint32
-				if rec.seeders >= 0 {
-					v := uint32(rec.seeders)
-					sPtr = &v
-				}
-				if rec.leechers >= 0 {
-					v := uint32(rec.leechers)
-					lPtr = &v
-				}
-				if sPtr != nil || lPtr != nil || rec.seedersAuthoritative {
-					authCopy := rec.seedersAuthoritative
-					chkCopy := rec.trackerCheckedAt
-					swarmItems = append(swarmItems, SwarmUpdateItem{
-						DocID:                &idCopy,
-						Seeders:              sPtr,
-						Leechers:             lPtr,
-						CheckedEpochMin:      rec.checkedMin,
-						SeedersAuthoritative: &authCopy,
-						TrackerCheckedAt:     &chkCopy,
-					})
+				policy = append(policy, policyOps(assignedID, newRecords[i], true)...)
+				if item, known := swarmItem(assignedID, newRecords[i]); known {
+					swarmItems = append(swarmItems, item)
 				}
 			}
 		}
 	}
 
-	if len(policyOps) > 0 {
+	if len(policy) > 0 {
 		pbResp, err := s.client.PolicyBatch(ctx, PolicyBatchRequest{
-			Ops:                  policyOps,
+			Ops:                  policy,
 			PGLSN:                pgLSN,
 			ExpectedGenerationID: s.lastGenerationID,
 			ExpectedMinWALLSN:    s.lastDurablePolicyLSN,
@@ -1856,7 +1850,7 @@ func (s *Syncer) applyOutboxBatchLocked(
 			RebuildSnapshot:      true,
 		})
 		if err != nil {
-			return fmt.Errorf("dhtms sync: apply policy batch (%d ops): %w", len(policyOps), err)
+			return fmt.Errorf("dhtms sync: apply policy batch (%d ops): %w", len(policy), err)
 		}
 		appliedLSN := pgLSN
 		if pbResp != nil && pbResp.PGLSN > appliedLSN {

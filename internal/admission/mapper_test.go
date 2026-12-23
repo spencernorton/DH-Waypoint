@@ -3,6 +3,7 @@ package admission
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -156,6 +157,123 @@ func TestVideoCatalogMapperSingleflightAndCacheCoalescesConcurrentLookups(t *tes
 	require.Equal(t, int32(1), local.searchCalls.Load(), "10 concurrent identical title lookups must coalesce into 1 backend search")
 }
 
+func TestMapperAsksOncePerWording(t *testing.T) {
+	local := &countingLocalSearch{}
+	mapper := &VideoCatalogMapper{Local: local}
+	for i, name := range []string{"Orchard.S02E05.1080p.WEB.x264-GRP", "Orchard.S02E05.720p.WEB.x264-GRP", "The.Orchard.S02E05.1080p.WEB.x264-GRP"} {
+		_, err := mapper.Map(t.Context(), MapCandidate{Torrent: model.Torrent{Name: name}, ContentType: model.ContentTypeTvShow})
+		require.ErrorIs(t, err, classification.ErrUnmatched)
+		require.Equal(t, []int32{1, 1, 2}[i], local.searchCalls.Load(), name)
+	}
+}
+
+func TestMapperTriesOtherReadingsOfAName(t *testing.T) {
+	mapper := &VideoCatalogMapper{Local: &countingLocalSearch{byTitle: map[string]model.Content{
+		"Synthetic Orbit": {Type: model.ContentTypeMovie, Source: "tmdb", ID: "1", Title: "Synthetic Orbit", ReleaseYear: 2012},
+		"Lamplighters":    {Type: model.ContentTypeTvShow, Source: "tmdb", ID: "2", Title: "Lamplighters"},
+	}}}
+	film, err := mapper.Map(t.Context(), MapCandidate{
+		Torrent: model.Torrent{Name: "Orbita sintetica - Synthetic Orbit (2012) 1080p H265 ITA ENG.mkv"}, ContentType: model.ContentTypeMovie,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "1", film.Content.ID)
+	require.Equal(t, "alt_local", film.Strategy)
+	require.Equal(t, "Synthetic Orbit", film.Attributes.BaseTitle.String)
+	require.Equal(t, model.Year(2012), film.Attributes.Date.Year)
+
+	show, err := mapper.Map(t.Context(), MapCandidate{
+		Torrent: model.Torrent{Name: "BBC.Lamplighters.Series.7.2of3.Harbour.720p.HDTV.x264.mkv"}, ContentType: model.ContentTypeTvShow,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "2", show.Content.ID)
+	require.Equal(t, "S07E02", show.Attributes.Episodes.String())
+}
+
+type unprovenLocalSearch struct {
+	countingLocalSearch
+	likely model.Content
+}
+
+func (u *unprovenLocalSearch) ContentBySearch(context.Context, model.ContentType, string, model.Year) (model.Content, error) {
+	return model.Content{}, &classifier.AmbiguousTitleError{Likely: &u.likely}
+}
+
+type tmdbSearchResult struct {
+	tmdb.Client
+	err error
+}
+
+func (c tmdbSearchResult) SearchTv(context.Context, tmdb.SearchTvRequest) (tmdb.SearchTvResponse, error) {
+	return tmdb.SearchTvResponse{}, c.err
+}
+
+func TestMapperFallsBackToUnprovenLocalMatch(t *testing.T) {
+	local := &unprovenLocalSearch{likely: model.Content{Type: model.ContentTypeTvShow, Source: "tmdb", ID: "1", Title: "Synthetic Orbit"}}
+	for name, tc := range map[string]struct {
+		client tmdb.Client
+		want   string
+	}{
+		"TMDB is down":         {tmdbSearchResult{err: errors.New("unavailable")}, "1"},
+		"TMDB is switched off": {nil, "1"},
+		"TMDB knows no match":  {tmdbSearchResult{}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mapper := &VideoCatalogMapper{Local: local, TMDB: tc.client, AllowLiveTMDB: tc.client != nil}
+			got, err := mapper.Map(t.Context(), MapCandidate{
+				Torrent: model.Torrent{Name: "Synthetic.Orbit.S02E05.1080p.WEB.x264-GRP"}, ContentType: model.ContentTypeTvShow,
+			})
+			require.Equal(t, tc.want, got.Content.ID)
+			require.Equal(t, tc.want == "", errors.Is(err, classification.ErrUnmatched))
+		})
+	}
+}
+
+// twinShows is a TMDB with two equally known shows of one name.
+type twinShows struct {
+	tmdb.Client
+	searches *int
+}
+
+func (c twinShows) SearchTv(context.Context, tmdb.SearchTvRequest) (tmdb.SearchTvResponse, error) {
+	*c.searches++
+	return tmdb.SearchTvResponse{Results: []tmdb.SearchTvResult{{ID: 1, Name: "Synthetic Orbit"}, {ID: 2, Name: "Synthetic Orbit"}}}, nil
+}
+
+func (c twinShows) TvDetails(_ context.Context, req tmdb.TvDetailsRequest) (tmdb.TvDetailsResponse, error) {
+	return tmdb.TvDetailsResponse{ID: req.SeriesID, Name: "Synthetic Orbit", NumberOfSeasons: 3}, nil
+}
+
+func (c twinShows) TvSeason(_ context.Context, req tmdb.TvSeasonRequest) (r tmdb.TvSeasonResponse, err error) {
+	names := map[int64]string{1: `["Pilot", "The Lamplighter\u2019s Ledger"]`, 2: `["Synthetic Orbit", "Harbour & Tide"]`}[req.SeriesID]
+	var titles []string
+	if err = json.Unmarshal([]byte(names), &titles); err != nil {
+		return r, err
+	}
+	for i, title := range titles {
+		r.Episodes = append(r.Episodes, struct {
+			EpisodeNumber int    `json:"episode_number"`
+			Name          string `json:"name"`
+		}{i + 1, title})
+	}
+	return r, nil
+}
+
+func TestMapperSettlesNamesakesByEpisodeTitle(t *testing.T) {
+	searches := 0
+	mapper := &VideoCatalogMapper{TMDB: twinShows{searches: &searches}, AllowLiveTMDB: true}
+	show := func(name string) string {
+		got, err := mapper.Map(t.Context(), MapCandidate{Torrent: model.Torrent{Name: name}, ContentType: model.ContentTypeTvShow})
+		require.Equal(t, got.Content.ID == "", errors.Is(err, classification.ErrUnmatched), name)
+		return got.Content.ID
+	}
+	require.Equal(t, "1", show("Synthetic.Orbit.S01E02.The.Lamplighters.Ledger.1080p.WEB.x264-GRP"))
+	require.Equal(t, "2", show("Synthetic Orbit S01E02 Harbour and Tide 720p HDTV"))
+	require.Equal(t, 1, searches, "the tie is cached, its settlement is not")
+	require.Empty(t, show("Synthetic.Orbit.S01E02.1080p.WEB.x264-GRP"))
+	// "Pilot" is too common, and a show's own name says nothing about the episode.
+	require.Empty(t, show("Synthetic.Orbit.S01E01.Pilot.1080p.WEB.x264-GRP"))
+}
+
 func TestPromisingUnmatchedEnqueuesBoundedRetryWithShortNegCacheTTL(t *testing.T) {
 	nc, err := negcache.Open(negcache.Config{Enabled: true, MaxEntries: 1024}, nil)
 	require.NoError(t, err)
@@ -261,6 +379,11 @@ func TestMapperAdversarialGuards(t *testing.T) {
 		byTitle: map[string]model.Content{},
 	}
 	mapper := &VideoCatalogMapper{Local: local, AnimeResolver: adultAnime}
+
+	// An alternate title can lead to a blocked one.
+	local.byTitle["Harmless Name"] = model.Content{Type: model.ContentTypeMovie, Source: "tmdb", ID: "5", Title: "Blocked Adult Anime", ReleaseYear: 1999}
+	_, blockedErr := mapper.Map(t.Context(), MapCandidate{Torrent: model.Torrent{Name: "Harmless.Name.1999.1080p.mkv"}, ContentType: model.ContentTypeMovie})
+	require.ErrorIs(t, blockedErr, classification.ErrUnmatched)
 
 	// 1. Anime adult exclusion MUST run BEFORE Pass-0 external ID attachment,
 	//    even when the release year matches the IMDb entry OR the movie is yearless

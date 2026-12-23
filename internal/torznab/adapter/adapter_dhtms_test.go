@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -639,4 +640,55 @@ func TestTorznabSearchRecordsSeedDemand(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, demand.recorded, 2, "PG fallback Torznab search must also record returned v1 hash into seed demand")
 	require.Equal(t, pgIH.Bytes(), demand.recorded[1])
+}
+
+// Every page of the feed is the matching slice of the filtered feed, however
+// deep it is and however many rows the filters drop before it.
+func TestTorznabDHTMSFeedPagesSurviveFilters(t *testing.T) {
+	t.Setenv("ADMISSION_MODE", "legacy")
+	now := uint32(time.Now().Unix())
+	alive, dead := uint32(9), uint32(0)
+	feed := make([]dhtms.DocHit, 2600)
+	var want []string
+	for i := range feed {
+		seeders := &alive
+		if i%5 < 3 {
+			seeders = &dead
+		} else {
+			want = append(want, fmt.Sprintf("Synthetic.Film.%04d.1080p", i))
+		}
+		feed[i] = dhtms.DocHit{
+			DocID: uint32(i), InfoHashV1: fmt.Sprintf("%040x", i+1), Name: fmt.Sprintf("Synthetic.Film.%04d.1080p", i),
+			SizeBytes: 1 << 30, ContentType: 1, Resolution: 6, PublishedEpoch: now - uint32(i), CreatedEpoch: now, Seeders: seeders,
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req dhtms.RSSRequest
+		if r.URL.Path != "/v1/rss" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Limit > 500 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		from := min(req.Offset, len(feed))
+		_ = json.NewEncoder(w).Encode(dhtms.RSSResponse{Docs: feed[from:min(from+req.Limit, len(feed))]})
+	}))
+	defer srv.Close()
+	cli, err := dhtms.NewClient(dhtms.Config{Mode: dhtms.ReadModeServe, Endpoint: srv.URL, Timeout: 2 * time.Second})
+	require.NoError(t, err)
+	defer cli.Close()
+	spy := &spyPGSearch{}
+	adp := NewWithFilters(spy, nil, false, nil, FreshnessConfig{HideZeroSeeders: true}).WithDHTMS(cli, nil, dhtms.NewMetrics(), nil)
+
+	for offset := 0; offset <= len(want)+100; offset += 100 {
+		res, err := adp.Search(context.Background(), torznab.SearchRequest{
+			Type: torznab.FunctionMovie, Profile: torznab.ProfileDefault, Offset: model.NewNullUint(uint(offset)),
+		})
+		require.NoError(t, err)
+		got := make([]string, 0, 100)
+		for _, item := range res.Channel.Items {
+			got = append(got, item.Title)
+		}
+		from := min(offset, len(want))
+		require.Equal(t, want[from:min(from+100, len(want))], got, "offset %d", offset)
+	}
+	require.Zero(t, spy.calls.Load(), "the daemon serves every page")
 }

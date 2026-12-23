@@ -54,13 +54,13 @@ func TestLocalContentSearchPasses_MovieKeepsYearGuard(t *testing.T) {
 	}
 }
 
-func TestLocalContentYearPenalty_TVIgnoresTorrentYear(t *testing.T) {
+func TestLocalContentYearPenalty(t *testing.T) {
 	t.Parallel()
 
 	item := search.ContentResultItem{
 		Content: model.Content{ReleaseYear: model.Year(1984)},
 	}
 
-	require.Nil(t, localContentYearPenalty(model.ContentTypeTvShow, model.Year(2024)))
-	require.Equal(t, 100, localContentYearPenalty(model.ContentTypeMovie, model.Year(2024))(item))
+	require.Equal(t, 1, localContentYearPenalty(model.ContentTypeTvShow, model.Year(2024), 41, false)(item))
+	require.Equal(t, incompatibleYearPenalty, localContentYearPenalty(model.ContentTypeMovie, model.Year(2024), 0, false)(item))
 }

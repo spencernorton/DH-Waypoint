@@ -1,6 +1,7 @@
 package classifier
 
 import (
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,32 +18,63 @@ type candidateTieBreak struct {
 	PreferLang bool
 	Popularity float32
 	VoteCount  int64
+	// OwnTitles counts the leading titles that are the work's own. The rest
+	// are aliases. Zero means every title is its own.
+	OwnTitles int
+	// Unlisted marks a show known to have no TVDB id.
+	Unlisted bool
 }
 
 type scoredMatchCandidate struct {
 	idx        int
 	levDist    int
+	alias      bool
+	literal    bool
+	sameWords  bool // literal, or but for a leading "The"
 	tsr        float64
 	penalty    int
 	preferLang bool
 	popularity float32
 	voteCount  int64
+	unlisted   bool
+}
+
+// score weighs an exact title match. A point is a factor of ten in votes: the
+// better known of two namesakes is the likelier release, unless its title is
+// only an alias or its year is off. "Redemption (2013)" is the well-known film
+// sold under that name, but "Trancers (1984)" is not an obscure one retitled.
+// Release names follow TVDB: 98% of the shows they mean are listed there, but
+// only 69% of the namesakes.
+func (c scoredMatchCandidate) score() float64 {
+	s := math.Log10(float64(c.voteCount)+1) - 2*float64(c.penalty)
+	if !c.alias {
+		s += 2
+	}
+	if c.literal {
+		s++
+	}
+	if c.preferLang {
+		s++
+	}
+	if c.unlisted {
+		s--
+	}
+	return s
 }
 
 func betterScoredCandidate(a, b scoredMatchCandidate) bool {
-	// Distant year mismatches (penalty >= 100) always lose to compatible years,
-	// while within compatible years (penalty <= 1) an exact normalized title
-	// (levDist == 0) beats a non-exact edit-distance match.
-	aCompat := a.penalty <= 1
-	bCompat := b.penalty <= 1
+	// An impossible year always loses, then a near miss to an exact title.
+	aCompat := a.penalty < incompatibleYearPenalty
+	bCompat := b.penalty < incompatibleYearPenalty
 	if aCompat != bCompat {
 		return aCompat
 	}
-	if aCompat && bCompat {
-		aExact := a.levDist == 0
-		bExact := b.levDist == 0
-		if aExact != bExact {
-			return aExact
+	if (a.levDist == 0) != (b.levDist == 0) {
+		return a.levDist == 0
+	}
+	if a.levDist == 0 {
+		if as, bs := a.score(), b.score(); as != bs {
+			return as > bs
 		}
 	}
 	if a.penalty != b.penalty {
@@ -89,6 +121,7 @@ func rankMatchCandidatesScored[T any](
 		normalize = normalizeTitleForMatch
 	}
 	normTarget := normalize(foldTitlePunct(target))
+	literalTarget := levenshteinNormalizeString(foldTitlePunct(target))
 	threshold := fuzzyLevThreshold(normTarget)
 	targetFirstTok := firstToken(normTarget)
 
@@ -105,19 +138,21 @@ func rankMatchCandidatesScored[T any](
 		}
 
 		// All aliases of a title have the same penalty and tie breakers.
-		best := scoredMatchCandidate{idx: i, penalty: penalty, preferLang: tb.PreferLang, popularity: tb.Popularity, voteCount: tb.VoteCount, levDist: -1}
-		for _, raw := range candidates {
-			if (raw == target && normTarget != "") || (targetNative != "" && nativeMatchKey(raw) == targetNative) {
-				best.levDist, best.tsr = 0, 1
-				break
-			}
+		best := scoredMatchCandidate{idx: i, penalty: penalty, preferLang: tb.PreferLang, popularity: tb.Popularity, voteCount: tb.VoteCount, unlisted: tb.Unlisted, levDist: -1}
+		for n, raw := range candidates {
+			alias := tb.OwnTitles > 0 && n >= tb.OwnTitles
 			normCand := normalize(foldTitlePunct(raw))
-			if normCand == "" || (!targetIsJP && firstToken(normCand) != targetFirstTok) {
-				continue
-			}
-			if normCand == normTarget {
-				best.levDist, best.tsr = 0, 1
+			native := (raw == target && normTarget != "") || (targetNative != "" && nativeMatchKey(raw) == targetNative)
+			if native || normCand != "" && (normCand == normTarget || fuzzyMatchEnabled && sameLetters(normCand, normTarget)) {
+				// The first exact title is the strongest: own titles come first.
+				best.levDist, best.tsr, best.alias = 0, 1, alias
+				wording := levenshteinNormalizeString(foldTitlePunct(raw))
+				best.literal = native || wording == literalTarget
+				best.sameWords = native || strings.TrimPrefix(wording, "the ") == strings.TrimPrefix(literalTarget, "the ")
 				break
+			}
+			if normCand == "" || (!targetIsJP && firstToken(normCand) != targetFirstTok) || !sameCountryTail(normTarget, normCand) {
+				continue
 			}
 			dist := levenshtein.ComputeDistance(normTarget, normCand)
 			if best.levDist >= 0 && dist > best.levDist {
@@ -131,7 +166,7 @@ func rankMatchCandidatesScored[T any](
 				continue
 			}
 			if dist != best.levDist || ratio > best.tsr {
-				best.levDist, best.tsr = dist, ratio
+				best.levDist, best.tsr, best.alias = dist, ratio, alias
 			}
 		}
 		if best.levDist >= 0 {
@@ -148,6 +183,25 @@ func rankMatchCandidatesScored[T any](
 		out[i] = items[s.idx]
 	}
 	return out, scored
+}
+
+// sameLetters reports whether two normalized titles differ only in where their
+// words break ("it s the easter beagle", "blackadder"). Short titles are left
+// out: "us 2" is not "us2".
+func sameLetters(a, b string) bool {
+	a, b = strings.ReplaceAll(a, " ", ""), strings.ReplaceAll(b, " ", "")
+	return len(a) >= 8 && a == b
+}
+
+// sameCountryTail reports whether a near miss keeps the country the wanted title
+// ends with. "Big Brother UK" is one letter away from "Big Brother US".
+func sameCountryTail(target, candidate string) bool {
+	last := func(s string) string { return s[strings.LastIndexByte(s, ' ')+1:] }
+	switch country := last(target); country {
+	case "us", "usa", "uk", "au", "nz", "ca":
+		return last(candidate) == country
+	}
+	return true
 }
 
 func fuzzyFindBestMatch[T any](
