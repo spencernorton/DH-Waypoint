@@ -15,6 +15,7 @@ func TestNoiseV2PrefixGluedYearEditionAndGenericFolderFallback(t *testing.T) {
 		wantTitle string
 		wantYear  model.Year
 		wantType  model.ContentType
+		wantEps   string
 	}{
 		{
 			name:      "from bracket site prefix",
@@ -50,6 +51,20 @@ func TestNoiseV2PrefixGluedYearEditionAndGenericFolderFallback(t *testing.T) {
 			wantTitle: "Airwolf",
 			wantYear:  0,
 			wantType:  model.ContentTypeTvShow,
+			wantEps:   "S01E01",
+		},
+		{
+			name: "one of several episodes stands for the whole season",
+			torrent: model.Torrent{
+				Name: "Season 1",
+				Files: []model.TorrentFile{
+					{Path: "Airwolf.S01E01.Shadow.of.the.Hawks.1080p.BluRay.mkv", Size: 2_500_000_000},
+					{Path: "Airwolf.S01E02.Daddys.Gone.A.Huntn.1080p.BluRay.mkv", Size: 1_300_000_000},
+				},
+			},
+			wantTitle: "Airwolf",
+			wantType:  model.ContentTypeTvShow,
+			wantEps:   "S01",
 		},
 		{
 			name: "generic Season 8 folder falls back to X-Files episode filename",
@@ -62,6 +77,7 @@ func TestNoiseV2PrefixGluedYearEditionAndGenericFolderFallback(t *testing.T) {
 			wantTitle: "The X Files",
 			wantYear:  0,
 			wantType:  model.ContentTypeTvShow,
+			wantEps:   "S08E01",
 		},
 	}
 
@@ -74,6 +90,7 @@ func TestNoiseV2PrefixGluedYearEditionAndGenericFolderFallback(t *testing.T) {
 			require.Equal(t, tc.wantYear, attrs.Date.Year)
 			require.True(t, attrs.ContentType.Valid)
 			require.Equal(t, tc.wantType, attrs.ContentType.ContentType)
+			require.Equal(t, tc.wantEps, StoredEpisodes(tc.torrent, attrs.Episodes).String())
 		})
 	}
 }

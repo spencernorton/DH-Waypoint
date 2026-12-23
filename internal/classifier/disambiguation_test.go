@@ -219,6 +219,22 @@ func TestAdmissionLocalShowNeedsCurrentData(t *testing.T) {
 	}
 }
 
+// A list much shorter than the longest season says little about a missing episode,
+// except for a first season.
+func TestSeasonMisfitAllowsForUnfinishedLists(t *testing.T) {
+	show, err := tmdb.TvShowDetailsToTvShowModel(
+		tvDetailsFixture(1, "Synthetic Orbit", "1999-09-30", 200, map[int]int{1: 5, 2: 28, 3: 14, 169: 1}, 1, 30))
+	require.NoError(t, err)
+	for named, want := range map[[2]int]int{
+		{169, 7}:  0,
+		{169, 29}: seasonsMissing,
+		{1, 7}:    seasonsMissing,
+		{3, 15}:   seasonsMissing,
+	} {
+		require.Equal(t, want, seasonMisfit(show, model.Episodes{}.AddEpisode(named[0], named[1])), "%v", named)
+	}
+}
+
 func TestSeasonPackBackstop_PreservesConfirmedCompactSeasonPacks(t *testing.T) {
 	t.Parallel()
 

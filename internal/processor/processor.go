@@ -14,6 +14,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/classifier"
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/classification"
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/contentfilter"
+	"github.com/spencernorton/DH-Waypoint/internal/classifier/parsers"
 	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
 	"github.com/spencernorton/DH-Waypoint/internal/database/filebundles"
@@ -538,7 +539,7 @@ func newTorrentContent(t model.Torrent, c classification.Result) model.TorrentCo
 		InfoHash:          t.InfoHash,
 		ContentType:       c.ContentType,
 		Languages:         c.Languages,
-		Episodes:          c.Episodes,
+		Episodes:          parsers.StoredEpisodes(t, c.Episodes),
 		VideoResolution:   c.VideoResolution,
 		VideoSource:       c.VideoSource,
 		VideoCodec:        c.VideoCodec,

@@ -84,6 +84,18 @@ func TestTorrentFromMetadataSkipsBEP47PaddingAndPreservesOriginalIndexes(t *test
 	require.Equal(t, "02-Track2.flac", projected.Files[1].Path)
 }
 
+func TestIsValidPaddingPathAcceptsTheNamesOfCommonCreators(t *testing.T) {
+	for creator, path := range map[string][]string{
+		"libtorrent": {".pad", "12768"},
+		"BiglyBT":    {".pad", "3_12768"},
+		"uTorrent":   {".____padding_file", "0"},
+	} {
+		require.True(t, model.IsValidPaddingPath("p", path), creator)
+	}
+	require.False(t, model.IsValidPaddingPath("p", []string{".pad", "3_12768.exe"}))
+	require.False(t, model.IsValidPaddingPath("p", []string{".pad", "3_12768", "4"}))
+}
+
 func TestTorrentFromMetadataRetainsSpoofedOrUnalignedPadding(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

@@ -140,13 +140,15 @@ func (p *Policy) strongMatchSQL(value, rawValue string) (string, []any) {
 	}
 	args = append(args, p.strongPattern)
 	// On ASCII UTF-8 text, a locale-independent fold plus literal contains
-	// checks is cheaper than a regular expression. Every other string bypasses
-	// this optional filter, preserving Unicode/locale case semantics exactly.
+	// checks is cheaper than a regular expression. lower() in the C collation
+	// folds A-Z like translate(), which takes 16 times as long. Every other
+	// string bypasses this optional filter, preserving Unicode/locale case
+	// semantics exactly.
 	// rawValue contains value (before extension removal), so it can only admit
 	// extra candidates and avoids computing the base path for ordinary files.
 	// CASE retains the authoritative matcher and its explicit short circuit.
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(p.candidateNeedles)), ",")
 	return "CASE WHEN getdatabaseencoding() <> 'UTF8' OR octet_length(" + rawValue + ") <> char_length(" + rawValue +
-		") OR translate(" + rawValue + ", 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') LIKE ANY(ARRAY[" + placeholders +
+		") OR lower(" + rawValue + ` COLLATE "C") LIKE ANY(ARRAY[` + placeholders +
 		"]) THEN (" + value + ") ~* ? ELSE FALSE END", args
 }

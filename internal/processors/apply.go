@@ -507,7 +507,7 @@ func copyEnrichment(tc *model.TorrentContent, cl classification.Result) {
 		tc.ReleaseGroup = cl.ReleaseGroup
 	}
 	if len(tc.Episodes) == 0 {
-		tc.Episodes = cl.Episodes
+		tc.Episodes = parsers.StoredEpisodes(tc.Torrent, cl.Episodes)
 	}
 	if tc.ReleaseAttributes == nil {
 		tc.ReleaseAttributes = cl.ReleaseAttributes

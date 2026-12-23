@@ -59,7 +59,7 @@ func contentEpisodeFeasibility(content model.Content, episodes model.Episodes) (
 		return true, true
 	}
 
-	numSeasons := 0
+	numSeasons, longest := 0, 0
 	seasonEpCounts := make(map[int]int)
 	for _, attr := range content.Attributes {
 		if attr.Source != model.SourceTmdb {
@@ -76,6 +76,7 @@ func contentEpisodeFeasibility(content model.Content, episodes model.Episodes) (
 			epCnt, errE := strconv.Atoi(attr.Value)
 			if errS == nil && errE == nil && sNum > 0 && epCnt > 0 {
 				seasonEpCounts[sNum] = epCnt
+				longest = max(longest, epCnt)
 			}
 		}
 	}
@@ -100,7 +101,10 @@ func contentEpisodeFeasibility(content model.Content, episodes model.Episodes) (
 			continue
 		}
 		for ep := range claims {
-			if ep <= count {
+			// A list under half as long as the longest season is unfinished: TMDB
+			// has one episode of "House Hunters" season 169. First seasons are
+			// often that short.
+			if ep <= count || season > 1 && 2*count < longest && ep <= longest {
 				continue
 			}
 			// Completed seasons have fixed counts. Allow up to two new

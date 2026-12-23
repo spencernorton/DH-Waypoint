@@ -2,7 +2,13 @@
 
 ## Unreleased
 
+## 7.4.3 — 2026-12-23
+
+- Store the HDR, audio and encoder details advertised in a release name again. Since 7.0.0, releases admitted with `ADMISSION_MODE=mapped_only` were saved without them, so GraphQL and Torznab could not show them.
+- Store a torrent called `Season 1` as that season if it holds several videos. The title is read from the name of the largest video, and the episode in that name was stored for the whole pack.
 - Read seasons of three digits and episodes counted in words. `Show.S154E07` was stored as the whole of season 15, or without any season, and `Show.Season.1.03of12` as the whole of season 1, so a search for the episode did not find them.
+- Do not hold a missing episode against a show if TMDB's list for that season is unfinished, meaning less than half as long as the show's longest season. TMDB has a single episode of season 169 of "House Hunters", so `House.Hunters.S169E07` would have gone to "House Hunters International". First seasons are often short, so their lists still count.
+- Check release and file names against the adult keywords in a third of the time when `exclude_adult` is on. PostgreSQL applies that check to every release it lists or loads, and most of it was spent on lower-casing the names.
 - Validate every torrent file path, attribute, and extension before treating an entry as BitTorrent padding, require strict piece-boundary alignment and benign names for padding files, and include padding counts, byte totals, and full file-list digests in Stage 0 admission results.
 
 ## 7.4.2 — 2026-12-23
