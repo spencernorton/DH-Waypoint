@@ -619,3 +619,379 @@ func TestPromisingUnmatchedFullRetryQueueUsesShort24hTTL(t *testing.T) {
 	_, hitAt25h := nc.Contains(item.Identities.Canonical(), time.Now().Add(25*time.Hour))
 	require.False(t, hitAt25h, "queue-full promising unmatched item must use 24h TTL, not 14-day default")
 }
+
+func TestMapperWeakEvidenceCrossTypeAVFallback(t *testing.T) {
+	local := &countingLocalSearch{
+		byTitle: map[string]model.Content{
+			"10,000 BC":       {Type: model.ContentTypeMovie, Source: "tmdb", ID: "7840", Title: "10,000 BC", ReleaseYear: 2008},
+			"10, 000 BC":      {Type: model.ContentTypeMovie, Source: "tmdb", ID: "7840", Title: "10,000 BC", ReleaseYear: 2008},
+			"Synthetic Drama": {Type: model.ContentTypeMovie, Source: "tmdb", ID: "9001", Title: "Synthetic Drama", ReleaseYear: 2021},
+			"Synthetic Mini":  {Type: model.ContentTypeTvShow, Source: "tmdb", ID: "9002", Title: "Synthetic Mini", ReleaseYear: 2022},
+			"Yearless Film":   {Type: model.ContentTypeMovie, Source: "tmdb", ID: "9003", Title: "Yearless Film", ReleaseYear: 2019},
+			"Offset Film":     {Type: model.ContentTypeMovie, Source: "tmdb", ID: "9004", Title: "Offset Film", ReleaseYear: 2009},
+			"Short Series": {
+				Type:        model.ContentTypeTvShow,
+				Source:      "tmdb",
+				ID:          "9005",
+				Title:       "Short Series",
+				ReleaseYear: 2023,
+				Attributes: []model.ContentAttribute{
+					{Source: model.SourceTmdb, Key: tmdb.AttrKeyNumberOfSeasons, Value: "1"},
+					{Source: model.SourceTmdb, Key: tmdb.AttrKeySeasonEpisodesPrefix + "1", Value: "6"},
+				},
+			},
+		},
+		byID: map[string]model.Content{
+			"imdb:tt0443649": {Type: model.ContentTypeMovie, Source: "tmdb", ID: "7840", Title: "10,000 BC", ReleaseYear: 2008},
+		},
+	}
+	mapper := &VideoCatalogMapper{Local: local}
+
+	// 1. Classic regression: "10,000 BC" (2008) movie misclassified as tv_show with no TV markers
+	//    falls back to exact movie catalog match.
+	res, err := mapper.Map(context.Background(), MapCandidate{
+		Torrent: model.Torrent{
+			Name: "10,000.BC.2008.1080p.BluRay.x264.mkv",
+			Files: []model.TorrentFile{
+				{Path: "10,000.BC.2008.1080p.BluRay.mkv", Size: 4_000_000_000},
+				{Path: "Sample/sample.mkv", Size: 20_000_000},
+			},
+		},
+		ContentType: model.ContentTypeTvShow,
+	})
+	require.NoError(t, err)
+	require.Equal(t, model.ContentTypeMovie, res.Content.Type)
+	require.Equal(t, "7840", res.Content.ID)
+	require.Equal(t, model.NewNullContentType(model.ContentTypeMovie), res.Attributes.ContentType)
+	require.Empty(t, res.Attributes.Episodes)
+	require.Equal(t, "cross_type_go_local", res.Strategy)
+
+	// 2. Explicit movie IMDb ID misclassified as tv_show with no TV markers reconciles via cross-type Pass 0.
+	resExt, err := mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "10,000.BC.2008.{imdb-tt0443649}.1080p.mkv"},
+		ContentType: model.ContentTypeTvShow,
+	})
+	require.NoError(t, err)
+	require.Equal(t, model.ContentTypeMovie, resExt.Content.Type)
+	require.Equal(t, "7840", resExt.Content.ID)
+	require.Equal(t, "cross_type_ext_id_local", resExt.Strategy)
+
+	// 3. Reverse direction: TV miniseries misclassified as movie falls back to exact TV match with exact year.
+	resTV, err := mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Synthetic.Mini.2022.1080p.WEB-DL.mkv"},
+		ContentType: model.ContentTypeMovie,
+	})
+	require.NoError(t, err)
+	require.Equal(t, model.ContentTypeTvShow, resTV.Content.Type)
+	require.Equal(t, "9002", resTV.Content.ID)
+	require.Equal(t, "cross_type_go_local", resTV.Strategy)
+
+	// 4. NEGATIVE CONTROL: Real S01E01 TV show must NEVER fall back to a movie of the same name/year.
+	_, err = mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Synthetic.Drama.2021.S01E01.1080p.WEB-DL.mkv"},
+		ContentType: model.ContentTypeTvShow,
+	})
+	require.ErrorIs(t, err, classification.ErrUnmatched)
+
+	// 5. NEGATIVE CONTROL: Season pack with "Season 1" marker must NEVER fall back to a movie.
+	_, err = mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Synthetic.Drama.2021.Season.1.1080p.WEB-DL"},
+		ContentType: model.ContentTypeTvShow,
+	})
+	require.ErrorIs(t, err, classification.ErrUnmatched)
+
+	// 6. NEGATIVE CONTROL: Multi-episode pack (>= 2 substantial video files) must NEVER fall back to a movie.
+	_, err = mapper.Map(context.Background(), MapCandidate{
+		Torrent: model.Torrent{
+			Name: "Synthetic.Drama.2021.1080p",
+			Files: []model.TorrentFile{
+				{Path: "Part_01.mkv", Size: 1_000_000_000},
+				{Path: "Part_02.mkv", Size: 1_000_000_000},
+			},
+		},
+		ContentType: model.ContentTypeTvShow,
+	})
+	require.ErrorIs(t, err, classification.ErrUnmatched)
+
+	// 7. NEGATIVE CONTROL: Yearless release misclassified as tv_show must NEVER fall back to movie.
+	_, err = mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Yearless.Film.1080p.BluRay.mkv"},
+		ContentType: model.ContentTypeTvShow,
+	})
+	require.ErrorIs(t, err, classification.ErrUnmatched)
+
+	// 8. NEGATIVE CONTROL: Release year off by 1 (2008 vs 2009) must NOT attach on cross-type fallback.
+	_, err = mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Offset.Film.2008.1080p.BluRay.mkv"},
+		ContentType: model.ContentTypeTvShow,
+	})
+	require.ErrorIs(t, err, classification.ErrUnmatched)
+
+	// 9. NEGATIVE CONTROL: Ambiguous tie (even with tie.Likely populated) must NEVER attach on cross-type fallback.
+	ambigLocal := &unprovenLocalSearch{
+		likely: model.Content{Type: model.ContentTypeMovie, Source: "tmdb", ID: "7840", Title: "10,000 BC", ReleaseYear: 2008},
+	}
+	ambigMapper := &VideoCatalogMapper{Local: ambigLocal}
+	_, err = ambigMapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "10,000.BC.2008.1080p.BluRay.mkv"},
+		ContentType: model.ContentTypeTvShow,
+	})
+	require.ErrorIs(t, err, classification.ErrUnmatched)
+
+	// 10. Reverse direction with TV episode markers misclassified as movie: feasible S01E03 attaches, infeasible S01E20 abstains.
+	resEp, err := mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Short.Series.S01E03.1080p.WEB-DL.mkv"},
+		ContentType: model.ContentTypeMovie,
+	})
+	require.NoError(t, err)
+	require.Equal(t, model.ContentTypeTvShow, resEp.Content.Type)
+	require.Equal(t, "9005", resEp.Content.ID)
+	require.Equal(t, "S01E03", resEp.Attributes.Episodes.String())
+
+	_, err = mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Short.Series.S01E20.1080p.WEB-DL.mkv"},
+		ContentType: model.ContentTypeMovie,
+	})
+	require.ErrorIs(t, err, classification.ErrUnmatched)
+}
+
+type primaryTieLocalSearch struct {
+	tieType   model.ContentType
+	tieTitle  string
+	oppHit    model.Content
+	callCount atomic.Int32
+}
+
+func (p *primaryTieLocalSearch) ContentByID(context.Context, model.ContentRef) (model.Content, error) {
+	return model.Content{}, classification.ErrUnmatched
+}
+
+func (p *primaryTieLocalSearch) ContentBySearch(_ context.Context, ct model.ContentType, title string, _ model.Year) (model.Content, error) {
+	p.callCount.Add(1)
+	if ct == p.tieType && title == p.tieTitle {
+		return model.Content{}, &classifier.AmbiguousTitleError{}
+	}
+	if ct == p.oppHit.Type && title == p.oppHit.Title {
+		return p.oppHit, nil
+	}
+	return model.Content{}, classification.ErrUnmatched
+}
+
+func (p *primaryTieLocalSearch) ContentCandidatesBySearch(context.Context, model.ContentType, string, model.Year, int) ([]model.Content, error) {
+	return nil, nil
+}
+
+func TestMapperCrossTypeFallbackAdversarialGuards(t *testing.T) {
+	local := &countingLocalSearch{
+		byTitle: map[string]model.Content{
+			"Synthetic Drama":            {Type: model.ContentTypeMovie, Source: "tmdb", ID: "9101", Title: "Synthetic Drama", ReleaseYear: 2021},
+			"Dune":                       {Type: model.ContentTypeTvShow, Source: "tmdb", ID: "9102", Title: "Dune", ReleaseYear: 2000, Attributes: []model.ContentAttribute{{Source: model.SourceTmdb, Key: tmdb.AttrKeyNumberOfSeasons, Value: "1"}, {Source: model.SourceTmdb, Key: tmdb.AttrKeySeasonEpisodesPrefix + "1", Value: "3"}}},
+			"Fargo":                      {Type: model.ContentTypeTvShow, Source: "tmdb", ID: "9103", Title: "Fargo", ReleaseYear: 2014},
+			"10,000 BC":                  {Type: model.ContentTypeMovie, Source: "tmdb", ID: "7840", Title: "10,000 BC", ReleaseYear: 2008},
+			"10, 000 BC":                 {Type: model.ContentTypeMovie, Source: "tmdb", ID: "7840", Title: "10,000 BC", ReleaseYear: 2008},
+			"Mission Impossible Fallout": {Type: model.ContentTypeMovie, Source: "tmdb", ID: "9104", Title: "Mission: Impossible - Fallout", ReleaseYear: 2018},
+			"Undated Show": {
+				Type:   model.ContentTypeTvShow,
+				Source: "tmdb",
+				ID:     "9105",
+				Title:  "Undated Show",
+				Attributes: []model.ContentAttribute{
+					{Source: model.SourceTmdb, Key: tmdb.AttrKeyNumberOfSeasons, Value: "1"},
+					{Source: model.SourceTmdb, Key: tmdb.AttrKeySeasonEpisodesPrefix + "1", Value: "10"},
+				},
+			},
+		},
+		byID: map[string]model.Content{
+			// Type-scoped numeric TMDB/TVDB IDs that collide across movie <-> tv_show.
+			"tmdb:1396":      {Type: model.ContentTypeTvShow, Source: "tmdb", ID: "1396", Title: "Breaking Bad", ReleaseYear: 2008},
+			"tmdb:603":       {Type: model.ContentTypeMovie, Source: "tmdb", ID: "603", Title: "The Matrix", ReleaseYear: 1999},
+			"tvdb:81189":     {Type: model.ContentTypeTvShow, Source: "tmdb", ID: "1396", Title: "Breaking Bad", ReleaseYear: 2008},
+			"imdb:tt9999991": {Type: model.ContentTypeMovie, Source: "tmdb", ID: "9109", Title: "Blocked Adult Anime", ReleaseYear: 2015},
+		},
+	}
+	adultAnime := animedb.NewSeedResolver()
+	adultAnime.Swap([]animedb.Alias{
+		{
+			Normalized: animedb.Normalize("Blocked Adult Anime"),
+			Display:    "Blocked Adult Anime",
+			Adult:      true,
+		},
+	})
+	mapper := &VideoCatalogMapper{Local: local, AnimeResolver: adultAnime}
+
+	// P0-1: Never cross-resolve type-scoped TMDB or TVDB numeric IDs across movie <-> tv_show.
+	_, err := mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Mirror.1975.{tmdb-1396}.1080p.BluRay.mkv"},
+		ContentType: model.ContentTypeMovie,
+	})
+	require.ErrorIs(t, err, classification.ErrUnmatched, "movie {tmdb-1396} must never cross-resolve to tv_show tmdb:1396")
+
+	_, err = mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Unindexed.Miniseries.{tmdb-603}.1080p.mkv"},
+		ContentType: model.ContentTypeTvShow,
+	})
+	require.ErrorIs(t, err, classification.ErrUnmatched, "tv_show {tmdb-603} must never cross-resolve to movie tmdb:603")
+
+	_, err = mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Unindexed.Film.2008.{tvdb-81189}.1080p.mkv"},
+		ContentType: model.ContentTypeMovie,
+	})
+	require.ErrorIs(t, err, classification.ErrUnmatched, "movie {tvdb-81189} must never cross-resolve to tv_show")
+
+	// P0-2: Multi-part movie sequel ("Part 2") must NEVER synthesize S01E02 and attach to an older TV miniseries.
+	_, err = mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Dune.Part.2.2024.1080p.BluRay.mkv"},
+		ContentType: model.ContentTypeMovie,
+	})
+	require.ErrorIs(t, err, classification.ErrUnmatched, "Dune.Part.2.2024 must never attach to Dune (2000) TV miniseries")
+
+	// P0-3: TV shapes that must NEVER fall back tv_show -> movie.
+	tvBlockedCases := []struct {
+		label string
+		tor   model.Torrent
+	}{
+		{"bare_E01", model.Torrent{Name: "Synthetic.Drama.2021.E01.1080p.WEB-DL.mkv"}},
+		{"plural_episodes", model.Torrent{Name: "Synthetic.Drama.2021.Episodes.01-06.1080p.WEB-DL.mkv"}},
+		{"anime_abs_ep", model.Torrent{Name: "[SubsPlease] Synthetic Drama (2021) - 05 [1080p].mkv"}},
+		{"file_S01E01E02", model.Torrent{Name: "Synthetic.Drama.2021.1080p", Files: []model.TorrentFile{{Path: "S01E01E02.mkv", Size: 2_000_000_000}}}},
+		{"file_S01E01v2", model.Torrent{Name: "Synthetic.Drama.2021.1080p", Files: []model.TorrentFile{{Path: "S01E01v2.mkv", Size: 2_000_000_000}}}},
+		{"file_S01x02", model.Torrent{Name: "Synthetic.Drama.2021.1080p", Files: []model.TorrentFile{{Path: "S01x02.mkv", Size: 2_000_000_000}}}},
+		{"file_S2024E01", model.Torrent{Name: "Synthetic.Drama.2021.1080p", Files: []model.TorrentFile{{Path: "S2024E01.mkv", Size: 2_000_000_000}}}},
+		{"file_backslash", model.Torrent{Name: "Synthetic.Drama.2021.1080p", Files: []model.TorrentFile{{Path: `Show\S01E01.mkv`, Size: 2_000_000_000}}}},
+		{"file_daily_date", model.Torrent{Name: "Synthetic.Drama.2021.1080p", Files: []model.TorrentFile{{Path: "Synthetic.Drama.2021.05.14.mkv", Size: 2_000_000_000}}}},
+		{"multi_date_range", model.Torrent{Name: "Synthetic.Drama.2021.05.01-2021.05.07.1080p.mkv"}},
+		{"file_01of06", model.Torrent{Name: "Synthetic.Drama.2021.1080p", Files: []model.TorrentFile{{Path: "Synthetic.Drama.01of06.mkv", Size: 2_000_000_000}}}},
+		{"over_threshold_pack", model.Torrent{Name: "Synthetic.Drama.2021.1080p", FilesStatus: model.FilesStatusOverThreshold}},
+	}
+	for _, tc := range tvBlockedCases {
+		_, err = mapper.Map(context.Background(), MapCandidate{
+			Torrent:     tc.tor,
+			ContentType: model.ContentTypeTvShow,
+		})
+		require.ErrorIs(t, err, classification.ErrUnmatched, "TV release %s must never fall back to movie", tc.label)
+	}
+
+	// P1-1: Primary-type AmbiguousTitleError must block Pass 4 cross-type fallback.
+	tieLocal := &primaryTieLocalSearch{
+		tieType:  model.ContentTypeMovie,
+		tieTitle: "Echo",
+		oppHit:   model.Content{Type: model.ContentTypeTvShow, Source: "tmdb", ID: "9200", Title: "Echo", ReleaseYear: 2024},
+	}
+	tieMapper := &VideoCatalogMapper{Local: tieLocal}
+	_, err = tieMapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Echo.2024.1080p.WEB-DL.mkv"},
+		ContentType: model.ContentTypeMovie,
+	})
+	require.ErrorIs(t, err, classification.ErrUnmatched, "primary movie AmbiguousTitleError must block Pass 4 TV fallback")
+
+	// P1-2: Multi-film collection must NEVER fall back to same-year TV series.
+	_, err = mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Fargo.Collection.2014.1080p.BluRay"},
+		ContentType: model.ContentTypeMovie,
+	})
+	require.ErrorIs(t, err, classification.ErrUnmatched, "multi-film collection must never attach to TV show via Pass 4")
+
+	// P1-3: resolveExternalID must enforce post-lookup AnimeResolver adult check on obfuscated titles.
+	_, err = mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Obfuscated.Name.2015.{imdb-tt9999991}.1080p.mkv"},
+		ContentType: model.ContentTypeTvShow,
+	})
+	require.ErrorIs(t, err, classification.ErrUnmatched, "external ID pointing to curated adult anime must be rejected")
+
+	// P2-1: QxR movie encoder tag S91 (> 60) must NOT falsely block tv_show -> movie fallback.
+	resQxR, err := mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "10,000.BC.2008.(1080p.x265.10bit.S91.Joy).mkv"},
+		ContentType: model.ContentTypeTvShow,
+	})
+	require.NoError(t, err)
+	require.Equal(t, model.ContentTypeMovie, resQxR.Content.Type)
+	require.Equal(t, "7840", resQxR.Content.ID)
+
+	// P2-2: Punctuation differences (colon/hyphen) fold cleanly via titlenorm.FamilyKey.
+	resPunct, err := mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Mission.Impossible.Fallout.2018.1080p.BluRay.mkv"},
+		ContentType: model.ContentTypeTvShow,
+	})
+	require.NoError(t, err)
+	require.Equal(t, model.ContentTypeMovie, resPunct.Content.Type)
+	require.Equal(t, "9104", resPunct.Content.ID)
+
+	// P2-3: Year-like season (S2026E01) and undated catalog stub with known year must NOT attach.
+	_, err = mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Undated.Show.S2026E01.1080p.WEB-DL.mkv"},
+		ContentType: model.ContentTypeMovie,
+	})
+	require.ErrorIs(t, err, classification.ErrUnmatched, "year-like season S2026E01 must not satisfy yearless TV feasibility")
+
+	_, err = mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Undated.Show.2024.S01E02.1080p.WEB-DL.mkv"},
+		ContentType: model.ContentTypeMovie,
+	})
+	require.ErrorIs(t, err, classification.ErrUnmatched, "undated catalog TV stub must not bypass known release year")
+
+	// P2-4: Ungrounded processor ext.Year on yearless tv_show must NOT fabricate a movie match.
+	_, err = mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Synthetic.Drama.1080p.BluRay.mkv"},
+		ContentType: model.ContentTypeTvShow,
+		ProcessorResult: v1.Result{
+			Outcome: v1.Completed,
+			Proposal: &v1.Proposal{
+				ContentType: "tv_show",
+				Extraction:  &v1.Extraction{Title: "Synthetic Drama", Year: 2021},
+			},
+		},
+	})
+	require.ErrorIs(t, err, classification.ErrUnmatched, "ungrounded processor ext.Year must not drive cross-type movie match")
+
+	// Standalone S00 specials folder blocks tv_show -> movie fallback; 4x3 / 16x9 aspect-ratio tags do not trigger strongTVMarkerRe.
+	_, err = mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Synthetic.Drama.2021.S00.1080p.WEB-DL"},
+		ContentType: model.ContentTypeTvShow,
+	})
+	require.ErrorIs(t, err, classification.ErrUnmatched, "S00 specials must block tv_show -> movie fallback")
+	require.False(t, hasStrongTVMarkerText("10,000.BC.2008.4x3.1080p.BluRay.mkv"), "4x3 aspect-ratio must not match strongTVMarkerRe")
+	require.False(t, hasStrongTVMarkerText("10,000.BC.2008.16x9.1080p.BluRay.mkv"), "16x9 aspect-ratio must not match strongTVMarkerRe")
+}
+
+type liveTMDBAmbiguousMovieClient struct {
+	tmdb.Client
+}
+
+func (liveTMDBAmbiguousMovieClient) SearchMovie(context.Context, tmdb.SearchMovieRequest) (tmdb.SearchMovieResponse, error) {
+	return tmdb.SearchMovieResponse{
+		Results: []tmdb.SearchMovieResult{
+			{ID: 5001, Title: "Echo", ReleaseDate: "2024-03-01", VoteCount: 120, Popularity: 20},
+			{ID: 5002, Title: "Echo", ReleaseDate: "2024-07-15", VoteCount: 115, Popularity: 19},
+		},
+	}, nil
+}
+
+func (liveTMDBAmbiguousMovieClient) SearchTv(context.Context, tmdb.SearchTvRequest) (tmdb.SearchTvResponse, error) {
+	return tmdb.SearchTvResponse{
+		Results: []tmdb.SearchTvResult{
+			{ID: 6001, Name: "Echo", FirstAirDate: "2024-01-09", VoteCount: 300, Popularity: 40},
+		},
+	}, nil
+}
+
+func (liveTMDBAmbiguousMovieClient) TvDetails(context.Context, tmdb.TvDetailsRequest) (tmdb.TvDetailsResponse, error) {
+	return tmdb.TvDetailsResponse{ID: 6001, Name: "Echo", FirstAirDate: "2024-01-09", NumberOfSeasons: 1}, nil
+}
+
+func TestMapperLiveTMDBAmbiguousMovieTieBlocksCrossTypeFallback(t *testing.T) {
+	local := &countingLocalSearch{
+		byTitle: map[string]model.Content{
+			"Echo": {Type: model.ContentTypeTvShow, Source: "tmdb", ID: "6001", Title: "Echo", ReleaseYear: 2024},
+		},
+	}
+	mapper := &VideoCatalogMapper{
+		Local:         local,
+		TMDB:          liveTMDBAmbiguousMovieClient{},
+		AllowLiveTMDB: true,
+	}
+	_, err := mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Echo.2024.1080p.WEB-DL.mkv"},
+		ContentType: model.ContentTypeMovie,
+	})
+	require.ErrorIs(t, err, classification.ErrUnmatched, "live-TMDB ambiguous movie tie must block Pass 4 TV fallback")
+}
