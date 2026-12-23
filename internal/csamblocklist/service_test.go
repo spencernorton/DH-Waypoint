@@ -2,16 +2,20 @@ package csamblocklist
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 )
@@ -427,4 +431,110 @@ func TestService_LowFalsePositiveAtSparseFill(t *testing.T) {
 		t.Errorf("too many false positives: %d / %d (target ~1)", fps, probes)
 	}
 	_ = fmt.Sprintf("") // silence unused import if test trimmed
+}
+
+func TestIsBlockedPrefetch_CountsOnlyPrefetchHits(t *testing.T) {
+	metrics := NewMetrics()
+	mgr := New(NewDefaultConfig(), nil, metrics, nil, nil)
+	blocked := protocol.InfoHash{0xaa, 0xbb}
+	allowed := protocol.InfoHash{0x11, 0x22}
+	mgr.Observe(context.Background(), "crawler", blocked)
+
+	if IsBlockedPrefetch(nil, blocked) {
+		t.Fatal("nil manager must return false")
+	}
+	if IsBlockedPrefetch(NewNoOp(), blocked) {
+		t.Fatal("NoOp manager must return false")
+	}
+
+	// Post-fetch IsBlocked must NOT inflate PrefetchBlocksTotal.
+	if !mgr.IsBlocked(blocked) {
+		t.Fatal("expected blocked hash to match IsBlocked")
+	}
+	if got := testutil.ToFloat64(metrics.PrefetchBlocksTotal); got != 0 {
+		t.Fatalf("IsBlocked must not increment PrefetchBlocksTotal: got %v", got)
+	}
+
+	// Pre-fetch miss does not increment PrefetchBlocksTotal.
+	if IsBlockedPrefetch(mgr, allowed) {
+		t.Fatal("unexpected block on unblocked hash")
+	}
+	if got := testutil.ToFloat64(metrics.PrefetchBlocksTotal); got != 0 {
+		t.Fatalf("miss must not increment PrefetchBlocksTotal: got %v", got)
+	}
+
+	// Pre-fetch hit increments PrefetchBlocksTotal once.
+	if !IsBlockedPrefetch(mgr, blocked) {
+		t.Fatal("expected blocked hash to match IsBlockedPrefetch")
+	}
+	if got := testutil.ToFloat64(metrics.PrefetchBlocksTotal); got != 1 {
+		t.Fatalf("IsBlockedPrefetch hit: got PrefetchBlocksTotal=%v, want 1", got)
+	}
+}
+
+func TestObserve_AdmissionProcessorExportsLocallyOnly(t *testing.T) {
+	var upstreamBodies []observationRecord
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rec observationRecord
+		if err := json.NewDecoder(r.Body).Decode(&rec); err != nil {
+			t.Errorf("decode upstream POST: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		upstreamBodies = append(upstreamBodies, rec)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "csam-double-hashes.jsonl")
+	cfg := NewDefaultConfig()
+	cfg.ExportFilePath = path
+	cfg.ExportUpstreamURL = upstream.URL
+	metrics := NewMetrics()
+	exp := NewExporter(cfg, nil, metrics)
+	defer exp.Close()
+
+	mgr := New(cfg, nil, metrics, nil, exp)
+	procHash := protocol.InfoHash{0xde, 0xad}
+	crawlHash := protocol.InfoHash{0xbe, 0xef}
+
+	mgr.Observe(context.Background(), "admission_processor", procHash)
+	mgr.Observe(context.Background(), "crawler", crawlHash)
+	if err := exp.Close(); err != nil {
+		t.Fatalf("close exporter: %v", err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read export file: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 exported lines, got %d: %s", len(lines), string(raw))
+	}
+	var first, second observationRecord
+	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+		t.Fatalf("unmarshal line 0: %v", err)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
+		t.Fatalf("unmarshal line 1: %v", err)
+	}
+	if first.DoubleHash != DoubleHashHex(procHash) || first.Reason != "processor_csam" {
+		t.Fatalf("unexpected processor export record: %+v", first)
+	}
+	if second.DoubleHash != DoubleHashHex(crawlHash) || second.Reason != "banned_keyword" {
+		t.Fatalf("unexpected crawler export record: %+v", second)
+	}
+	if strings.Contains(string(raw), procHash.String()) || strings.Contains(string(raw), crawlHash.String()) {
+		t.Fatal("raw infohash leaked into CSAM export log")
+	}
+
+	// Only core-verified banned_keyword matches may POST to ExportUpstreamURL.
+	if len(upstreamBodies) != 1 {
+		t.Fatalf("expected exactly 1 upstream POST (crawler only), got %d: %+v", len(upstreamBodies), upstreamBodies)
+	}
+	if upstreamBodies[0].DoubleHash != DoubleHashHex(crawlHash) || upstreamBodies[0].Reason != "banned_keyword" {
+		t.Fatalf("unexpected upstream POST body: %+v", upstreamBodies[0])
+	}
 }

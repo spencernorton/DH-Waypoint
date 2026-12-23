@@ -692,18 +692,33 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 			if overrideNegTTL > 0 {
 				ttl = overrideNegTTL
 			}
-			p.negCache.Put(c.identity, rejReason, ttl, time.Now())
-			p.tap.Emit(TelemetryRecord{
-				Stage:       "stage1",
-				Outcome:     "drop",
-				Reason:      rejDetail,
-				InfoHash:    c.identity.String(),
-				Name:        c.torrent.Name,
-				Size:        c.s0.TotalSize,
-				FilesCount:  c.s0.FilesCount,
-				PrimaryExt:  c.s0.PrimaryExt,
-				ContentType: string(ct),
-			})
+			now := time.Now()
+			suppressTap := rejReason == negcache.ReasonCSAM ||
+				(res.Proposal != nil && res.Proposal.Exclusion != nil && isCSAMTelemetrySensitive(res.Proposal.Exclusion.Reason))
+			if rejReason == negcache.ReasonCSAM {
+				ids := csamIdentities(c.item.Validated.Identities, c.identity)
+				for _, id := range ids {
+					p.negCache.Put(id, negcache.ReasonCSAM, ttl, now)
+				}
+				if p.csam != nil {
+					p.csam.Observe(ctx, "admission_processor", ids...)
+				}
+			} else {
+				p.negCache.Put(c.identity, rejReason, ttl, now)
+			}
+			if !suppressTap {
+				p.tap.Emit(TelemetryRecord{
+					Stage:       "stage1",
+					Outcome:     "drop",
+					Reason:      rejDetail,
+					InfoHash:    c.identity.String(),
+					Name:        c.torrent.Name,
+					Size:        c.s0.TotalSize,
+					FilesCount:  c.s0.FilesCount,
+					PrimaryExt:  c.s0.PrimaryExt,
+					ContentType: string(ct),
+				})
+			}
 			outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage1", Reason: rejReason, Detail: rejDetail}
 			continue
 		}
@@ -992,6 +1007,64 @@ func evaluateStage1Decision(res v1.Result, requireEnglishAudio, admitEnglishTrac
 	return ct, eng, reason, detail
 }
 
+// isCanonicalCSAMExclusionReason matches ONLY the documented canonical CSAM
+// exclusion codes permitted to trigger local CSAM blocklist persistence.
+// Operational/error/negated strings (such as "csam_check_unavailable" or
+// "csam_safe") intentionally do NOT match.
+func isCanonicalCSAMExclusionReason(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "csam", "csam_content", "csam_exploitation", "csam_violation", "csam_match", "csam_blocked",
+		"child_exploitation", "child_sexual_abuse", "child_sexual_exploitation",
+		"underage_sexual", "underage_sexual_content":
+		return true
+	default:
+		return false
+	}
+}
+
+// isCSAMTelemetrySensitive is a fail-safe privacy guard for the offline
+// telemetry tap: any exclusion reason mentioning CSAM/child-exploitation
+// terminology suppresses telemetry emission even when it is not one of the
+// strict canonical codes that write to csam_local_observations.
+func isCSAMTelemetrySensitive(reason string) bool {
+	r := strings.ToLower(strings.TrimSpace(reason))
+	if r == "" {
+		return false
+	}
+	if isCanonicalCSAMExclusionReason(r) {
+		return true
+	}
+	for _, needle := range []string{"csam", "csem", "csae", "child_exploitation", "child_sexual", "underage_sexual", "child exploitation", "child sexual", "underage sexual"} {
+		if strings.Contains(r, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func csamIdentities(ids protocol.TorrentIdentities, fallback protocol.InfoHash) []protocol.InfoHash {
+	out := make([]protocol.InfoHash, 0, 4)
+	add := func(h protocol.InfoHash) {
+		if !slices.Contains(out, h) {
+			out = append(out, h)
+		}
+		wire := protocol.InfoHashV1(h.WireID())
+		if !slices.Contains(out, wire) {
+			out = append(out, wire)
+		}
+	}
+	if ids.V1 != nil {
+		add(*ids.V1)
+	}
+	if ids.V2 != nil {
+		add(*ids.V2)
+	}
+	if len(out) == 0 {
+		add(fallback)
+	}
+	return out
+}
+
 func evaluateStage1DecisionForPolicy(
 	res v1.Result,
 	allowedContentTypes []string,
@@ -1005,6 +1078,8 @@ func evaluateStage1DecisionForPolicy(
 			reasonStr = strings.ToLower(res.Proposal.Exclusion.Reason)
 		}
 		switch {
+		case isCanonicalCSAMExclusionReason(reasonStr):
+			return "", "", false, negcache.ReasonCSAM, "csam_content"
 		case strings.Contains(reasonStr, "adult") || strings.Contains(reasonStr, "xxx"):
 			return "", "", false, negcache.ReasonAdult, "adult_content"
 		case strings.Contains(reasonStr, "junk") || strings.Contains(reasonStr, "malware") || strings.Contains(reasonStr, "trap"):
@@ -1017,6 +1092,9 @@ func evaluateStage1DecisionForPolicy(
 		return "", "", false, negcache.ReasonScopeExcluded, "processor_not_completed"
 	}
 	if res.Proposal.Exclusion != nil {
+		if isCanonicalCSAMExclusionReason(res.Proposal.Exclusion.Reason) {
+			return "", "", false, negcache.ReasonCSAM, "csam_content"
+		}
 		return "", "", false, negcache.ReasonScopeExcluded, "proposal_exclusion"
 	}
 

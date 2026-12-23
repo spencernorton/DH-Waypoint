@@ -149,9 +149,14 @@ func EvaluateStage0WithCuration(
 
 	identity := validated.Identities.Canonical()
 	if csam != nil {
-		if csam.IsBlocked(identity) ||
-			(validated.Identities.V1 != nil && csam.IsBlocked(*validated.Identities.V1)) ||
-			(validated.Identities.V2 != nil && csam.IsBlocked(*validated.Identities.V2)) {
+		blocked := csam.IsBlocked(identity)
+		if !blocked && validated.Identities.V1 != nil && *validated.Identities.V1 != identity {
+			blocked = csam.IsBlocked(*validated.Identities.V1)
+		}
+		if !blocked && validated.Identities.V2 != nil && *validated.Identities.V2 != identity {
+			blocked = csam.IsBlocked(*validated.Identities.V2)
+		}
+		if blocked {
 			return Stage0Result{
 				Allowed:         false,
 				Reason:          negcache.ReasonCSAM,

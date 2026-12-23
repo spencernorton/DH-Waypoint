@@ -5,6 +5,9 @@ indexer client. The public stack does not serve a browser page.
 
 ## Prerequisites
 
+> [!WARNING]
+> **Route DHT crawler traffic through a VPN with a killswitch.** Participating in the public BitTorrent DHT and fetching `BEP-9` metadata exposes the egress IP to swarm peers and third-party monitoring services, which often flag metadata fetchers the same way as downloaders. Always isolate the crawler behind a VPN tunnel (such as Gluetun) rather than a bare residential IP, and configure `CSAM_BLOCKLIST_FEED_URLS` whenever a trusted double-hash feed is available. See [security](operations/security.md#dht-and-ip-exposure) and [CSAM defense](csam-defense.md).
+
 Use Docker and Docker Compose, persistent disk, and outbound TCP/UDP access
 for DHT and metadata retrieval. PostgreSQL 16 or 18 is required; the default Compose stack includes
 PostgreSQL 16 (and `examples/docker-compose.pg18.yml` provides PostgreSQL 18 for fresh installs). Start with modest crawl settings and measure memory/disk growth

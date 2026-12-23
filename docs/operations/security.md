@@ -92,22 +92,23 @@ Defense-in-depth: keep `TORZNAB_API_KEY` and `EVIDENCE_WEBHOOK_SECRET` set even 
 
 DH-Waypoint participates in the public BitTorrent DHT. There is no setting that disables this; it is what DH-Waypoint fundamentally *does*. Consequence:
 
-- Your IP is published to the global DHT routing table.
-- During BEP-9 metainfo fetch, your IP appears in swarm peer lists.
-- Peer-tracking services (e.g. "I know what you download") observe and record this.
+- Your egress IP is published to the global DHT routing table.
+- During `BEP-9` metainfo fetch, your egress IP appears in swarm peer lists **before** any post-fetch keyword or classifier check can inspect the title or file paths.
+- Third-party peer-tracking and anti-CSAM/copyright monitoring organizations observe and log every IP seen touching a monitored swarm and frequently treat metadata-only fetchers identically to content downloaders.
 
-DH-Waypoint does *not* download torrent payloads — only metadata. The exposure window is bounded to the metadata phase. Still, for any deployment where IP exposure is a concern, the standard mitigation is:
+DH-Waypoint does *not* download torrent payloads — only metadata. Still, metadata fetches alone can trigger third-party flags or legal/ISP scrutiny on a bare IP. **Do not crawl the public DHT from an unprotected residential IP:**
 
-- Run DH-Waypoint behind a suitable network tunnel if your deployment requires it.
-- Use a VPN provider that supports port forwarding so DHT inbound traffic gets symmetric reach.
+- **Strongly recommended:** route DH-Waypoint's DHT and `BEP-9` egress through a VPN tunnel with a strict killswitch (for example, a dedicated Gluetun container with `network_mode: service:vpn`).
+- Use a VPN provider that supports port forwarding if you want symmetric inbound DHT reachability.
+- Subscribe to trusted double-hash CSAM feeds via `CSAM_BLOCKLIST_FEED_URLS` when available so community-known hashes are rejected before any swarm contact.
 
 CSAM — the one category where post-fetch detection is too late — has its own pre-fetch double-hash defense. See [csam-defense.md](../csam-defense.md).
 
 ## CSAM defense
 
-Briefly: a pre-fetch double-hashed bloom filter rejects known-CSAM infohashes *before* DH-Waypoint ever opens a TCP connection to a peer. Defaults are safe (enabled, no feeds = NoOp). Layered architecture in [csam-defense.md](../csam-defense.md).
+Briefly: a pre-fetch `SHA-256` double-hashed bloom filter rejects locally observed and community-feed CSAM infohashes *before* DH-Waypoint sends `get_peers`, DHT `scrape`, or `BEP-9` metadata requests. The worker registry starts `csamblocklist` first so `csam_local_observations` loads synchronously and fail-closed before DHT crawling begins. Pre-fetch rejects never write raw infohashes to PostgreSQL verdicts.
 
-The post-classify regex (`keywords.banned`, `PROCESSING_MODE=full` only) provides a second layer for any infohash that slips past the pre-fetch filter. While catalogue removal is disabled its delete is held rather than applied, but the self-export still records the observation. The self-export pipeline contributes back to community feeds, so each operator's observations harden the pre-fetch defense for the next operator.
+Unconditionally in every `PROCESSING_MODE`, the built-in `keywords.banned` check drops matches before storage, removes stored matches (or holds operator-protected false positives) via the processor and background sweep (`CSAM_SWEEP_MODE=apply` by default), remembers their double-hashes in `csam_local_observations`, and writes double-hashes only to the self-export JSONL log (with optional upstream POST for core-verified `banned_keyword` matches). In `ADMISSION_MODE=mapped_only`, canonical Stage-1 processor CSAM exclusions are likewise remembered locally in `csam_local_observations` (never POSTed upstream) and suppressed from telemetry. Full architecture in [csam-defense.md](../csam-defense.md).
 
 ## Database hardening
 

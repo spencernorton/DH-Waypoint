@@ -31,10 +31,36 @@ import (
 
 type stubCSAM struct {
 	csamblocklist.Manager
-	blocked map[protocol.InfoHash]bool
+	blocked  map[protocol.InfoHash]bool
+	mu       sync.Mutex
+	observed []observedCSAMCall
 }
 
-func (s stubCSAM) IsBlocked(h protocol.InfoHash) bool { return s.blocked[h] }
+type observedCSAMCall struct {
+	source string
+	hashes []protocol.InfoHash
+}
+
+func (s *stubCSAM) IsBlocked(h protocol.InfoHash) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.blocked[h]
+}
+
+func (s *stubCSAM) Observe(_ context.Context, source string, hashes ...protocol.InfoHash) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.blocked == nil {
+		s.blocked = map[protocol.InfoHash]bool{}
+	}
+	for _, h := range hashes {
+		s.blocked[h] = true
+	}
+	s.observed = append(s.observed, observedCSAMCall{
+		source: source,
+		hashes: append([]protocol.InfoHash(nil), hashes...),
+	})
+}
 
 type stubLocalSearch struct {
 	byTitle map[string]model.Content
@@ -233,7 +259,7 @@ func TestAdmissionPipelineEndToEndMappedOnlyInvariants(t *testing.T) {
 			TelemetryMaxBytes:    10 * 1024 * 1024,
 		},
 		RequireEnglishAudio: true,
-		CsamBlocklist:       stubCSAM{blocked: map[protocol.InfoHash]bool{csamItem.Identities.Canonical(): true}},
+		CsamBlocklist:       &stubCSAM{blocked: map[protocol.InfoHash]bool{csamItem.Identities.Canonical(): true}},
 		NamePolicy:          np,
 		NegCache:            nc,
 		Processor:           proc,
@@ -427,4 +453,134 @@ func TestWorkerFlushesFullTimedAndFinalBatches(t *testing.T) {
 		require.Equal(t, 3, int(proc.calls.Load()))
 		require.Len(t, p.retries, 6)
 	})
+}
+
+func TestStage1CSAMExclusionObservesBlocklistAndSkipsTelemetry(t *testing.T) {
+	tapDir := t.TempDir()
+	nc, err := negcache.Open(negcache.Config{Enabled: true, MaxEntries: 16_384}, negcache.NewMetrics())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, nc.Close()) }()
+
+	csamMgr := &stubCSAM{}
+	v1Item := makeValidatedTorrent(501, "Synthetic.Obfuscated.Case.2026.mkv", false, nil, 900_000_000)
+
+	v2Raw := [32]byte{0x99, 0x88, 0x77, 0x66}
+	v2Hash := protocol.InfoHashV2(v2Raw)
+	v2Item := makeValidatedTorrent(502, "Synthetic.Obfuscated.V2.2026.mkv", false, nil, 900_000_000)
+	v2Item.Identities = protocol.TorrentIdentities{V2: &v2Hash}
+
+	hybV1 := protocol.InfoHashV1(protocol.ID{0x12, 0x34, 0x56})
+	hybV2 := protocol.InfoHashV2([32]byte{0xaa, 0xbb, 0xcc, 31: 0xdd})
+	hybridItem := makeValidatedTorrent(503, "Synthetic.Obfuscated.Hybrid.2026.mkv", false, nil, 900_000_000)
+	hybridItem.Identities = protocol.TorrentIdentities{V1: &hybV1, V2: &hybV2}
+
+	unavailItem := makeValidatedTorrent(504, "Synthetic.Unavailable.Check.2026.mkv", false, nil, 900_000_000)
+	safeSpaceItem := makeValidatedTorrent(505, "Synthetic.SafeSpace.Check.2026.mkv", false, nil, 900_000_000)
+	suspectedItem := makeValidatedTorrent(506, "Synthetic.Suspected.Tag.2026.mkv", false, nil, 900_000_000)
+	scopeItem := makeValidatedTorrent(507, "Synthetic.ScopeExcluded.2026.mkv", false, nil, 900_000_000)
+
+	proc := &stubProcessor{
+		fn: func(j v1.Job) (v1.Result, error) {
+			reason := "owner_scope_excluded"
+			switch {
+			case strings.Contains(j.Input.Name, "Obfuscated.Case"):
+				reason = "csam_exploitation"
+			case strings.Contains(j.Input.Name, "Obfuscated.V2"):
+				reason = "underage_sexual_content"
+			case strings.Contains(j.Input.Name, "Obfuscated.Hybrid"):
+				reason = "csam"
+			case strings.Contains(j.Input.Name, "Unavailable.Check"):
+				reason = "csam_check_unavailable"
+			case strings.Contains(j.Input.Name, "SafeSpace.Check"):
+				reason = "csam: safe"
+			case strings.Contains(j.Input.Name, "Suspected.Tag"):
+				reason = "suspected_csam"
+			}
+			return v1.Result{
+				Binding:  j.Binding,
+				Outcome:  v1.Excluded,
+				Proposal: &v1.Proposal{Exclusion: &v1.Exclusion{Reason: reason, Scope: "publication"}},
+			}, nil
+		},
+	}
+
+	pipe := NewPipeline(PipelineParams{
+		Config: Config{
+			Mode:                 ModeMappedOnly,
+			AllowedMediaFamilies: []string{"video"},
+			BatchSize:            16,
+			TelemetrySinkDir:     tapDir,
+			TelemetryMaxBytes:    10 * 1024 * 1024,
+		},
+		CsamBlocklist: csamMgr,
+		NegCache:      nc,
+		Processor:     proc,
+		Metrics:       NewMetrics(),
+	})
+
+	outs := pipe.ProcessBatchImmediate(context.Background(), []IngestItem{
+		{Validated: v1Item},
+		{Validated: v2Item},
+		{Validated: hybridItem},
+		{Validated: unavailItem},
+		{Validated: safeSpaceItem},
+		{Validated: suspectedItem},
+		{Validated: scopeItem},
+	})
+	require.Len(t, outs, 7)
+
+	// Canonical CSAM codes map to ReasonCSAM.
+	require.Equal(t, negcache.ReasonCSAM, outs[0].Reason)
+	require.Equal(t, "csam_content", outs[0].Detail)
+	require.Equal(t, negcache.ReasonCSAM, outs[1].Reason)
+	require.Equal(t, negcache.ReasonCSAM, outs[2].Reason)
+
+	// Non-canonical operational/error/freeform reasons MUST NOT trigger ReasonCSAM or Observe.
+	require.Equal(t, negcache.ReasonScopeExcluded, outs[3].Reason)
+	require.Equal(t, negcache.ReasonScopeExcluded, outs[4].Reason)
+	require.Equal(t, negcache.ReasonScopeExcluded, outs[5].Reason)
+	require.Equal(t, negcache.ReasonScopeExcluded, outs[6].Reason)
+
+	// Canonical CSAM exclusions observe v1, pure-v2 (+ wire), and all 3 hybrid identities.
+	require.Len(t, csamMgr.observed, 3)
+	require.Equal(t, "admission_processor", csamMgr.observed[0].source)
+	require.True(t, csamMgr.IsBlocked(v1Item.Identities.Canonical()))
+	require.True(t, csamMgr.IsBlocked(v2Hash))
+	require.True(t, csamMgr.IsBlocked(protocol.InfoHashV1(v2Hash.WireID())))
+	require.True(t, csamMgr.IsBlocked(hybV1))
+	require.True(t, csamMgr.IsBlocked(hybV2))
+	require.True(t, csamMgr.IsBlocked(protocol.InfoHashV1(hybV2.WireID())))
+	require.False(t, csamMgr.IsBlocked(unavailItem.Identities.Canonical()))
+	require.False(t, csamMgr.IsBlocked(safeSpaceItem.Identities.Canonical()))
+	require.False(t, csamMgr.IsBlocked(suspectedItem.Identities.Canonical()))
+	require.False(t, csamMgr.IsBlocked(scopeItem.Identities.Canonical()))
+
+	// NegCache stores ReasonCSAM for full v2/hybrid identities and wire IDs.
+	now := time.Now().Add(time.Second)
+	for _, h := range []protocol.InfoHash{v2Hash, protocol.InfoHashV1(v2Hash.WireID()), hybV1, hybV2, protocol.InfoHashV1(hybV2.WireID())} {
+		reason, hit := nc.Contains(h, now)
+		require.True(t, hit)
+		require.Equal(t, negcache.ReasonCSAM, reason)
+	}
+
+	// Telemetry tap must suppress BOTH canonical CSAM exclusions AND freeform CSAM-mentioning reasons,
+	// while preserving ordinary non-CSAM scope exclusions.
+	pipe.Stop()
+	files, err := os.ReadDir(tapDir)
+	require.NoError(t, err)
+	require.NotEmpty(t, files)
+	rawTap, err := os.ReadFile(filepath.Join(tapDir, files[0].Name()))
+	require.NoError(t, err)
+	tapText := string(rawTap)
+	require.NotContains(t, tapText, "Obfuscated.Case")
+	require.NotContains(t, tapText, "Obfuscated.V2")
+	require.NotContains(t, tapText, "Obfuscated.Hybrid")
+	require.NotContains(t, tapText, "Suspected.Tag")
+	require.NotContains(t, tapText, "Unavailable.Check")
+	require.NotContains(t, tapText, "SafeSpace.Check")
+	require.NotContains(t, tapText, v1Item.Identities.Canonical().String())
+	require.NotContains(t, tapText, v2Hash.String())
+	require.NotContains(t, tapText, hybV1.String())
+	require.NotContains(t, tapText, hybV2.String())
+	require.Contains(t, tapText, "ScopeExcluded.2026")
 }

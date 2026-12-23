@@ -200,18 +200,15 @@ func (c *crawler) doRequestMetaInfo(
 		c.namePolicy.Observe("crawler_acquisition", d)
 		return metainforequester.Response{}, namepolicy.ErrExcluded
 	}
-	// Defense-in-depth: even though infohash_triage already ran the
-	// CSAM blocklist Filter on this hash's batch, re-check at the
-	// point of network egress. Triage and request_meta_info are
-	// decoupled by channels — a feed refresh between them could
-	// introduce a new hash to the blocklist after triage cleared it.
-	// The IsBlocked call is a single bloom-test, O(1), no allocation.
-	// Worth it to guarantee no BEP-9 fetch touches a community-known
-	// CSAM swarm. See issue #494.
-	if c.csamBlocklist.IsBlocked(protocol.InfoHashV1(hash)) {
-		// Phase-C: record the egress re-check reject (feed refresh added
-		// this hash between triage and here). Recording-only.
-		c.recordCsamReject(ctx, protocol.InfoHashV1(hash), "egress")
+	// Defense-in-depth: even though discovery and triage already ran the
+	// CSAM blocklist check, re-check at the point of network egress.
+	// Triage and request_meta_info are decoupled by channels — a feed
+	// refresh or local observation between them could add the hash after
+	// triage cleared it. The lookup is a single bloom-test, O(1), no
+	// allocation, and intentionally writes no raw infohash to PostgreSQL
+	// verdicts. See issue #494.
+	if csamblocklist.IsBlockedPrefetch(c.csamBlocklist, protocol.InfoHashV1(hash)) {
+		c.discovery.observe("metainfo", "csam_blocked", 1)
 		return metainforequester.Response{}, errCsamBlocklistBlocked
 	}
 
@@ -351,12 +348,22 @@ func (c *crawler) validateFetchedMetaInfo(
 	}
 	var identities []protocol.InfoHash
 	for _, h := range []*protocol.InfoHash{res.Validated.Identities.V1, res.Validated.Identities.V2} {
-		if h != nil && (c.namePolicy.ExcludesHash(*h) || c.csamBlocklist.IsBlocked(*h)) {
-			c.putNegCache(negcache.ReasonNamePolicy, hash, identities)
-			return namepolicy.ErrExcluded
-		}
 		if h != nil {
 			identities = append(identities, *h)
+		}
+	}
+	if c.csamBlocklist != nil {
+		for _, h := range identities {
+			if c.csamBlocklist.IsBlocked(h) {
+				c.putNegCache(negcache.ReasonCSAM, hash, identities)
+				return errCsamBlocklistBlocked
+			}
+		}
+	}
+	for _, h := range identities {
+		if c.namePolicy.ExcludesHash(h) {
+			c.putNegCache(negcache.ReasonNamePolicy, hash, identities)
+			return namepolicy.ErrExcluded
 		}
 	}
 	decision := c.namePolicy.Evaluate(identity, res.Info.BestName())

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
+	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/ktable"
 )
 
@@ -31,6 +33,12 @@ func (c *crawler) requestScrape(
 	ctx context.Context,
 	req nodeHasPeersForHash,
 ) (infoHashWithScrape, error) {
+	wireHash := protocol.InfoHashV1(req.infoHash)
+	if csamblocklist.IsBlockedPrefetch(c.csamBlocklist, wireHash) ||
+		(req.identity != nil && *req.identity != wireHash && csamblocklist.IsBlockedPrefetch(c.csamBlocklist, *req.identity)) {
+		c.discovery.observe("scrape", "csam_blocked", 1)
+		return infoHashWithScrape{}, errCsamBlocklistBlocked
+	}
 	res, err := c.client.GetPeersScrape(ctx, req.node, req.infoHash)
 	if err != nil {
 		c.kTable.BatchCommand(ktable.DropAddr{

@@ -167,3 +167,18 @@ func TestGateItemsDropsBannedKeywordMatches(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []byte{1, 4}, firstBytes(out))
 }
+
+func TestGateItems_CsamDropDoesNotInflatePrefetchMetric(t *testing.T) {
+	csamMetrics := csamblocklist.NewMetrics()
+	mgr := csamblocklist.New(csamblocklist.NewDefaultConfig(), nil, csamMetrics, nil, nil)
+	items := mkItems(1, 2)
+	mgr.Observe(context.Background(), "crawler", items[1].InfoHash)
+
+	gate := newGate(mgr, nil)
+	out, err := gate.gateItems(items)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{1}, firstBytes(out))
+	assert.Equal(t, 1.0, testutil.ToFloat64(gate.metrics.gated.WithLabelValues("csam")))
+	assert.Equal(t, 0.0, testutil.ToFloat64(csamMetrics.PrefetchBlocksTotal),
+		"/import rejects must not inflate crawler prefetch_blocks_total")
+}

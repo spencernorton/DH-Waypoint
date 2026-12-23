@@ -64,19 +64,19 @@ func (c *crawler) runInfoHashTriage(ctx context.Context) {
 			//   - Both filters are in-memory bloom-filter tests, so
 			//     ordering has no measurable performance impact.
 			//
-			// The Manager is always non-nil (NoOp when no feeds are
+			// The Manager is normally non-nil (NoOp when no feeds are
 			// configured); the Filter call on an empty Manager is a
-			// pass-through.
-			// Snapshot BEFORE Filter: csamblocklist.Filter compacts
-			// in place (out := in[:0:len(in)]), mutating allHashes'
-			// backing array, so the reject diff must run against an
-			// independent copy — allHashes[:0:0] forces a fresh array.
-			preFilter := append(allHashes[:0:0], allHashes...)
-			csamKept := c.csamBlocklist.Filter(allHashes)
-			// Phase-C: dual-write a csam verdict for each community-feed
-			// reject (recording-only; the drop itself is unchanged).
-			c.recordCsamRejects(ctx, preFilter, csamKept, "triage")
-			allHashes = csamKept
+			// pass-through. Pre-fetch CSAM rejects intentionally do NOT
+			// write raw infohashes to torrent_verdict_state/events, so
+			// the one-way double-hash blocklist never becomes a plaintext
+			// CSAM hash catalog in PostgreSQL.
+			if c.csamBlocklist != nil {
+				before := len(allHashes)
+				allHashes = c.csamBlocklist.Filter(allHashes)
+				if dropped := before - len(allHashes); dropped > 0 {
+					c.discovery.observe("triage", "csam_blocked", dropped)
+				}
+			}
 
 			filteredHashes, filterErr := c.blockingManager.Filter(ctx, allHashes)
 			if filterErr != nil {

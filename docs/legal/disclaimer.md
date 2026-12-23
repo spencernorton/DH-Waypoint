@@ -14,11 +14,13 @@
 
 ---
 
-## 2. BitTorrent Protocol and Neutral Dual-Use Technology
+## 2. BitTorrent Protocol, Swarm Visibility, and Neutral Dual-Use Technology
 
 The BitTorrent protocol (`BEP-3`, `BEP-5`, `BEP-9`, `BEP-10`, `BEP-15`, `BEP-51`) is a standardized peer-to-peer data distribution technology used to distribute Linux distributions, open-source software packages, Creative Commons media, public-domain archives (such as the Internet Archive, Project Gutenberg, and LibriVox), academic datasets, and commercial software updates.
 
-DH-Waypoint is designed as a general-purpose indexing, classification, and catalog-hygiene engine. It includes built-in pre-fetch child sexual abuse material (CSAM) double-hash blocklists (`docs/csam-defense.md`), executable/malware extension filters, and cryptographic quarantine/tombstone controls.
+**Important operational risk notice:** A DHT crawler discovers arbitrary public infohashes and connects to swarm peers to retrieve `BEP-9` metadata before any keyword or classifier filter can inspect what the torrent contains. Third-party swarm monitoring organizations (including copyright and anti-CSAM monitors) record egress IP addresses appearing in monitored swarms and frequently do not distinguish metadata-only crawlers from payload downloaders. Operators are solely responsible for isolating crawler egress (for example, behind a VPN tunnel with a killswitch) and configuring appropriate blocklists for their jurisdiction.
+
+DH-Waypoint is designed as a general-purpose indexing, classification, and catalog-hygiene engine. It includes built-in pre-fetch child sexual abuse material (CSAM) double-hash blocklists (`docs/csam-defense.md`), unconditional pre-storage banned-keyword rejection and stored-row removal, executable/malware extension filters, and cryptographic quarantine/tombstone controls.
 
 ---
 
@@ -35,7 +37,7 @@ Legal treatment of peer-to-peer metadata indexing varies significantly by jurisd
 
 **The DH-Waypoint project does not operate a hosted indexing service and cannot access, modify, or remove records from self-hosted operator databases.**
 - Each operator controls their own PostgreSQL instance, network exposure, blocklists, and retention rules.
-- Catalogue deletion and crawler blocking are disabled in current releases ([catalogue removal](../OPERATIONS.md#catalogue-removal)). Operators who receive a copyright or compliance notice regarding their deployment can withdraw specific infohashes from Torznab and GraphQL results with `NAME_POLICY_ENABLED` and `NAME_POLICY_EXCLUDED_INFO_HASHES` ([configuration](../configuration.md), [release-name eligibility](../RELEASE_NAME_POLICY.md)); the rows stay in the operator's own PostgreSQL database.
+- General catalogue deletion and crawler blocking are disabled in current releases ([catalogue removal](../OPERATIONS.md#catalogue-removal)); the sole unconditional exception is built-in CSAM banned-keyword removal ([CSAM defense](../csam-defense.md)). Operators who receive a copyright or compliance notice regarding their deployment can withdraw specific infohashes from Torznab and GraphQL results with `NAME_POLICY_ENABLED` and `NAME_POLICY_EXCLUDED_INFO_HASHES` ([configuration](../configuration.md), [release-name eligibility](../RELEASE_NAME_POLICY.md)); the rows stay in the operator's own PostgreSQL database.
 
 ---
 
