@@ -1,6 +1,102 @@
 package torznab
 
 var categoriesMap = map[int]Category{
+	1000: {
+		ID:   1000,
+		Name: "Console",
+		Subcat: []Subcategory{
+			{
+				ID:   1010,
+				Name: "Console/NDS",
+			},
+			{
+				ID:   1020,
+				Name: "Console/PSP",
+			},
+			{
+				ID:   1030,
+				Name: "Console/Wii",
+			},
+			{
+				ID:   1040,
+				Name: "Console/Xbox",
+			},
+			{
+				ID:   1050,
+				Name: "Console/Xbox 360",
+			},
+			{
+				ID:   1080,
+				Name: "Console/PS3",
+			},
+			{
+				ID:   1090,
+				Name: "Console/Other",
+			},
+			{
+				ID:   1110,
+				Name: "Console/3DS",
+			},
+			{
+				ID:   1140,
+				Name: "Console/Xbox One",
+			},
+			{
+				ID:   1180,
+				Name: "Console/PS4",
+			},
+		},
+	},
+	1010: {
+		ID:     1010,
+		Name:   "Console/NDS",
+		Subcat: []Subcategory{},
+	},
+	1020: {
+		ID:     1020,
+		Name:   "Console/PSP",
+		Subcat: []Subcategory{},
+	},
+	1030: {
+		ID:     1030,
+		Name:   "Console/Wii",
+		Subcat: []Subcategory{},
+	},
+	1040: {
+		ID:     1040,
+		Name:   "Console/Xbox",
+		Subcat: []Subcategory{},
+	},
+	1050: {
+		ID:     1050,
+		Name:   "Console/Xbox 360",
+		Subcat: []Subcategory{},
+	},
+	1080: {
+		ID:     1080,
+		Name:   "Console/PS3",
+		Subcat: []Subcategory{},
+	},
+	1090: {
+		ID:     1090,
+		Name:   "Console/Other",
+		Subcat: []Subcategory{},
+	},
+	1110: {
+		ID:     1110,
+		Name:   "Console/3DS",
+		Subcat: []Subcategory{},
+	},
+	1140: {
+		ID:     1140,
+		Name:   "Console/Xbox One",
+		Subcat: []Subcategory{},
+	},
+	1180: {
+		ID:     1180,
+		Name:   "Console/PS4",
+		Subcat: []Subcategory{},
+	},
 	2000: {
 		ID:   2000,
 		Name: "Movies",
@@ -162,6 +258,17 @@ var categoriesMap = map[int]Category{
 }
 
 var (
+	CategoryConsole        = categoriesMap[1000]
+	CategoryConsoleNDS     = categoriesMap[1010]
+	CategoryConsolePSP     = categoriesMap[1020]
+	CategoryConsoleWii     = categoriesMap[1030]
+	CategoryConsoleXbox    = categoriesMap[1040]
+	CategoryConsoleXbox360 = categoriesMap[1050]
+	CategoryConsolePS3     = categoriesMap[1080]
+	CategoryConsoleOther   = categoriesMap[1090]
+	CategoryConsole3DS     = categoriesMap[1110]
+	CategoryConsoleXboxOne = categoriesMap[1140]
+	CategoryConsolePS4     = categoriesMap[1180]
 	CategoryMovies         = categoriesMap[2000]
 	CategoryMoviesSD       = categoriesMap[2030]
 	CategoryMoviesHD       = categoriesMap[2040]
@@ -185,6 +292,7 @@ var (
 )
 
 var TopLevelCategories = []Category{
+	CategoryConsole,
 	CategoryMovies,
 	CategoryAudio,
 	CategoryPC,

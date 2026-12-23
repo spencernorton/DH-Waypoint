@@ -105,17 +105,31 @@ func TorrentContentIdentifiersCriteria(refs ...model.ContentRef) query.Criteria 
 // for non-TMDB sources, the canonical contents the ID is attributed to in
 // content_attributes. The first branch names its columns so the query can
 // also be materialised directly by the snapshot lookup below.
+func isLiteralGameSource(source string) bool {
+	switch source {
+	case model.SourceIGDB, model.SourceSteam, model.SourceNoIntro, model.SourceRedump:
+		return true
+	default:
+		return false
+	}
+}
+
 func torrentContentIdentifierKeyQuery(refs []model.ContentRef) (string, []interface{}) {
 	var values, alternatives, isbnAlternatives []string
 	var args, alternativeArgs, isbnArgs []interface{}
+	gameAlternatives := make(map[string][]string)
+	gameArgs := make(map[string][]interface{})
 	for _, ref := range refs {
 		values = append(values, "(?, ?, ?)")
 		args = append(args, ref.Type.String(), ref.Source, ref.ID)
-		switch ref.Source {
-		case model.SourceTmdb:
-		case model.SourceISBN:
+		switch {
+		case ref.Source == model.SourceTmdb:
+		case ref.Source == model.SourceISBN:
 			isbnAlternatives = append(isbnAlternatives, "(identifier.content_type = ? AND identifier.value = ?)")
 			isbnArgs = append(isbnArgs, ref.Type.String(), ref.ID)
+		case isLiteralGameSource(ref.Source) && ref.Type == model.ContentTypeGame:
+			gameAlternatives[ref.Source] = append(gameAlternatives[ref.Source], "?")
+			gameArgs[ref.Source] = append(gameArgs[ref.Source], ref.ID)
 		default:
 			alternatives = append(alternatives, "(identifier.content_type = ? AND identifier.source = ? AND identifier.value = ?)")
 			alternativeArgs = append(alternativeArgs, ref.Type.String(), ref.Source, ref.ID)
@@ -134,6 +148,17 @@ func torrentContentIdentifierKeyQuery(refs []model.ContentRef) (string, []interf
 		sql += ` UNION ALL SELECT identifier.content_type, identifier.content_source, identifier.content_id
  FROM content_attributes identifier WHERE identifier.source = 'isbn' AND (identifier.key = 'id' OR identifier.key = 'isbn_10' OR identifier.key LIKE 'isbn_13:%') AND (` + strings.Join(isbnAlternatives, " OR ") + ")"
 		args = append(args, isbnArgs...)
+	}
+	for _, src := range []string{model.SourceIGDB, model.SourceSteam, model.SourceNoIntro, model.SourceRedump} {
+		placeholders := gameAlternatives[src]
+		if len(placeholders) == 0 {
+			continue
+		}
+		// Literal content_type = 'game', source = '<literal>', and key = 'id'
+		// satisfy content_attributes_identifier_lookup_idx under generic pgx plans.
+		sql += ` UNION ALL SELECT identifier.content_type, identifier.content_source, identifier.content_id
+ FROM content_attributes identifier WHERE identifier.content_type = 'game' AND identifier.source = '` + src + `' AND identifier.key = 'id' AND identifier.value IN (` + strings.Join(placeholders, ",") + ")"
+		args = append(args, gameArgs[src]...)
 	}
 	return sql, args
 }

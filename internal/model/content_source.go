@@ -7,6 +7,10 @@ const (
 	SourceOpenLibrary = "openlibrary"
 	SourceHardcover   = "hardcover"
 	SourceISBN        = "isbn"
+	SourceIGDB        = "igdb"
+	SourceSteam       = "steam"
+	SourceNoIntro     = "nointro"
+	SourceRedump      = "redump"
 )
 
 // AltTitleAttributePrefix prefixes content_attributes keys that hold

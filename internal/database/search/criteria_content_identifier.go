@@ -118,6 +118,35 @@ func contentAlternativeIdentifierCriteria(contentMap contentMap) query.Criteria 
 					continue
 				}
 
+				if isLiteralGameSource(source) && (contentType.IsNil() || contentType == model.ContentTypeGame) {
+					// Literal content_type = 'game', source = '<literal>', and key = 'id'
+					// guarantee content_attributes_identifier_lookup_idx remains usable under
+					// generic pgx plans and prevent numeric non-ID attributes from false-matching.
+					placeholders := make([]string, len(ids))
+					args := make([]interface{}, 0, len(ids))
+					for i, id := range ids {
+						placeholders[i] = "?"
+						args = append(args, id)
+					}
+					sqlConds := []string{
+						"content_attributes.content_type = 'game'",
+						"content_attributes.content_type = content.type",
+						"content_attributes.content_source = content.source",
+						"content_attributes.content_id = content.id",
+						"content_attributes.source = '" + source + "'",
+						"content_attributes.key = 'id'",
+						"content_attributes.value IN (" + strings.Join(placeholders, ",") + ")",
+					}
+					criteria = append(criteria, query.RawCriteria{
+						Query: "EXISTS (SELECT 1 FROM content_attributes WHERE " + strings.Join(sqlConds, " AND ") + ")",
+						Args:  args,
+						Joins: maps.NewInsertMap(
+							maps.MapEntry[string, struct{}]{Key: model.TableNameContent},
+						),
+					})
+					continue
+				}
+
 				conds = append(conds,
 					q.ContentAttribute.ContentType.EqCol(q.Content.Type),
 					q.ContentAttribute.ContentSource.EqCol(q.Content.Source),

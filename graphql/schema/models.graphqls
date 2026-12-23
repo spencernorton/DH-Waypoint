@@ -89,6 +89,15 @@ type ReleaseAttributes {
   audioFeatures: [String!]!
   revisions: [String!]!
   encoder: String
+  gamePlatform: String
+  gamePlatformLabel: String
+  gameRegion: String
+  gameTitleId: String
+  gameFormat: String
+  datVerified: Boolean
+  originId: String
+  originCheckedAt: String
+  originProvenance: String
 }
 
 type LanguageInfo {

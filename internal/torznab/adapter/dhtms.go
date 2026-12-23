@@ -58,7 +58,7 @@ func (a Adapter) canServeFromDHTMS(req torznab.SearchRequest) bool {
 		return false
 	}
 	for _, cat := range req.Cats {
-		if torznab.CategoryBooks.Has(cat) {
+		if torznab.CategoryBooks.Has(cat) || torznab.CategoryConsole.Has(cat) || torznab.CategoryPC.Has(cat) {
 			a.dhtmsMetrics.RecordRead("torznab", "bypass")
 			return false
 		}
@@ -291,8 +291,12 @@ func collapseSubsumedCats(cats []int) []int {
 	hasMovies := slices.Contains(merged, torznab.CategoryMovies.ID)
 	hasTV := slices.Contains(merged, torznab.CategoryTV.ID)
 	hasBooks := slices.Contains(merged, torznab.CategoryBooks.ID)
+	hasConsole := slices.Contains(merged, torznab.CategoryConsole.ID)
 	out := make([]int, 0, len(merged))
 	for _, c := range merged {
+		if hasConsole && torznab.CategoryConsole.Has(c) && c != torznab.CategoryConsole.ID {
+			continue
+		}
 		if hasMovies && torznab.CategoryMovies.Has(c) && c != torznab.CategoryMovies.ID {
 			continue
 		}
@@ -418,6 +422,8 @@ func torznabFilterClauses(req torznab.SearchRequest) (ctOpt *uint8, clauses []dh
 				cl.RequireAnime = true
 			}
 			raw = append(raw, cl)
+		case torznab.CategoryConsole.Has(cat):
+			raw = append(raw, dhtms.FilterClause{ContentType: ctCodePtr(model.ContentTypeGame)})
 		case torznab.CategoryXXX.Has(cat):
 			raw = append(raw, dhtms.FilterClause{ContentType: ctCodePtr(model.ContentTypeXxx)})
 		case torznab.CategoryPC.Has(cat):
@@ -566,10 +572,38 @@ func matchesSingleTorznabCat(cat int, tc model.TorrentContent) (known bool, matc
 		default:
 			return true, true
 		}
+	case torznab.CategoryConsole.Has(cat):
+		if !tc.ContentType.Valid || tc.ContentType.ContentType != model.ContentTypeGame {
+			return true, false
+		}
+		subID, isConsole := consoleSubcategoryForPlatform(resolveGamePlatformForTorrentContent(tc))
+		if !isConsole {
+			return true, false
+		}
+		if cat == torznab.CategoryConsole.ID {
+			return true, true
+		}
+		return true, subID == cat
 	case torznab.CategoryXXX.Has(cat):
 		return true, tc.ContentType.Valid && tc.ContentType.ContentType == model.ContentTypeXxx
+	case cat == torznab.CategoryPCGames.ID:
+		if !tc.ContentType.Valid || tc.ContentType.ContentType != model.ContentTypeGame {
+			return true, false
+		}
+		_, isConsole := consoleSubcategoryForPlatform(resolveGamePlatformForTorrentContent(tc))
+		return true, !isConsole
 	case torznab.CategoryPC.Has(cat):
-		return true, tc.ContentType.Valid && (tc.ContentType.ContentType == model.ContentTypeSoftware || tc.ContentType.ContentType == model.ContentTypeGame)
+		if !tc.ContentType.Valid {
+			return true, false
+		}
+		if tc.ContentType.ContentType == model.ContentTypeSoftware {
+			return true, true
+		}
+		if tc.ContentType.ContentType == model.ContentTypeGame {
+			_, isConsole := consoleSubcategoryForPlatform(resolveGamePlatformForTorrentContent(tc))
+			return true, !isConsole
+		}
+		return true, false
 	case torznab.CategoryAudioAudiobook.Has(cat):
 		return true, tc.ContentType.Valid && tc.ContentType.ContentType == model.ContentTypeAudiobook
 	case torznab.CategoryAudio.Has(cat):

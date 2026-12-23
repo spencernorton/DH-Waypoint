@@ -279,15 +279,24 @@ type ComplexityRoot struct {
 	}
 
 	ReleaseAttributes struct {
-		AudioChannels    func(childComplexity int) int
-		AudioFeatures    func(childComplexity int) int
-		AudioFormats     func(childComplexity int) int
-		Encoder          func(childComplexity int) int
-		HDRFormats       func(childComplexity int) int
-		Parser           func(childComplexity int) int
-		Revisions        func(childComplexity int) int
-		SourceNameSHA256 func(childComplexity int) int
-		Version          func(childComplexity int) int
+		AudioChannels     func(childComplexity int) int
+		AudioFeatures     func(childComplexity int) int
+		AudioFormats      func(childComplexity int) int
+		DATVerified       func(childComplexity int) int
+		Encoder           func(childComplexity int) int
+		GameFormat        func(childComplexity int) int
+		GamePlatform      func(childComplexity int) int
+		GamePlatformLabel func(childComplexity int) int
+		GameRegion        func(childComplexity int) int
+		GameTitleID       func(childComplexity int) int
+		HDRFormats        func(childComplexity int) int
+		OriginCheckedAt   func(childComplexity int) int
+		OriginID          func(childComplexity int) int
+		OriginProvenance  func(childComplexity int) int
+		Parser            func(childComplexity int) int
+		Revisions         func(childComplexity int) int
+		SourceNameSHA256  func(childComplexity int) int
+		Version           func(childComplexity int) int
 	}
 
 	ReleaseYearAgg struct {
@@ -1505,6 +1514,13 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 
 		return e.complexity.ReleaseAttributes.AudioFormats(childComplexity), true
 
+	case "ReleaseAttributes.datVerified":
+		if e.complexity.ReleaseAttributes.DATVerified == nil {
+			break
+		}
+
+		return e.complexity.ReleaseAttributes.DATVerified(childComplexity), true
+
 	case "ReleaseAttributes.encoder":
 		if e.complexity.ReleaseAttributes.Encoder == nil {
 			break
@@ -1512,12 +1528,68 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 
 		return e.complexity.ReleaseAttributes.Encoder(childComplexity), true
 
+	case "ReleaseAttributes.gameFormat":
+		if e.complexity.ReleaseAttributes.GameFormat == nil {
+			break
+		}
+
+		return e.complexity.ReleaseAttributes.GameFormat(childComplexity), true
+
+	case "ReleaseAttributes.gamePlatform":
+		if e.complexity.ReleaseAttributes.GamePlatform == nil {
+			break
+		}
+
+		return e.complexity.ReleaseAttributes.GamePlatform(childComplexity), true
+
+	case "ReleaseAttributes.gamePlatformLabel":
+		if e.complexity.ReleaseAttributes.GamePlatformLabel == nil {
+			break
+		}
+
+		return e.complexity.ReleaseAttributes.GamePlatformLabel(childComplexity), true
+
+	case "ReleaseAttributes.gameRegion":
+		if e.complexity.ReleaseAttributes.GameRegion == nil {
+			break
+		}
+
+		return e.complexity.ReleaseAttributes.GameRegion(childComplexity), true
+
+	case "ReleaseAttributes.gameTitleId":
+		if e.complexity.ReleaseAttributes.GameTitleID == nil {
+			break
+		}
+
+		return e.complexity.ReleaseAttributes.GameTitleID(childComplexity), true
+
 	case "ReleaseAttributes.hdrFormats":
 		if e.complexity.ReleaseAttributes.HDRFormats == nil {
 			break
 		}
 
 		return e.complexity.ReleaseAttributes.HDRFormats(childComplexity), true
+
+	case "ReleaseAttributes.originCheckedAt":
+		if e.complexity.ReleaseAttributes.OriginCheckedAt == nil {
+			break
+		}
+
+		return e.complexity.ReleaseAttributes.OriginCheckedAt(childComplexity), true
+
+	case "ReleaseAttributes.originId":
+		if e.complexity.ReleaseAttributes.OriginID == nil {
+			break
+		}
+
+		return e.complexity.ReleaseAttributes.OriginID(childComplexity), true
+
+	case "ReleaseAttributes.originProvenance":
+		if e.complexity.ReleaseAttributes.OriginProvenance == nil {
+			break
+		}
+
+		return e.complexity.ReleaseAttributes.OriginProvenance(childComplexity), true
 
 	case "ReleaseAttributes.parser":
 		if e.complexity.ReleaseAttributes.Parser == nil {
@@ -2965,6 +3037,15 @@ type ReleaseAttributes {
   audioFeatures: [String!]!
   revisions: [String!]!
   encoder: String
+  gamePlatform: String
+  gamePlatformLabel: String
+  gameRegion: String
+  gameTitleId: String
+  gameFormat: String
+  datVerified: Boolean
+  originId: String
+  originCheckedAt: String
+  originProvenance: String
 }
 
 type LanguageInfo {
@@ -10591,6 +10672,375 @@ func (ec *executionContext) fieldContext_ReleaseAttributes_encoder(_ context.Con
 	return fc, nil
 }
 
+func (ec *executionContext) _ReleaseAttributes_gamePlatform(ctx context.Context, field graphql.CollectedField, obj *model.ReleaseAttributes) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ReleaseAttributes_gamePlatform(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (any, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.GamePlatform, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalOString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ReleaseAttributes_gamePlatform(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ReleaseAttributes",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ReleaseAttributes_gamePlatformLabel(ctx context.Context, field graphql.CollectedField, obj *model.ReleaseAttributes) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ReleaseAttributes_gamePlatformLabel(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (any, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.GamePlatformLabel, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalOString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ReleaseAttributes_gamePlatformLabel(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ReleaseAttributes",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ReleaseAttributes_gameRegion(ctx context.Context, field graphql.CollectedField, obj *model.ReleaseAttributes) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ReleaseAttributes_gameRegion(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (any, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.GameRegion, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalOString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ReleaseAttributes_gameRegion(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ReleaseAttributes",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ReleaseAttributes_gameTitleId(ctx context.Context, field graphql.CollectedField, obj *model.ReleaseAttributes) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ReleaseAttributes_gameTitleId(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (any, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.GameTitleID, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalOString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ReleaseAttributes_gameTitleId(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ReleaseAttributes",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ReleaseAttributes_gameFormat(ctx context.Context, field graphql.CollectedField, obj *model.ReleaseAttributes) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ReleaseAttributes_gameFormat(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (any, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.GameFormat, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalOString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ReleaseAttributes_gameFormat(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ReleaseAttributes",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ReleaseAttributes_datVerified(ctx context.Context, field graphql.CollectedField, obj *model.ReleaseAttributes) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ReleaseAttributes_datVerified(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (any, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.DATVerified, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(bool)
+	fc.Result = res
+	return ec.marshalOBoolean2bool(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ReleaseAttributes_datVerified(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ReleaseAttributes",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Boolean does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ReleaseAttributes_originId(ctx context.Context, field graphql.CollectedField, obj *model.ReleaseAttributes) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ReleaseAttributes_originId(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (any, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.OriginID, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalOString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ReleaseAttributes_originId(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ReleaseAttributes",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ReleaseAttributes_originCheckedAt(ctx context.Context, field graphql.CollectedField, obj *model.ReleaseAttributes) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ReleaseAttributes_originCheckedAt(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (any, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.OriginCheckedAt, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalOString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ReleaseAttributes_originCheckedAt(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ReleaseAttributes",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ReleaseAttributes_originProvenance(ctx context.Context, field graphql.CollectedField, obj *model.ReleaseAttributes) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ReleaseAttributes_originProvenance(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (any, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.OriginProvenance, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalOString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ReleaseAttributes_originProvenance(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ReleaseAttributes",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
 func (ec *executionContext) _ReleaseYearAgg_value(ctx context.Context, field graphql.CollectedField, obj *gen.ReleaseYearAgg) (ret graphql.Marshaler) {
 	fc, err := ec.fieldContext_ReleaseYearAgg_value(ctx, field)
 	if err != nil {
@@ -12549,6 +12999,24 @@ func (ec *executionContext) fieldContext_TorrentContent_releaseAttributes(_ cont
 				return ec.fieldContext_ReleaseAttributes_revisions(ctx, field)
 			case "encoder":
 				return ec.fieldContext_ReleaseAttributes_encoder(ctx, field)
+			case "gamePlatform":
+				return ec.fieldContext_ReleaseAttributes_gamePlatform(ctx, field)
+			case "gamePlatformLabel":
+				return ec.fieldContext_ReleaseAttributes_gamePlatformLabel(ctx, field)
+			case "gameRegion":
+				return ec.fieldContext_ReleaseAttributes_gameRegion(ctx, field)
+			case "gameTitleId":
+				return ec.fieldContext_ReleaseAttributes_gameTitleId(ctx, field)
+			case "gameFormat":
+				return ec.fieldContext_ReleaseAttributes_gameFormat(ctx, field)
+			case "datVerified":
+				return ec.fieldContext_ReleaseAttributes_datVerified(ctx, field)
+			case "originId":
+				return ec.fieldContext_ReleaseAttributes_originId(ctx, field)
+			case "originCheckedAt":
+				return ec.fieldContext_ReleaseAttributes_originCheckedAt(ctx, field)
+			case "originProvenance":
+				return ec.fieldContext_ReleaseAttributes_originProvenance(ctx, field)
 			}
 			return nil, fmt.Errorf("no field named %q was found under type ReleaseAttributes", field.Name)
 		},
@@ -21692,6 +22160,24 @@ func (ec *executionContext) _ReleaseAttributes(ctx context.Context, sel ast.Sele
 			}
 		case "encoder":
 			out.Values[i] = ec._ReleaseAttributes_encoder(ctx, field, obj)
+		case "gamePlatform":
+			out.Values[i] = ec._ReleaseAttributes_gamePlatform(ctx, field, obj)
+		case "gamePlatformLabel":
+			out.Values[i] = ec._ReleaseAttributes_gamePlatformLabel(ctx, field, obj)
+		case "gameRegion":
+			out.Values[i] = ec._ReleaseAttributes_gameRegion(ctx, field, obj)
+		case "gameTitleId":
+			out.Values[i] = ec._ReleaseAttributes_gameTitleId(ctx, field, obj)
+		case "gameFormat":
+			out.Values[i] = ec._ReleaseAttributes_gameFormat(ctx, field, obj)
+		case "datVerified":
+			out.Values[i] = ec._ReleaseAttributes_datVerified(ctx, field, obj)
+		case "originId":
+			out.Values[i] = ec._ReleaseAttributes_originId(ctx, field, obj)
+		case "originCheckedAt":
+			out.Values[i] = ec._ReleaseAttributes_originCheckedAt(ctx, field, obj)
+		case "originProvenance":
+			out.Values[i] = ec._ReleaseAttributes_originProvenance(ctx, field, obj)
 		default:
 			panic("unknown field " + strconv.Quote(field.Name))
 		}
