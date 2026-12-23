@@ -17,7 +17,14 @@ import (
 type TorrentContentResultItem struct {
 	query.ResultItem
 	model.TorrentContent
+	// Tsv shadows the stored search text, which is costly to parse and which
+	// only PostgreSQL reads.
+	Tsv unparsed `gorm:"column:tsv"`
 }
+
+type unparsed bool
+
+func (*unparsed) Scan(any) error { return nil }
 
 type TorrentContentResult = query.GenericResult[TorrentContentResultItem]
 

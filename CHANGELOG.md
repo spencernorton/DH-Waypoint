@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 7.4.2 — 2026-12-23
+
+- Load a page of releases through GraphQL in about half the time. External IDs and alternate names, which are most of the rows behind a page, are only read if the query asks for `attributes` or `externalLinks`. In a test with 420 releases of 2 million torrents, a page took 52 ms instead of 107.
+- Look up those attributes by a list of title IDs instead of one condition per title. PostgreSQL spent 80 ms planning the old lookup for 370 titles, and needs less than one for the new.
+- Stop parsing the stored search text of every release found. Only PostgreSQL uses it.
+- Count the titles with alternate names for the dashboard metrics in one pass, which takes a quarter of the time.
+
 ## 7.4.1 — 2026-12-23
 
 - Look up the name of a UDP tracker once per seed refresh. The tracker client repeated the lookup for every packet, while the torrents in it were locked, and one lost DNS answer made a working tracker count as silent. A lost lookup is now repeated after 1.5 seconds.

@@ -103,17 +103,13 @@ func ContentCoreJoins() query.Option {
 
 // ContentAttributesOnly loads alternate IDs, aliases and classification evidence.
 func ContentAttributesOnly() query.Option {
-	return query.Preload(func(q *dao.Query) []field.RelationField {
-		return []field.RelationField{q.Content.Attributes.RelationField}
-	})
+	return hydrateContentAttributes(contentAttributesHydrator{})
 }
 
 func ContentDefaultPreload() query.Option {
 	return query.Preload(func(query *dao.Query) []field.RelationField {
 		return []field.RelationField{
 			query.Content.MetadataSource.RelationField,
-			query.Content.Attributes.RelationField,
-			query.Content.Attributes.MetadataSource.RelationField,
 		}
 	})
 }
@@ -121,5 +117,6 @@ func ContentDefaultPreload() query.Option {
 func ContentDefaultHydrate() query.Option {
 	return query.Options(
 		HydrateContentCollections(),
+		hydrateContentAttributes(contentAttributesHydrator{metadataSource: true}),
 	)
 }

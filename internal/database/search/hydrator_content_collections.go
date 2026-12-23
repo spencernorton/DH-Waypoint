@@ -5,7 +5,6 @@ import (
 
 	"github.com/spencernorton/DH-Waypoint/internal/database/query"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
-	"gorm.io/gen"
 )
 
 func HydrateContentCollections() query.Option {
@@ -34,40 +33,15 @@ func (contentCollectionsHydrator) GetJoinSubs(
 	dbCtx query.DBContext,
 	ids []model.ContentRef,
 ) ([]model.ContentCollectionContent, error) {
-	refMap := contentMapFromRefs(ids...)
-	q := dbCtx.Query()
-
-	var conds []gen.Condition
-
-	for contentType, sourceMap := range refMap {
-		for source, idMap := range sourceMap {
-			thisIDs := make([]string, 0, len(idMap))
-			for id := range idMap {
-				thisIDs = append(thisIDs, id)
-			}
-
-			conds = append(conds, q.ContentCollectionContent.Where(
-				q.ContentCollectionContent.ContentType.Eq(contentType),
-				q.ContentCollectionContent.ContentSource.Eq(source),
-				q.ContentCollectionContent.ContentID.In(thisIDs...),
-			))
-		}
-	}
-
-	qCtx := q.ContentCollectionContent.WithContext(ctx).Preload(
-		q.ContentCollectionContent.Collection.RelationField,
-		q.ContentCollectionContent.Collection.MetadataSource.RelationField,
-	).UnderlyingDB()
-	for _, cond := range conds {
-		qCtx = qCtx.Or(cond)
-	}
+	q := dbCtx.Query().ContentCollectionContent
 
 	var results []model.ContentCollectionContent
-	if err := qCtx.Find(&results).Error; err != nil {
-		return nil, err
-	}
+	err := q.WithContext(ctx).
+		Where(contentRefsIn(ids, q.ContentType, q.ContentSource, q.ContentID)).
+		Preload(q.Collection.RelationField, q.Collection.MetadataSource.RelationField).
+		UnderlyingDB().Find(&results).Error
 
-	return results, nil
+	return results, err
 }
 
 func (contentCollectionsHydrator) JoinSubToRootIDAndSub(
