@@ -18,6 +18,7 @@ import (
 
 const PublicationReviewContract = "required-publication-review-v1"
 const PublicationAudioContract = "reviewed-english-main-audio-v1"
+const PublicationBookTextContract = "reviewed-english-book-text-v1"
 const PublicationReviewPolicy = "core-publication-policy-v1"
 const PayloadEvidenceContract = "piece-bound-media-format-v1"
 const PayloadEvidenceContractV2 = "piece-bound-media-format-v2"

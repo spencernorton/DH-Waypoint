@@ -37,17 +37,19 @@ type Result struct {
 func New(p Params) Result {
 	return Result{
 		Option: &builder{
-			schema:          p.Schema,
-			audioRequired:   p.Serving.RequireEnglishMainAudio,
-			memberAuthToken: strings.TrimSpace(p.Serving.MemberAuthToken),
+			schema:           p.Schema,
+			audioRequired:    p.Serving.RequireEnglishMainAudio,
+			bookTextRequired: p.Serving.RequireBookEnglishText,
+			memberAuthToken:  strings.TrimSpace(p.Serving.MemberAuthToken),
 		},
 	}
 }
 
 type builder struct {
-	audioRequired   bool
-	memberAuthToken string
-	schema          lazy.Lazy[graphql.ExecutableSchema]
+	audioRequired    bool
+	bookTextRequired bool
+	memberAuthToken  string
+	schema           lazy.Lazy[graphql.ExecutableSchema]
 }
 
 func (builder) Key() string {
@@ -65,6 +67,10 @@ func (b builder) Apply(e *gin.Engine) error {
 	e.POST("/graphql", httpserver.QueryBudget(30*time.Second), func(c *gin.Context) {
 		if b.audioRequired {
 			c.Header("X-Publication-Audio", serving.PublicationAudioContract)
+			c.Header("Cache-Control", "no-store")
+		}
+		if b.bookTextRequired {
+			c.Header("X-Publication-Book-Text", serving.PublicationBookTextContract)
 			c.Header("Cache-Control", "no-store")
 		}
 		if b.memberAuthToken != "" {

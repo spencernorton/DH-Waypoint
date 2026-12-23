@@ -1,6 +1,8 @@
 package search
 
 import (
+	"strings"
+
 	"github.com/spencernorton/DH-Waypoint/internal/database/query"
 	"github.com/spencernorton/DH-Waypoint/internal/maps"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
@@ -83,6 +85,37 @@ func contentAlternativeIdentifierCriteria(contentMap contentMap) query.Criteria 
 				ids := make([]string, 0, len(idMap))
 				for id := range idMap {
 					ids = append(ids, id)
+				}
+
+				if source == model.SourceISBN {
+					// Literal source = 'isbn' ensures content_attributes_isbn_lookup_idx
+					// (WHERE source = 'isbn') remains usable under generic pgx plans.
+					placeholders := make([]string, len(ids))
+					args := make([]interface{}, 0, len(ids)+1)
+					var sqlConds []string
+					if !contentType.IsNil() {
+						sqlConds = append(sqlConds, "content_attributes.content_type = ?")
+						args = append(args, contentType.String())
+					}
+					for i, id := range ids {
+						placeholders[i] = "?"
+						args = append(args, id)
+					}
+					sqlConds = append(sqlConds,
+						"content_attributes.content_type = content.type",
+						"content_attributes.content_source = content.source",
+						"content_attributes.content_id = content.id",
+						"content_attributes.source = 'isbn'",
+						"content_attributes.value IN ("+strings.Join(placeholders, ",")+")",
+					)
+					criteria = append(criteria, query.RawCriteria{
+						Query: "EXISTS (SELECT 1 FROM content_attributes WHERE " + strings.Join(sqlConds, " AND ") + ")",
+						Args:  args,
+						Joins: maps.NewInsertMap(
+							maps.MapEntry[string, struct{}]{Key: model.TableNameContent},
+						),
+					})
+					continue
 				}
 
 				conds = append(conds,

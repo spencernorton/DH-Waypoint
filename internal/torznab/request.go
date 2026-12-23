@@ -21,6 +21,7 @@ type SearchRequest struct {
 	Album    string
 	Author   string
 	Title    string
+	ISBN     model.NullString
 	Year     model.NullInt
 	Attrs    []string
 	Extended bool

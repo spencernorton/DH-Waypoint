@@ -145,6 +145,15 @@ func torrentContentResultItemToTorznabResultItem(item search.TorrentContentResul
 			AttrValue: strconv.Itoa(torznab.CategoryTVAnime.ID),
 		})
 	}
+	// Ebooks also state the Books/EBook subcategory (7020) alongside Books
+	// (7000) so Readarr, Librarr, Shelfarr, and LazyLibrarian filters match
+	// regardless of whether the client queries 7000 or 7020.
+	if item.ContentType.Valid && item.ContentType.ContentType == model.ContentTypeEbook {
+		attrs = append(attrs, torznab.SearchResultItemTorznabAttr{
+			AttrName:  torznab.AttrCategory,
+			AttrValue: strconv.Itoa(torznab.CategoryBooksEBook.ID),
+		})
+	}
 
 	attrs = append(attrs, torznab.SearchResultItemTorznabAttr{
 		AttrName:  torznab.AttrPublishDate,
@@ -319,6 +328,30 @@ func torrentContentResultItemToTorznabResultItem(item search.TorrentContentResul
 			AttrName:  torznab.AttrImdb,
 			AttrValue: imdbID[2:],
 		})
+	}
+
+	if item.ContentType.Valid && item.ContentType.ContentType == model.ContentTypeEbook {
+		if title := strings.TrimSpace(item.Content.Title); title != "" {
+			attrs = append(attrs, torznab.SearchResultItemTorznabAttr{
+				AttrName:  torznab.AttrBookTitle,
+				AttrValue: title,
+			})
+		}
+		for _, a := range item.Content.Attributes {
+			if a.Key == "author" && strings.TrimSpace(a.Value) != "" {
+				attrs = append(attrs, torznab.SearchResultItemTorznabAttr{
+					AttrName:  torznab.AttrAuthor,
+					AttrValue: strings.TrimSpace(a.Value),
+				})
+				break
+			}
+		}
+		if isbnVal, ok := item.Content.Identifier(model.SourceISBN); ok && strings.TrimSpace(isbnVal) != "" {
+			attrs = append(attrs, torznab.SearchResultItemTorznabAttr{
+				AttrName:  torznab.AttrISBN,
+				AttrValue: strings.TrimSpace(isbnVal),
+			})
+		}
 	}
 
 	return torznab.SearchResultItem{

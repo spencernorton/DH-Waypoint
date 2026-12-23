@@ -1,7 +1,9 @@
 package model
 
 import (
+	"net/url"
 	"strings"
+	"unicode"
 
 	"github.com/spencernorton/DH-Waypoint/internal/database/fts"
 )
@@ -77,9 +79,33 @@ func getExternalLinkURL(contentType ContentType, source, id string) NullString {
 		}
 	case "tvdb":
 		return NewNullString("https://www.thetvdb.com/dereferrer/series/" + id)
+	case SourceOpenLibrary:
+		clean := strings.TrimSpace(id)
+		clean = strings.TrimPrefix(clean, "/works/")
+		clean = strings.TrimPrefix(clean, "works/")
+		if safeExternalPathSegment(clean) {
+			return NewNullString("https://openlibrary.org/works/" + url.PathEscape(clean))
+		}
+	case SourceHardcover:
+		clean := strings.TrimSpace(id)
+		if safeExternalPathSegment(clean) {
+			return NewNullString("https://hardcover.app/books/" + url.PathEscape(clean))
+		}
 	}
 
 	return NullString{}
+}
+
+func safeExternalPathSegment(s string) bool {
+	if s == "" || s == "." || s == ".." || strings.Contains(s, "..") {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsSpace(r) || r == '/' || r == '\\' || r == '?' || r == '#' {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Content) UpdateTsv() {
@@ -101,8 +127,12 @@ func (c *Content) UpdateTsv() {
 	}
 
 	for _, a := range c.Attributes {
-		if a.Key == "id" {
+		if a.Key == "id" || a.Key == "isbn_13" || strings.HasPrefix(a.Key, "isbn_13:") || a.Key == "isbn_10" {
 			tsv.AddText(a.Value, fts.TsvectorWeightD)
+		}
+
+		if a.Key == "author" || a.Key == "series" {
+			tsv.AddText(a.Value, fts.TsvectorWeightB)
 		}
 
 		// Alternative / translated titles rank below the canonical titles

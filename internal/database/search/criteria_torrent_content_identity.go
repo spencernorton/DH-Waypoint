@@ -106,12 +106,17 @@ func TorrentContentIdentifiersCriteria(refs ...model.ContentRef) query.Criteria 
 // content_attributes. The first branch names its columns so the query can
 // also be materialised directly by the snapshot lookup below.
 func torrentContentIdentifierKeyQuery(refs []model.ContentRef) (string, []interface{}) {
-	var values, alternatives []string
-	var args, alternativeArgs []interface{}
+	var values, alternatives, isbnAlternatives []string
+	var args, alternativeArgs, isbnArgs []interface{}
 	for _, ref := range refs {
 		values = append(values, "(?, ?, ?)")
 		args = append(args, ref.Type.String(), ref.Source, ref.ID)
-		if ref.Source != model.SourceTmdb {
+		switch ref.Source {
+		case model.SourceTmdb:
+		case model.SourceISBN:
+			isbnAlternatives = append(isbnAlternatives, "(identifier.content_type = ? AND identifier.value = ?)")
+			isbnArgs = append(isbnArgs, ref.Type.String(), ref.ID)
+		default:
 			alternatives = append(alternatives, "(identifier.content_type = ? AND identifier.source = ? AND identifier.value = ?)")
 			alternativeArgs = append(alternativeArgs, ref.Type.String(), ref.Source, ref.ID)
 		}
@@ -122,6 +127,13 @@ func torrentContentIdentifierKeyQuery(refs []model.ContentRef) (string, []interf
 		sql += ` UNION ALL SELECT identifier.content_type, identifier.content_source, identifier.content_id
  FROM content_attributes identifier WHERE identifier.key = 'id' AND (` + strings.Join(alternatives, " OR ") + ")"
 		args = append(args, alternativeArgs...)
+	}
+	if len(isbnAlternatives) > 0 {
+		// Literal source = 'isbn' satisfies content_attributes_isbn_lookup_idx
+		// under both custom and generic pgx prepared plans.
+		sql += ` UNION ALL SELECT identifier.content_type, identifier.content_source, identifier.content_id
+ FROM content_attributes identifier WHERE identifier.source = 'isbn' AND (identifier.key = 'id' OR identifier.key = 'isbn_10' OR identifier.key LIKE 'isbn_13:%') AND (` + strings.Join(isbnAlternatives, " OR ") + ")"
+		args = append(args, isbnArgs...)
 	}
 	return sql, args
 }

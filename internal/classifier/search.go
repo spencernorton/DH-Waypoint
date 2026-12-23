@@ -100,7 +100,7 @@ func (l localSearch) ContentByID(ctx context.Context, ref model.ContentRef) (mod
 		l.hydration(),
 		query.Limit(1),
 	}
-	if ref.Source == "tmdb" {
+	if ref.Source == model.SourceTmdb || ref.Source == model.SourceOpenLibrary || ref.Source == model.SourceHardcover {
 		options = append(options, query.Where(
 			search.ContentCanonicalIdentifierCriteria(model.ContentRef{
 				Source: ref.Source,
