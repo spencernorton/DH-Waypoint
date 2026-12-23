@@ -20,17 +20,8 @@ func absInt(v int) int {
 // details endpoint 404s — treat as no match, not a hard error).
 func tmdbContentByID(ctx context.Context, client tmdb.Client, isTV bool, id int64) (model.Content, error) {
 	if isTV {
-		d, err := client.TvDetails(ctx, tmdb.TvDetailsRequest{
-			SeriesID:         id,
-			AppendToResponse: []string{"external_ids", "alternative_titles", "translations"},
-		})
-		if err != nil {
-			if errors.Is(err, tmdb.ErrNotFound) {
-				return model.Content{}, classification.ErrUnmatched
-			}
-			return model.Content{}, err
-		}
-		return tmdb.TvShowDetailsToTvShowModel(d)
+		content, _, err := tmdbSeriesByID(ctx, client, id)
+		return content, err
 	}
 	d, err := client.MovieDetails(ctx, tmdb.MovieDetailsRequest{
 		ID:               id,
@@ -43,4 +34,19 @@ func tmdbContentByID(ctx context.Context, client tmdb.Client, isTV bool, id int6
 		return model.Content{}, err
 	}
 	return tmdb.MovieDetailsToMovieModel(d)
+}
+
+func tmdbSeriesByID(ctx context.Context, client tmdb.Client, id int64) (model.Content, tmdb.TvDetailsResponse, error) {
+	d, err := client.TvDetails(ctx, tmdb.TvDetailsRequest{
+		SeriesID:         id,
+		AppendToResponse: []string{"external_ids", "alternative_titles", "translations"},
+	})
+	if errors.Is(err, tmdb.ErrNotFound) {
+		err = classification.ErrUnmatched
+	}
+	if err != nil {
+		return model.Content{}, d, err
+	}
+	content, err := tmdb.TvShowDetailsToTvShowModel(d)
+	return content, d, err
 }

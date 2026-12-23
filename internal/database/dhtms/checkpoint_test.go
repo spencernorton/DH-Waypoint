@@ -48,7 +48,7 @@ func TestSyncOnceVerifiedCheckpointRecoveryAndFailClosedGuards(t *testing.T) {
 	var healthLSN atomic.Uint64
 	var healthWALLSN atomic.Uint64
 	var leaseExpireCalls atomic.Int32
-	var lastExpireLSN atomic.Uint64
+	var expireLSN atomic.Uint64 // the first since the last reset
 	healthLSN.Store(25)
 	healthWALLSN.Store(25)
 
@@ -96,7 +96,7 @@ func TestSyncOnceVerifiedCheckpointRecoveryAndFailClosedGuards(t *testing.T) {
 			leaseCalls.Add(1)
 			if req.TTLMS == 0 {
 				leaseExpireCalls.Add(1)
-				lastExpireLSN.Store(req.PGLSN)
+				expireLSN.CompareAndSwap(0, req.PGLSN)
 				leaseActive.Store(false)
 			} else {
 				leaseActive.Store(true)
@@ -243,12 +243,13 @@ func TestSyncOnceVerifiedCheckpointRecoveryAndFailClosedGuards(t *testing.T) {
 	//     regressed health.PolicyWALLSN) MUST immediately expire the active lease using
 	//     health.PGLSN (never inflating it) AND trigger FullBuild fail-closed.
 	beforeExpires := leaseExpireCalls.Load()
+	expireLSN.Store(0)
 	healthWALLSN.Store(1)
 	healthLSN.Store(2)
 	require.NoError(t, s8.SyncOnce(ctx))
 	require.Greater(t, leaseExpireCalls.Load(), beforeExpires,
 		"detected WAL rollback must immediately expire the daemon's active lease before rebuilding")
-	require.Equal(t, uint64(2), lastExpireLSN.Load(),
+	require.Equal(t, uint64(2), expireLSN.Load(),
 		"rollback lease expiry must use health.PGLSN instead of inflating it")
 	require.Equal(t, buildsBeforeDelete+1, buildCalls.Load(),
 		"bootstrapped syncer must detect standalone dh-tmsd policy WAL rollback and rebuild")

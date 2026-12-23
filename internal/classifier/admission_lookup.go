@@ -3,9 +3,15 @@ package classifier
 import (
 	"context"
 	"errors"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode"
 
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/classification"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
+	"github.com/spencernorton/DH-Waypoint/internal/titlenorm"
 	"github.com/spencernorton/DH-Waypoint/internal/tmdb"
 )
 
@@ -46,9 +52,64 @@ func searchIncludeAdult(ctx context.Context) bool {
 	return v
 }
 
+// AmbiguousTitleError is an ErrUnmatched that a live lookup may settle. The best
+// local candidates were too close to call, or Likely won but its stored row, or a
+// namesake's, is outdated or lacks the season. LookupTMDBBySearch weighs the
+// candidates with its own hits, because TMDB search results carry no alternate
+// titles.
+type AmbiguousTitleError struct {
+	// Likely is the match to use when TMDB cannot be asked, or nil.
+	Likely     *model.Content
+	candidates []tmdbCandidate
+	// tied are the shows that TMDB's details could not tell apart.
+	tied []model.Content
+}
+
+func (*AmbiguousTitleError) Error() string { return "ambiguous title" }
+
+func (*AmbiguousTitleError) Unwrap() error { return classification.ErrUnmatched }
+
+// SettleByEpisode returns the one tied show whose named episode has a title that
+// the release name also gives ("Show S11E05 The Tsuranga Conundrum").
+func (e *AmbiguousTitleError) SettleByEpisode(ctx context.Context, client tmdb.Client, episodes model.Episodes, name string) (model.Content, error) {
+	season := latestSeason(episodes)
+	if len(episodes[season]) == 0 {
+		return model.Content{}, classification.ErrUnmatched
+	}
+	name = " " + titlenorm.NormalizeTitleForMatch(foldTitlePunct(name)) + " "
+	var found []model.Content
+	for _, c := range e.tied {
+		id, _ := strconv.ParseInt(c.ID, 10, 64)
+		s, err := client.TvSeason(ctx, tmdb.TvSeasonRequest{SeriesID: id, Season: season})
+		if err != nil && !errors.Is(err, tmdb.ErrNotFound) {
+			return model.Content{}, err
+		}
+		for _, ep := range s.Episodes {
+			title := titlenorm.NormalizeTitleForMatch(foldTitlePunct(ep.Name))
+			letters := strings.Map(func(r rune) rune {
+				if unicode.IsLetter(r) {
+					return r
+				}
+				return -1
+			}, title)
+			// "Pilot", "Part 2" and "Episode 5" prove nothing, nor does the show's own name.
+			if _, named := episodes[season][ep.EpisodeNumber]; named && len(letters) >= 8 &&
+				strings.Contains(name, " "+title+" ") && !strings.Contains(titlenorm.NormalizeTitleForMatch(foldTitlePunct(c.Title)), title) {
+				found = append(found, c)
+				break
+			}
+		}
+	}
+	if len(found) != 1 {
+		return model.Content{}, classification.ErrUnmatched
+	}
+	return found[0], nil
+}
+
 // LookupTMDBBySearch queries TMDB and ranks candidates using the same fuzzy,
 // anti-false-attach, English-language tie-break, episode-feasibility, and
-// no-year ambiguity-abstention rules as LocalSearch.
+// ambiguity-abstention rules as LocalSearch. local is the tie LocalSearch
+// reported for the same title, if any.
 func LookupTMDBBySearch(
 	ctx context.Context,
 	client tmdb.Client,
@@ -58,86 +119,209 @@ func LookupTMDBBySearch(
 	episodes model.Episodes,
 	preferEnglish bool,
 	abstainAmbiguousNoYear bool,
+	local *AmbiguousTitleError,
 ) (model.Content, error) {
 	tv := ct == model.ContentTypeTvShow
 	if client == nil || title == "" || (!tv && len(episodes) > 0) {
 		return model.Content{}, classification.ErrUnmatched
 	}
-	q := tmdbTitleQuery{title: title, year: year, fuzzy: true, includeAdult: searchIncludeAdult(ctx), preferEnglish: preferEnglish}
-	ranked, scores, err := q.search(ctx, client, tv)
+	q := tmdbTitleQuery{
+		title: title, year: year, season: latestSeason(episodes), dated: searchAirDatedFromContext(ctx), fuzzy: true,
+		includeAdult: searchIncludeAdult(ctx), preferEnglish: preferEnglish,
+		exactOnly: searchExactTitleFromContext(ctx), country: searchCountryFromContext(ctx),
+	}
+	if local != nil {
+		q.local = local.candidates
+	}
+	hits, err := q.hits(ctx, client, tv)
 	if err != nil {
 		return model.Content{}, err
 	}
-
-	checkTies := abstainAmbiguousNoYear && year.IsNil()
-	if tv && hasPositiveSeasonOrEpisode(episodes) {
-		return matchSeries(ctx, client, episodes, ranked, scores, checkTies)
+	ranked, scores, err := q.rank(hits)
+	if err != nil || !scores[0].stands(ct, title, q.exactOnly) {
+		if hits, err = withAliases(ctx, client, tv, hits); err != nil {
+			return model.Content{}, err
+		}
+		if ranked, scores, err = q.rank(hits); err != nil || scores[0].levDist > 0 {
+			return model.Content{}, classification.ErrUnmatched
+		}
 	}
-	if (!tv && scores[0].penalty > 1) || (checkTies && ambiguousTop(scores)) {
+
+	if tv {
+		return q.matchSeries(ctx, client, episodes, ranked, scores, abstainAmbiguousNoYear)
+	}
+	if !scores[0].stands(ct, title, q.exactOnly) || abstainAmbiguousNoYear && ambiguousTop(ct, scores, q.yearKnown()) {
 		return model.Content{}, classification.ErrUnmatched
 	}
-	content, err := tmdbContentByID(ctx, client, tv, ranked[0].id)
+	content, err := tmdbContentByID(ctx, client, false, ranked[0].id)
 	// A search result may lack a year or have an outdated release date.
-	if err == nil && !tv && yearProximityPenalty(int(year), int(content.ReleaseYear)) > 1 {
+	if err == nil && yearProximityPenalty(int(year), int(content.ReleaseYear)) > 1 {
 		return model.Content{}, classification.ErrUnmatched
 	}
 	return content, err
 }
 
-// Check the best feasible series and equally ranked rivals. Popularity
-// cannot establish which namesake owns a yearless episode.
-func matchSeries(ctx context.Context, client tmdb.Client, episodes model.Episodes, ranked []tmdbCandidate, scored []scoredMatchCandidate, checkTies bool) (model.Content, error) {
-	var best model.Content
-	bestIdx := -1
-	for i, candidate := range ranked {
-		if bestIdx >= 0 && (!checkTies || !sameAdmissionScore(scored[bestIdx], scored[i])) {
+// maxAliasProbes bounds the details fetched to learn why TMDB returned hits
+// whose own titles differ from the query.
+const maxAliasProbes = 3
+
+// withAliases adds alternate titles to the first hits whose year fits. TMDB
+// searches those titles but does not return them.
+func withAliases(ctx context.Context, client tmdb.Client, tv bool, hits []tmdbCandidate) ([]tmdbCandidate, error) {
+	probes := 0
+	for i, h := range hits {
+		if fits := h.penalty <= 1 || tv && h.penalty < incompatibleYearPenalty; !fits || len(h.titles) > h.tie.OwnTitles {
+			continue
+		}
+		if probes++; probes > maxAliasProbes {
 			break
 		}
-		if i == maxSeriesProbes {
-			return model.Content{}, classification.ErrUnmatched
-		}
-		det, derr := tmdbContentByID(ctx, client, true, candidate.id)
-		if errors.Is(derr, classification.ErrUnmatched) {
+		content, err := tmdbContentByID(ctx, client, tv, h.id)
+		if errors.Is(err, classification.ErrUnmatched) {
 			continue
 		}
-		if derr != nil {
-			return model.Content{}, derr
+		if err != nil {
+			return nil, err
 		}
-		if strict, _ := contentEpisodeFeasibility(det, episodes); !strict {
-			continue
+		for _, a := range content.Attributes {
+			if strings.HasPrefix(a.Key, model.AltTitleAttributePrefix) {
+				hits[i].titles = append(hits[i].titles, a.Value)
+			}
 		}
-		if bestIdx >= 0 {
-			return model.Content{}, classification.ErrUnmatched
-		}
-		best, bestIdx = det, i
 	}
-	if bestIdx < 0 {
+	return hits, nil
+}
+
+// maxTieProbes bounds the details fetched to tell apart shows of the same name.
+// Franchises such as "The Masked Singer" have one per country.
+const maxTieProbes = 8
+
+// matchSeries ranks shows of the same name by what their details tell: whether
+// they have the named season, were on air at the time and are listed on TVDB. It
+// then applies the same tie rule as the local search.
+func (q tmdbTitleQuery) matchSeries(ctx context.Context, client tmdb.Client, episodes model.Episodes, ranked []tmdbCandidate, scored []scoredMatchCandidate, checkTies bool) (model.Content, error) {
+	const tv = model.ContentTypeTvShow
+	var kept []scoredMatchCandidate
+	var deleted []model.Content
+	contents := make([]model.Content, len(ranked))
+	probes := 0
+	for i, candidate := range ranked {
+		c := scored[i]
+		c.idx = i
+		if !c.stands(tv, q.title, q.exactOnly) ||
+			len(kept) > 0 && (!checkTies || !tooClose(tv, kept[0], c, q.yearKnown())) {
+			continue
+		}
+		if probes++; probes > maxTieProbes {
+			return model.Content{}, classification.ErrUnmatched
+		}
+		content, details, err := tmdbSeriesByID(ctx, client, candidate.id)
+		if errors.Is(err, classification.ErrUnmatched) {
+			if candidate.stored == nil {
+				continue
+			}
+			// A guess needs the season, and a year that fits.
+			misfit := seasonMisfit(*candidate.stored, episodes)
+			if misfit == 0 && c.penalty < distantYearPenalty || !q.exactOnly && misfit < seasonsMissing {
+				deleted = append(deleted, *candidate.stored)
+			}
+			continue
+		}
+		if err != nil {
+			return model.Content{}, err
+		}
+		aired := q.airYear()
+		if c.penalty >= distantYearPenalty { // the year can only be when it aired
+			aired = int(q.year)
+		}
+		misfit := seasonMisfit(content, episodes)
+		// TMDB may not know a season or air date yet, and some entries are empty.
+		if !seasonsKnown(content) || !onAir(details, aired) {
+			misfit = seasonsMissing
+		}
+		// Only the show's own exact title outweighs a season it lacks, and not a
+		// distant year as well. A guessed title does so only with its country.
+		if misfit > 0 && q.exactOnly && q.country == "" ||
+			misfit >= seasonsMissing && (c.alias || c.levDist > 0 || c.penalty >= distantYearPenalty) {
+			continue
+		}
+		c.penalty += misfit
+		c.unlisted = details.ExternalIDs.TVDBID == 0
+		c.voteCount = details.VoteCount // stored votes can date from the premiere
+		contents[i], kept = content, append(kept, c)
+		sort.Slice(kept, func(i, j int) bool { return betterScoredCandidate(kept[i], kept[j]) })
+	}
+	if len(kept) == 0 {
+		// TMDB deletes sports events and other entries that releases, and the
+		// ids stored with them, still refer to.
+		if len(deleted) == 1 {
+			return deleted[0], nil
+		}
 		return model.Content{}, classification.ErrUnmatched
 	}
-	return best, nil
-}
-
-func ambiguousTop(scores []scoredMatchCandidate) bool {
-	if len(scores) <= 1 || !sameAdmissionScore(scores[0], scores[1]) {
-		return false
-	}
-	// Confidence-based disambiguation: an established title with overwhelming
-	// vote volume beats obscure unvoted namesakes ONLY when every equally
-	// ranked rival (not merely index 1, since popularity sorts ahead of votes)
-	// has negligible vote volume.
-	topVotes := scores[0].voteCount
-	var maxRivalVotes int64
-	for i := 1; i < len(scores) && sameAdmissionScore(scores[0], scores[i]); i++ {
-		if scores[i].voteCount > maxRivalVotes {
-			maxRivalVotes = scores[i].voteCount
+	if checkTies && ambiguousTop(tv, kept, q.yearKnown()) {
+		tie := &AmbiguousTitleError{}
+		for _, c := range kept {
+			tie.tied = append(tie.tied, contents[c.idx])
 		}
+		return model.Content{}, tie
 	}
-	if topVotes >= 100 && maxRivalVotes <= 10 && topVotes >= maxRivalVotes*10 {
-		return false
-	}
-	return true
+	return contents[kept[0].idx], nil
 }
 
-func sameAdmissionScore(a, b scoredMatchCandidate) bool {
-	return a.levDist == b.levDist && a.penalty == b.penalty && a.preferLang == b.preferLang
+// onAir reports whether a show ran in the given year. Zero means unknown. A
+// show without any air date is only planned, or its entry is a stub.
+func onAir(d tmdb.TvDetailsResponse, year int) bool {
+	first, last := yearFromDateString(d.FirstAirDate), yearFromDateString(d.LastAirDate)
+	return year == 0 || first+last > 0 && first <= year && (d.InProduction || last == 0 || last >= year)
+}
+
+// stands reports whether the title and year in a release name let a match stand.
+// The year may be any air date of a show, but then the show's own title must be
+// word for word, except for a leading "The". A guessed title (exactOnly) must be
+// exact, and if it is a single word, so must the year of a film.
+func (c scoredMatchCandidate) stands(ct model.ContentType, title string, exactOnly bool) bool {
+	tv := ct == model.ContentTypeTvShow
+	if exactOnly && (c.levDist > 0 || !tv && c.penalty > 0 && !strings.Contains(title, " ")) {
+		return false
+	}
+	return c.penalty <= 1 || tv && c.penalty < incompatibleYearPenalty && c.levDist == 0 && !c.alias && c.sameWords
+}
+
+// The lead a match needs over a namesake, in scoredMatchCandidate.score points.
+// Measured on 2,059 release names that carry their catalogue id and 2,993 shows
+// that have namesakes: a year that fits leaves only true ties, and without one a
+// smaller lead is often wrong.
+const (
+	leadWithYear   = 0.3
+	leadSeriesOnly = 1.0
+	leadFilmOnly   = 1.5
+)
+
+func tooClose(ct model.ContentType, top, rival scoredMatchCandidate, yearKnown bool) bool {
+	if rival.penalty >= incompatibleYearPenalty && top.penalty < incompatibleYearPenalty {
+		return false
+	}
+	// An established title beats namesakes hardly anyone has voted on.
+	if top.voteCount >= 100 && rival.voteCount <= 10 && top.penalty <= rival.penalty {
+		return false
+	}
+	if top.levDist > 0 || rival.levDist > 0 {
+		return top.levDist == rival.levDist && top.penalty == rival.penalty && top.preferLang == rival.preferLang
+	}
+	lead := leadFilmOnly
+	switch {
+	case yearKnown && top.penalty <= 1:
+		lead = leadWithYear
+	case ct == model.ContentTypeTvShow:
+		lead = leadSeriesOnly
+	}
+	return top.score()-rival.score() < lead
+}
+
+// ambiguousTop reports whether any rival is too close to the best match.
+func ambiguousTop(ct model.ContentType, scores []scoredMatchCandidate, yearKnown bool) bool {
+	return slices.ContainsFunc(scores[1:], func(rival scoredMatchCandidate) bool {
+		return tooClose(ct, scores[0], rival, yearKnown)
+	})
 }

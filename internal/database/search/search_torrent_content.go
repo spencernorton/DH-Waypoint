@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"database/sql"
+	"time"
 
 	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
 	"github.com/spencernorton/DH-Waypoint/internal/database/query"
@@ -69,8 +70,8 @@ func (s search) TorrentContent(ctx context.Context, options ...query.Option) (To
 func (s search) torrentContent(ctx context.Context, serial bool, options ...query.Option) (TorrentContentResult, error) {
 	underlyingDB := s.q.TorrentContent.WithContext(ctx).UnderlyingDB()
 	hasPayloadGate := s.adultPolicy.RequiresPayloadEvidence()
-	consumerFeed, _ := ctx.Value(torznabFeedKey{}).(bool)
-	pointReview := consumerFeed && s.adultPolicy.RequiresPublicationReview() && !hasPayloadGate
+	newestPage, _ := ctx.Value(newestPageKey{}).(bool)
+	pointReview := newestPage && s.adultPolicy.RequiresPublicationReview() && !hasPayloadGate
 	bm25Enabled := !hasPayloadGate &&
 		ResolveBM25Mode() != BM25ModeOff &&
 		HasParadeDBBM25(ctx, underlyingDB)
@@ -184,12 +185,21 @@ func TorrentContentDefaultHydrate() query.Option {
 	)
 }
 
-type torznabFeedKey struct{}
+type newestPageKey struct{}
 
-// WithTorznabFeed tells the searcher that a bounded Torznab page can walk
-// the publication order index and check its review by hash as it goes.
-func WithTorznabFeed(ctx context.Context) context.Context {
-	return context.WithValue(ctx, torznabFeedKey{}, true)
+// NewestTorrentContent answers a page in publication order. The planner cannot
+// tell how many torrents are approved and sorts them all for a deep page, so
+// this walks the publication index and checks each review by hash. Too few
+// approvals may never fill the page: the walk gets two seconds, then the
+// normal plan uses the rest of the request budget.
+func NewestTorrentContent(ctx context.Context, s TorrentContentSearch, options ...query.Option) (TorrentContentResult, error) {
+	walkCtx, cancel := context.WithTimeout(context.WithValue(ctx, newestPageKey{}, true), 2*time.Second)
+	defer cancel()
+	result, err := s.TorrentContent(walkCtx, options...)
+	if err != nil && walkCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+		return s.TorrentContent(ctx, options...)
+	}
+	return result, err
 }
 
 // TorrentContentTorznabOption is the lean default option for Torznab searches,

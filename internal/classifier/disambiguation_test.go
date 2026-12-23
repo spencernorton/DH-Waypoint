@@ -97,7 +97,7 @@ func TestTVShowDisambiguation_LocalFallthroughAndTMDBSeasonFeasibility(t *testin
 		Popularity:  model.NewNullFloat32(25.0),
 	}
 	shortHomonym, err := tmdb.TvShowDetailsToTvShowModel(
-		tvDetailsFixture(231001, "Drifter", "2023-03-01", 1, map[int]int{1: 6}, 120.0, 40),
+		tvDetailsFixture(231001, "Drifter", "2023-03-01", 1, map[int]int{1: 6}, 120.0, 4000),
 	)
 	require.NoError(t, err)
 
@@ -114,15 +114,15 @@ func TestTVShowDisambiguation_LocalFallthroughAndTMDBSeasonFeasibility(t *testin
 		return ok
 	})
 
-	// Even if TMDB returns the 1-season 2023 homonym FIRST with higher transient
-	// popularity, requesting S11E01 must probe TvDetails, reject the 1-season
+	// Even if TMDB returns the 1-season 2023 homonym FIRST with more votes and
+	// higher transient popularity, requesting S11E01 must probe TvDetails, reject the 1-season
 	// homonym, and attach the 11-season 2015 flagship series (ID 63001).
 	tmdbClient.On("SearchTv", anyCtx, tmdb.SearchTvRequest{
 		Query:        "Drifter",
 		IncludeAdult: true,
 	}).Return(tmdb.SearchTvResponse{
 		Results: []tmdb.SearchTvResult{
-			{ID: 231001, Name: "Drifter", OriginalName: "Drifter", FirstAirDate: "2023-03-01", Popularity: 120.0, VoteCount: 40},
+			{ID: 231001, Name: "Drifter", OriginalName: "Drifter", FirstAirDate: "2023-03-01", Popularity: 120.0, VoteCount: 4000},
 			{ID: 63001, Name: "Drifter", OriginalName: "Drifter", FirstAirDate: "2015-06-18", Popularity: 85.0, VoteCount: 510},
 		},
 	}, nil).Once()
@@ -130,7 +130,7 @@ func TestTVShowDisambiguation_LocalFallthroughAndTMDBSeasonFeasibility(t *testin
 	tmdbClient.On("TvDetails", anyCtx, tmdb.TvDetailsRequest{
 		SeriesID:         231001,
 		AppendToResponse: []string{"external_ids", "alternative_titles", "translations"},
-	}).Return(tvDetailsFixture(231001, "Drifter", "2023-03-01", 1, map[int]int{1: 6}, 120.0, 40), nil).Once()
+	}).Return(tvDetailsFixture(231001, "Drifter", "2023-03-01", 1, map[int]int{1: 6}, 120.0, 4000), nil).Once()
 
 	tmdbClient.On("TvDetails", anyCtx, tmdb.TvDetailsRequest{
 		SeriesID:         63001,
@@ -164,6 +164,59 @@ func TestTVShowDisambiguation_LocalFallthroughAndTMDBSeasonFeasibility(t *testin
 	assert.Equal(t, strconv.Itoa(63001), res.Content.ID)
 	assert.Equal(t, model.Year(2015), res.Content.ReleaseYear)
 	assert.Equal(t, model.Episodes{11: {1: {}}}, res.Episodes)
+}
+
+// A stored show stands on its own only if its data, and that of every namesake,
+// is current. Otherwise TMDB is asked, with the stored one as the fallback.
+func TestAdmissionLocalShowNeedsCurrentData(t *testing.T) {
+	show := func(id, seasons string, votes uint) search.ContentResultItem {
+		c := model.Content{
+			Type: model.ContentTypeTvShow, Source: model.SourceTmdb, ID: id, Title: "Synthetic Orbit",
+			ReleaseYear: 2015, VoteCount: model.NewNullUint(votes),
+		}
+		if seasons != "" {
+			c.Attributes = []model.ContentAttribute{{Source: model.SourceTmdb, Key: tmdb.AttrKeyNumberOfSeasons, Value: seasons}}
+		}
+		return search.ContentResultItem{Content: c}
+	}
+	for name, tc := range map[string]struct {
+		items       []search.ContentResultItem
+		want, tried string
+	}{
+		"current":                          {[]search.ContentResultItem{show("1", "3", 900)}, "1", ""},
+		"current, little-known namesake":   {[]search.ContentResultItem{show("1", "3", 900), show("2", "3", 2)}, "1", ""},
+		"no season count":                  {[]search.ContentResultItem{show("1", "", 900)}, "", "1"},
+		"outdated namesake":                {[]search.ContentResultItem{show("1", "3", 900), show("2", "", 0)}, "", "1"},
+		"one season short":                 {[]search.ContentResultItem{show("1", "1", 900)}, "", "1"},
+		"several seasons short":            {[]search.ContentResultItem{show("1", "1", 900)}, "", ""},
+		"namesakes that are equally known": {[]search.ContentResultItem{show("1", "3", 900), show("2", "3", 800)}, "", ""},
+		"season of another year":           {[]search.ContentResultItem{show("1", "3", 900)}, "", "1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			season, year := 2, model.Year(0)
+			switch name {
+			case "several seasons short":
+				season = 5
+			case "season of another year":
+				year = 2024
+			}
+			ctx := WithSearchAbstainAmbiguousNoYear(WithSearchEpisodes(t.Context(), model.Episodes{}.AddSeason(season)), true)
+			got, err := NewLocalSearch(stubContentBackend{items: tc.items}, Config{}).ContentBySearch(ctx, model.ContentTypeTvShow, "Synthetic Orbit", year)
+			require.Equal(t, tc.want, got.ID)
+			if tc.want != "" {
+				require.NoError(t, err)
+				return
+			}
+			var tie *AmbiguousTitleError
+			require.ErrorAs(t, err, &tie)
+			require.Len(t, tie.candidates, len(tc.items))
+			if tc.tried == "" {
+				require.Nil(t, tie.Likely)
+			} else {
+				require.Equal(t, tc.tried, tie.Likely.ID)
+			}
+		})
+	}
 }
 
 func TestSeasonPackBackstop_PreservesConfirmedCompactSeasonPacks(t *testing.T) {
@@ -235,4 +288,17 @@ func TestSeasonPackBackstop_PreservesConfirmedCompactSeasonPacks(t *testing.T) {
 	)
 	require.NoError(t, err)
 	assert.Equal(t, model.Episodes{2: {}}, enriched.Episodes)
+}
+
+// Without the tie rule of admission, votes only decide between equal years.
+func TestClassicLocalSearchPutsYearBeforeVotes(t *testing.T) {
+	film := func(id string, year model.Year, votes uint) search.ContentResultItem {
+		return search.ContentResultItem{Content: model.Content{
+			Type: model.ContentTypeMovie, Source: model.SourceTmdb, ID: id, Title: "Synthetic Orbit", ReleaseYear: year, VoteCount: model.NewNullUint(votes),
+		}}
+	}
+	items := []search.ContentResultItem{film("1", 2015, 90_000), film("2", 2016, 3), film("3", 2016, 40)}
+	got, err := NewLocalSearch(stubContentBackend{items: items}, Config{}).ContentBySearch(t.Context(), model.ContentTypeMovie, "Synthetic Orbit", 2016)
+	require.NoError(t, err)
+	require.Equal(t, "3", got.ID)
 }

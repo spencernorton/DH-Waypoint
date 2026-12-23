@@ -1,6 +1,7 @@
 package dhtms
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -142,6 +144,7 @@ type fakeSyncDB struct {
 	outbox            []fakeOutboxEntry
 	kv                map[string]string
 	revokeCheckErr    error
+	countsQueries     int
 	checkpointExecErr error
 }
 
@@ -205,6 +208,25 @@ func (db *fakeSyncDB) Query(ctx context.Context, sql string, args ...any) (pgx.R
 		}
 		return &fakeRows{rows: rows}, nil
 
+	case strings.Contains(sql, "SELECT seq, info_hash FROM dhtms_outbox"):
+		var rows [][]any
+		for _, o := range db.outbox {
+			if slices.Contains([]string{"delete", "policy", "meta"}, o.Op) && !slices.Contains(args[0].([]int64), o.Seq) {
+				rows = append(rows, []any{o.Seq, o.InfoHash})
+			}
+		}
+		return &fakeRows{rows: rows}, db.revokeCheckErr
+
+	case strings.Contains(sql, "k.info_hash IS NOT NULL"):
+		db.countsQueries++
+		var rows [][]any
+		for _, t := range db.torrents {
+			if slices.ContainsFunc(args[0].([][]byte), func(h []byte) bool { return bytes.Equal(h, t.InfoHash) }) {
+				rows = append(rows, []any{t.InfoHash, t.Seeders, t.Leechers, t.SeedersAuthoritative, t.TrackerCheckedAt})
+			}
+		}
+		return &fakeRows{rows: rows}, nil
+
 	case strings.Contains(sql, "SELECT seq,op,info_hash FROM dhtms_outbox"):
 		var maxSeq int64
 		hasCap := len(args) >= 2
@@ -216,7 +238,9 @@ func (db *fakeSyncDB) Query(ctx context.Context, sql string, args ...any) (pgx.R
 			if hasCap && o.Seq > maxSeq {
 				continue
 			}
-			rows = append(rows, []any{o.Seq, o.Op, o.InfoHash})
+			if len(rows) < args[0].(int) {
+				rows = append(rows, []any{o.Seq, o.Op, o.InfoHash})
+			}
 		}
 		return &fakeRows{rows: rows}, nil
 
@@ -300,18 +324,6 @@ func (db *fakeSyncDB) QueryRow(_ context.Context, sql string, args ...any) pgx.R
 
 	case strings.Contains(sql, "FROM processor_payload_reviews"):
 		return fakeRow{vals: []any{int64(len(db.torrents))}}
-
-	case strings.Contains(sql, "op IN ('delete', 'policy')"):
-		if db.revokeCheckErr != nil {
-			return fakeRow{err: db.revokeCheckErr}
-		}
-		cutoff := args[0].(int64)
-		for _, o := range db.outbox {
-			if o.Seq > cutoff && (o.Op == "delete" || o.Op == "policy") {
-				return fakeRow{vals: []any{true}}
-			}
-		}
-		return fakeRow{vals: []any{false}}
 
 	case strings.Contains(sql, "SELECT COALESCE(max(seq),0) FROM dhtms_outbox"):
 		var maxSeq int64
@@ -605,7 +617,7 @@ func TestSyncerRoutineFullBuildZeroDowntimeAndLeaseRenewal(t *testing.T) {
 		"genuine processor_registry change must fence reads via AwaitPolicyBuild")
 }
 
-func TestSyncerRoutineFullBuildKeepaliveFailsClosedOnMidBuildRevocationAndGenMismatch(t *testing.T) {
+func TestSyncerRoutineFullBuildAppliesMidBuildRevocationsToTheServingGeneration(t *testing.T) {
 	db := newFakeSyncDB()
 	now := time.Now().UTC().Unix()
 	ihHex := strings.Repeat("cd", 20)
@@ -619,6 +631,7 @@ func TestSyncerRoutineFullBuildKeepaliveFailsClosedOnMidBuildRevocationAndGenMis
 			CreatedAt:   now,
 			ContentType: "movie",
 			PublishedAt: now,
+			Seeders:     12,
 			BaseOK:      true,
 			PubOK:       true,
 		},
@@ -627,23 +640,28 @@ func TestSyncerRoutineFullBuildKeepaliveFailsClosedOnMidBuildRevocationAndGenMis
 	var (
 		mu              sync.Mutex
 		genID           uint64
-		pgLSN           uint64
+		pgLSN, fence    uint64
 		leaseDeadline   time.Time
 		buildCount      atomic.Int32
 		buildInFlight   atomic.Bool
-		renewAfterExp   atomic.Int32
-		expireDuring    atomic.Int32
-		policyBatchOps  atomic.Int32
+		failPolicy      atomic.Bool
+		failHealth      atomic.Bool
+		swarmSeeders    atomic.Uint32
+		leaseEvents     []string // "gen:op" in the order the daemon saw them
 		slowSecondBuild atomic.Bool
 		buildEnteredCh  = make(chan struct{}, 4)
-		expiredLeaseCh  = make(chan struct{}, 4)
 		releaseBuildCh  = make(chan struct{})
 	)
 
+	hidden, hiddenHex := bytes.Repeat([]byte{0xef}, 20), strings.Repeat("ef", 20) // only generation 3 has it
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/v1/health":
+			if failHealth.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
 			mu.Lock()
 			g, l, active := genID, pgLSN, time.Now().Before(leaseDeadline)
 			mu.Unlock()
@@ -658,6 +676,14 @@ func TestSyncerRoutineFullBuildKeepaliveFailsClosedOnMidBuildRevocationAndGenMis
 		case "/v1/generation/build":
 			_, _ = io.Copy(io.Discard, r.Body)
 			n := buildCount.Add(1)
+			if n == 3 {
+				db.mu.Lock()
+				for i := range outboxBatchLimit {
+					db.outbox = append(db.outbox, fakeOutboxEntry{Seq: int64(1000 + i), Op: "swarm", InfoHash: ihBytes})
+				}
+				db.outbox = append(db.outbox, fakeOutboxEntry{Seq: 9000, Op: "policy", InfoHash: hidden})
+				db.mu.Unlock()
+			}
 			if n == 2 && slowSecondBuild.Load() {
 				buildInFlight.Store(true)
 				select {
@@ -683,23 +709,21 @@ func TestSyncerRoutineFullBuildKeepaliveFailsClosedOnMidBuildRevocationAndGenMis
 			var req PolicyLeaseRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			mu.Lock()
+			if req.TTLMS != 0 && req.PGLSN < fence {
+				mu.Unlock()
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			if req.PGLSN > pgLSN {
 				pgLSN = req.PGLSN
 			}
 			if req.TTLMS == 0 {
+				fence = pgLSN + 1 // an expired lease reopens only at a later LSN
 				leaseDeadline = time.Time{}
-				if buildInFlight.Load() {
-					expireDuring.Add(1)
-					select {
-					case expiredLeaseCh <- struct{}{}:
-					default:
-					}
-				}
+				leaseEvents = append(leaseEvents, fmt.Sprintf("%d:expire", genID))
 			} else {
-				if buildInFlight.Load() && expireDuring.Load() > 0 {
-					renewAfterExp.Add(1)
-				}
 				leaseDeadline = time.Now().Add(time.Duration(req.TTLMS) * time.Millisecond)
+				leaseEvents = append(leaseEvents, fmt.Sprintf("%d:renew", genID))
 			}
 			l := pgLSN
 			until := uint64(0)
@@ -716,8 +740,11 @@ func TestSyncerRoutineFullBuildKeepaliveFailsClosedOnMidBuildRevocationAndGenMis
 			var req SyncResolveRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			docs := make(map[string]*uint32, len(req.InfoHashes))
+			mu.Lock()
+			third := genID == 3
+			mu.Unlock()
 			for _, h := range req.InfoHashes {
-				if h == ihHex {
+				if h == ihHex || h == hiddenHex && third {
 					id := uint32(0)
 					docs[h] = &id
 				} else {
@@ -725,11 +752,22 @@ func TestSyncerRoutineFullBuildKeepaliveFailsClosedOnMidBuildRevocationAndGenMis
 				}
 			}
 			_ = json.NewEncoder(w).Encode(SyncResolveResponse{Docs: docs})
+		case "/v1/swarm/update":
+			var req SwarmUpdateRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			swarmSeeders.Store(*req.Updates[0].Seeders)
+			_ = json.NewEncoder(w).Encode(SwarmUpdateResponse{OK: true})
 		case "/v1/policy/batch":
 			var req PolicyBatchRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			policyBatchOps.Add(int32(len(req.Ops)))
+			if failPolicy.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
 			mu.Lock()
+			for _, op := range req.Ops {
+				leaseEvents = append(leaseEvents, fmt.Sprintf("%d:%s", genID, op.Op))
+			}
 			l := pgLSN
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(PolicyBatchResponse{OK: true, PGLSN: l})
@@ -759,59 +797,86 @@ func TestSyncerRoutineFullBuildKeepaliveFailsClosedOnMidBuildRevocationAndGenMis
 	require.NoError(t, err)
 	require.Equal(t, int32(1), buildCount.Load())
 
-	// 2. Start a slow routine FullBuild via SyncOnce, then inject a mid-build
-	//    policy revocation into dhtms_outbox. Keepalive MUST stop renewing and
-	//    expire the live lease (TTLMS: 0) immediately, AND SyncOnce must drain
-	//    the revocation immediately after the build swaps!
+	// 2. A revocation lands while a slow routine build is running. The serving
+	// generation must hide the torrent before its lease is renewed again, a
+	// failure to do so must close reads, and the new generation (built from the
+	// older snapshot) must stay closed until it has the revocation too.
+	since := func(n int) []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(leaseEvents[n:])
+	}
 	slowSecondBuild.Store(true)
+	failPolicy.Store(true)
 	syncer.mu.Lock()
 	syncer.pendingRebuild = true
 	syncer.firstNewHashAt = time.Now().Add(-time.Second)
 	syncer.mu.Unlock()
-
 	syncDone := make(chan error, 1)
 	go func() {
 		syncDone <- syncer.SyncOnce(context.Background())
 	}()
-
 	<-buildEnteredCh
 
-	// Inject a policy revocation while the routine build is in flight.
 	db.mu.Lock()
 	db.torrents[0].BaseOK = false
-	db.outbox = append(db.outbox, fakeOutboxEntry{
-		Seq:      99,
-		Op:       "policy",
-		InfoHash: ihBytes,
-	})
+	db.outbox = append(db.outbox, fakeOutboxEntry{Seq: 99, Op: "policy", InfoHash: ihBytes})
+	db.mu.Unlock()
+	mark := len(since(0))
+	require.Eventually(t, func() bool { return slices.Contains(since(mark), "1:expire") }, 2*time.Second, 5*time.Millisecond,
+		"an unapplied revocation must close reads")
+	mark += slices.Index(since(mark), "1:expire")
+	time.Sleep(150 * time.Millisecond)
+	require.NotContains(t, since(mark), "1:renew", "reads must stay closed while the revocation cannot be applied")
+
+	failPolicy.Store(false)
+	mark = len(since(0))
+	require.Eventually(t, func() bool { return slices.Contains(since(mark), "1:renew") }, 2*time.Second, 5*time.Millisecond,
+		"reads must reopen during the build once the revocation is applied")
+	events := since(mark)
+	require.Less(t, slices.Index(events, "1:revoke"), slices.Index(events, "1:renew"))
+	require.GreaterOrEqual(t, slices.Index(events, "1:revoke"), 0)
+	require.Equal(t, int32(1), buildCount.Load()-1, "the build is still running")
+	failHealth.Store(true)
+	mark = len(since(0))
+	require.Eventually(t, func() bool { return slices.Contains(since(mark), "1:expire") }, 2*time.Second, 5*time.Millisecond)
+	failHealth.Store(false)
+	mark = len(since(0))
+	require.Eventually(t, func() bool { return slices.Contains(since(mark), "1:renew") }, 2*time.Second, 5*time.Millisecond,
+		"one failed check must not close reads for the rest of the build")
+	db.mu.Lock()
+	require.Len(t, db.outbox, 1, "the new generation still needs the change")
 	db.mu.Unlock()
 
-	select {
-	case <-expiredLeaseCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("keepalive failed to expire lease (TTLMS: 0) after mid-build revocation arrived")
-	}
-
-	// Wait a couple ticks to prove keepalive stopped renewing after expiration.
-	time.Sleep(150 * time.Millisecond)
-	require.Zero(t, renewAfterExp.Load(), "keepalive must NOT renew lease after mid-build revocation")
-
+	mark = len(since(0))
 	close(releaseBuildCh)
 	require.NoError(t, <-syncDone)
 	require.Equal(t, int32(2), buildCount.Load())
-	require.GreaterOrEqual(t, policyBatchOps.Load(), int32(1),
-		"post-swap incremental drain must immediately apply mid-build revocation")
+	events = slices.DeleteFunc(since(mark), func(e string) bool { return strings.HasPrefix(e, "1:") })
+	require.Equal(t, []string{"2:expire", "2:revoke", "2:renew"}, events)
 	db.mu.Lock()
 	remainingOutbox := len(db.outbox)
 	db.mu.Unlock()
-	require.Zero(t, remainingOutbox, "mid-build revocation outbox row must be drained and pruned right after swap")
+	require.Zero(t, remainingOutbox, "the change is pruned once the new generation has it")
+
+	// The serving generation does not have this torrent, so it cannot hide it,
+	// and the change waits behind a full batch of others. The new generation
+	// must apply it before anyone can search there.
+	syncer.mu.Lock()
+	syncer.pendingRebuild, syncer.firstNewHashAt = true, time.Now().Add(-time.Second)
+	syncer.mu.Unlock()
+	mark = len(since(0))
+	require.NoError(t, syncer.SyncOnce(context.Background()))
+	require.Equal(t, int32(3), buildCount.Load())
+	events = slices.DeleteFunc(since(mark), func(e string) bool { return !strings.HasPrefix(e, "3:") })
+	require.Equal(t, []string{"3:expire", "3:revoke", "3:renew"}, events)
 
 	// 3. SF3: Generation mismatch triggers FullBuild even when RequiresEnglishMainAudio is false.
 	mu.Lock()
 	genID = 777
 	mu.Unlock()
 	require.NoError(t, syncer.SyncOnce(context.Background()))
-	require.Equal(t, int32(3), buildCount.Load(), "generation mismatch must trigger FullBuild regardless of RequireEnglishMainAudio")
+	require.Equal(t, int32(4), buildCount.Load(), "generation mismatch must trigger FullBuild regardless of RequireEnglishMainAudio")
 
 	// 4. op='catalog_delete' schedules pendingRebuild cleanly.
 	syncer.cfg.RebuildDebounce = time.Hour
@@ -820,6 +885,15 @@ func TestSyncerRoutineFullBuildKeepaliveFailsClosedOnMidBuildRevocationAndGenMis
 	db.mu.Unlock()
 	require.NoError(t, syncer.SyncOnce(context.Background()))
 	require.True(t, syncer.pendingRebuild, "op='catalog_delete' must schedule pendingRebuild")
+
+	// 5. A refresh that only changed counts never loads the full export.
+	db.mu.Lock()
+	db.outbox = []fakeOutboxEntry{{Seq: 101, Op: "swarm", InfoHash: ihBytes}}
+	db.countsQueries = 0
+	db.mu.Unlock()
+	require.NoError(t, syncer.SyncOnce(context.Background()))
+	require.Equal(t, 1, db.countsQueries)
+	require.Equal(t, uint32(12), swarmSeeders.Load())
 }
 
 func TestSyncerIncrementalCatalogOverlayZeroFullBuild(t *testing.T) {
@@ -1148,6 +1222,13 @@ func TestBuildTorrentExportSQLAndDocHitHydration(t *testing.T) {
 	require.Contains(t, sqlText, "(tts_tracker.info_hash IS NOT NULL) AS seeders_authoritative")
 	require.Contains(t, sqlText, "tracker_checked_at")
 
+	gated, err := serving.NewPolicy(serving.Config{
+		RequiredProcessor: "reviewer", RequiredProcessorArtifactDigest: strings.Repeat("a", 64),
+	}, []string{"siterip"}, []string{"mkv"})
+	require.NoError(t, err)
+	gatedSQL, _ := newSyncerWithDB(nil, nil, gated, Config{}, NewMetrics(), nil).buildTorrentExportSQL(false, false)
+	require.Contains(t, gatedSQL, "ORDER BY torrents.info_hash) gate", "a gated build must read the joined tables in storage order")
+
 	zero := uint32(0)
 	leechers := uint32(3)
 	pubEpoch := uint32(1_760_000_000)
@@ -1300,6 +1381,7 @@ func TestSyncerRealDaemonCatalogOverlayAndHydration(t *testing.T) {
 	require.NoError(t, err)
 	gen1 := buildResp.GenerationID
 	require.GreaterOrEqual(t, gen1, uint64(1))
+	require.NoError(t, syncer.SyncOnce(ctx))
 
 	lu1, err := cli.Lookup(ctx, LookupRequest{
 		ContentType:   ContentTypeToCode("movie"),

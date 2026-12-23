@@ -5,6 +5,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/spencernorton/DH-Waypoint/internal/model"
 	"github.com/spencernorton/DH-Waypoint/internal/titlenorm"
 )
 
@@ -116,25 +117,55 @@ func firstToken(s string) string {
 	return s[:idx]
 }
 
+// Year penalties. A film is refused above 1. A show only loses to a namesake
+// whose year fits, because the year in its name may be any air date.
+const (
+	unknownYearPenalty      = 2
+	distantYearPenalty      = 3
+	incompatibleYearPenalty = 100
+)
+
 // yearProximityPenalty returns a score penalty for a candidate whose release
 // year differs from the query year. Exact match = 0, +-1 year = 1, anything
-// else = a large constant (100) that makes exact-year matches strongly preferred
-// when comparing two otherwise equal candidates. A zero queryYear or
-// candidateYear means no penalty (year unknown -- treat as equal).
+// else = incompatibleYearPenalty, so compatible years win. A zero queryYear
+// means no penalty.
 func yearProximityPenalty(queryYear, candidateYear int) int {
-	if queryYear == 0 || candidateYear == 0 {
+	if queryYear == 0 {
 		return 0
 	}
-	diff := queryYear - candidateYear
-	if diff < 0 {
-		diff = -diff
+	if candidateYear == 0 {
+		return unknownYearPenalty
 	}
-	switch diff {
-	case 0:
+	if diff := absInt(queryYear - candidateYear); diff <= 1 {
+		return diff
+	}
+	return incompatibleYearPenalty
+}
+
+// seriesYearPenalty scores a show against the year in a release name. That is
+// nearly always the premiere year, sometimes the year the named season aired,
+// about one season a year after it. A show cannot have aired before it
+// premiered. In a dated episode ("Show 2026.03.02") the year says nothing else.
+func seriesYearPenalty(queryYear, premiereYear, season int, dated bool) int {
+	switch {
+	case queryYear == 0:
 		return 0
-	case 1:
+	case premiereYear > queryYear+1 || dated && premiereYear > queryYear:
+		return incompatibleYearPenalty
+	case premiereYear == 0:
+		return distantYearPenalty
+	case dated || premiereYear == queryYear:
+		return 0
+	case absInt(queryYear-premiereYear) <= 1 || absInt(queryYear-(premiereYear+max(season, 1)-1)) <= 1:
 		return 1
-	default:
-		return 100
 	}
+	return distantYearPenalty
+}
+
+func latestSeason(episodes model.Episodes) int {
+	latest := 0
+	for season := range episodes {
+		latest = max(latest, season)
+	}
+	return latest
 }

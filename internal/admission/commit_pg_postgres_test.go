@@ -302,6 +302,20 @@ func TestPGCommitterDirectAudioGUCAndRollbackPostgres(t *testing.T) {
 		require.NoError(t, gdb.Raw(`SELECT release_date IS NULL FROM torrent_contents WHERE info_hash = ?`,
 			meta.Identities.Canonical().Bytes()).Scan(&undated).Error)
 		require.True(t, undated)
+
+		// A repeat fetch refreshes what later matches are decided on.
+		for _, seasons := range []string{"2", "3"} {
+			mapped.Content.VoteCount = model.NewNullUint(40)
+			mapped.Content.Attributes = []model.ContentAttribute{{Source: "tmdb", Key: "number_of_seasons", Value: seasons}}
+			result.JobID = strings.Repeat("a", 63) + seasons
+			commitTV()
+		}
+		var votes int
+		var seasons string
+		require.NoError(t, gdb.Raw(`SELECT vote_count, value FROM content JOIN content_attributes
+			ON content_type = type AND content_id = id AND key = 'number_of_seasons' WHERE id = '740'`).Row().Scan(&votes, &seasons))
+		require.Equal(t, 40, votes)
+		require.Equal(t, "3", seasons)
 	})
 
 	// 2. Rejected audio (TRUEFRENCH conflict): entire tx rolls back -> ZERO rows in torrents!

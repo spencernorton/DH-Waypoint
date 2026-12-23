@@ -109,6 +109,13 @@ func (c client) TvDetails(ctx context.Context, request TvDetailsRequest) (TvDeta
 	return response, err
 }
 
+func (c client) TvSeason(ctx context.Context, request TvSeasonRequest) (TvSeasonResponse, error) {
+	var response TvSeasonResponse
+	_, err := c.requester.Request(ctx, fmt.Sprintf("/tv/%d/season/%d", request.SeriesID, request.Season), nil, &response)
+
+	return response, err
+}
+
 func (c client) FindByID(ctx context.Context, request FindByIDRequest) (FindByIDResponse, error) {
 	queryParams := map[string]string{
 		"external_source": request.ExternalSource,

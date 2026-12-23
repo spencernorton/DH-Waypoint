@@ -100,6 +100,10 @@ type Store struct {
 	payloadCursors             payloadCursorMap
 	payloadDrainBackoff        time.Duration // defaultPayloadDrainBackoff outside tests
 	scanHold                   time.Duration // scanHoldBound outside tests
+	// The plan whose catch-up lap began at the start of the catalogue, and when
+	// the next lap may start. Only Scan uses them.
+	lap     string
+	lapRest time.Time
 }
 
 func NewStore(c Config, p lazy.Lazy[*pgxpool.Pool], policy string) (*Store, error) {

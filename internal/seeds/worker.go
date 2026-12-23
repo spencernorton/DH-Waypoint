@@ -100,7 +100,7 @@ func (w *seedsWorker) immediateLoop(ctx context.Context) {
 	if maxBatch <= 0 || maxBatch > 70 {
 		maxBatch = 70
 	}
-	timeout := max(30*time.Second, 2*w.cfg.ScrapeTimeout)
+	timeout := 15*time.Second + (chunkScrapeRetries+1)*w.cfg.ScrapeTimeout
 	batch := make([][]byte, 0, maxBatch)
 	seen := make(map[[20]byte]struct{}, maxBatch)
 	timer := time.NewTimer(immediateBatchLinger)
@@ -207,6 +207,7 @@ func (w *seedsWorker) runCycle(ctx context.Context) {
 	w.logger.Infow("seeds cycle complete",
 		"mode", writeMode(w.cfg.EnableWrite),
 		"selected", st.Selected,
+		"skipped", st.Skipped,
 		"responded_trackers", st.RespondedTrackers,
 		"waves_persisted", st.WavesPersisted,
 		"positive", st.Positive,

@@ -110,6 +110,14 @@ FROM recent`, entry.ID, entry.ExecutionGeneration, technicalFailureWindowSize).
 	return result, nil
 }
 
+// retryUnfinished follows a CTE named removed that deletes jobs. A job that
+// ended without a result leaves nothing behind, so its torrent is queued again.
+const retryUnfinished = `, retry AS (
+ INSERT INTO processor_publication_pending(info_hash,source_revision)
+ SELECT DISTINCT s.info_hash,s.revision FROM removed r JOIN processor_publication_sources s USING(info_hash)
+ WHERE r.state<>'completed' ON CONFLICT DO NOTHING
+)`
+
 // pruneJobs records the newest removed attempt before the FK cascade. Raising
 // this floor prevents a surviving older long-running job from filling a hole
 // in a supposedly complete window. It never changes the execution epoch.
@@ -122,8 +130,8 @@ func pruneJobs(ctx context.Context, tx pgx.Tx, retention time.Duration) error {
  FROM processor_attempts a JOIN doomed d USING(job_id)
 ), advance AS (
  UPDATE processor_control SET attempt_history_floor=GREATEST(attempt_history_floor,(SELECT value FROM boundary))
- WHERE singleton RETURNING singleton
-)
-DELETE FROM processor_jobs WHERE job_id IN(SELECT job_id FROM doomed)`, retention.String())
+ WHERE singleton AND EXISTS(SELECT 1 FROM doomed) RETURNING singleton
+), removed AS (DELETE FROM processor_jobs WHERE job_id IN(SELECT job_id FROM doomed) RETURNING info_hash,state)`+retryUnfinished+`
+SELECT count(*) FROM removed`, retention.String())
 	return err
 }

@@ -25,7 +25,7 @@ func TestCompactFilesFlags(t *testing.T) {
 	res, err := New(Params{Pool: lazy.New(func() (*pgxpool.Pool, error) { return nil, nil })})
 	require.NoError(t, err)
 	require.Equal(t, "storage", res.Command.Name)
-	require.Len(t, res.Command.Subcommands, 1)
+	require.Len(t, res.Command.Subcommands, 3)
 	sub := res.Command.Subcommands[0]
 	require.Equal(t, "compact-files", sub.Name)
 	flags := make(map[string]cli.Flag, len(sub.Flags))

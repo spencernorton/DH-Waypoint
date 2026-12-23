@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+## 7.4.0 — 2026-12-23
+
+### Matching
+
+- Tell titles of the same name apart by evidence instead of refusing them. A work's own title counts more than an alternate one, a word-for-word match more than a close one, and a well-known title more than an entry hardly anyone has voted on. A year counts as the premiere year, or as the year the named season aired. A release is still left unmatched when two candidates are close.
+- Compare shows of the same name by their TMDB details: whether they have the named season, were on air at the time, and are listed on TVDB, whose names and numbers most releases follow. If shows are still tied, the title of the episode in the release name decides.
+- Season numbers no longer rule out a show whose name is unique, because broadcasters often number differently from TMDB. If the stored show has no season count, lacks the season, or premiered in a year that does not fit the name, TMDB is asked first. A repeat fetch now refreshes the stored votes and season counts. If TMDB has deleted the stored show, as it does with sports events, the stored one is still used when nothing else fits.
+- Find titles that TMDB knows only by an alternate name. TMDB searches those names but does not return them, so the first few results are now checked for them.
+- When a name matches nothing, try other ways to read it: without the broadcaster or the country (`Show US`), either half of `Local title - Original title (2012)`, `Series 7 2of3`, `Saison 2`, a leading year, or the name of the main video file. These need an exact title. A show must also have the season or come from the country in the name, and a film with a one-word title must have the exact year.
+- A film that TMDB lists without a release date no longer matches a name that gives a year. Nothing confirms such a match.
+
+### Speed
+
+- Refresh seed counts in one pass per packet of 70 torrents: ask all trackers at the same time, then store the ledger, counts and liveness in one transaction. The old cycle locked each torrent again for every tracker, and once more to store the result. In a test with 24,000 of 2 million torrents, a refresh took 22 seconds instead of 82, and a thirteenth of the database time. `SEEDS_SCRAPE_TIMEOUT` now defaults to 3 seconds, and `SEEDS_CONCURRENCY` counts packets, not trackers. A packet that meets a locked row gets a second try, and the walk starts at a random point after each restart.
+- Walk the catalogue in info-hash order for seed refreshes and full DH-TMS exports, so neighbouring rows are read together. A full export of 1.9 million torrents read 5.8 GB instead of 55.7 GB.
+- Keep DH-TMS answering while a routine rebuild runs. Its lease used to expire during the build, which sent searches to PostgreSQL. That now happens only while the new index takes in the changes made during the build, normally a few seconds, so a release hidden meanwhile never shows up again.
+- Serve every page of a Torznab feed from DH-TMS. Hidden releases used to leave pages short or empty, which clients read as the end of the feed, and pages from offset 400 went to PostgreSQL, which timed out past offset 500. In a catalogue of 2 million torrents, offset 1000 now takes 20 ms. PostgreSQL also answers deep feed pages while DH-TMS is unavailable.
+- Page through newest-first GraphQL lists in publication order. From offset 600 on, PostgreSQL took 16 seconds or more in that catalogue, and now takes less than one.
+- Look for torrents a processor has not seen in pages of 500, and rest once the whole catalogue has been checked, instead of rescanning it all the time.
+
+### Storage
+
+- Add `dh-waypoint storage search-indexes` and `dh-waypoint storage rewrite-tables`, which shrink the database and make refreshes cheaper. Neither runs on its own. Dropping the search indexes slows some GraphQL orders and filters, so read [operations](docs/OPERATIONS.md#database-size-and-refresh-cost) first.
+- Migration 108 drops nine indexes that repeated a primary key or served no query, and adds one small one. It does not block reads or writes, and 7.3.7 still runs on the new schema.
+
 ## 7.3.7 — 2026-12-19
 
 - Read the tags after a dash number. `[Group] Show - 08 [English Dub] [WEB-DL 1080p]` lost its language, source and codec because the title took the whole name. A range such as `- 01-13 [1080p]` also leaves its number and tags out of the title now. Seasons and episodes are read as before.

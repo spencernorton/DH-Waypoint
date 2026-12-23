@@ -17,17 +17,20 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/gql/gqlmodel/gen"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
+	"github.com/spencernorton/DH-Waypoint/internal/serving"
 	"github.com/stretchr/testify/require"
 	"github.com/vektah/gqlparser/v2/ast"
 )
 
 type spyGQLSearch struct {
-	calls atomic.Int32
-	items []search.TorrentContentResultItem
+	calls   atomic.Int32
+	items   []search.TorrentContentResultItem
+	bounded bool
 }
 
-func (s *spyGQLSearch) TorrentContent(_ context.Context, _ ...q.Option) (search.TorrentContentResult, error) {
+func (s *spyGQLSearch) TorrentContent(ctx context.Context, _ ...q.Option) (search.TorrentContentResult, error) {
 	s.calls.Add(1)
+	_, s.bounded = ctx.Deadline()
 	return search.TorrentContentResult{Items: s.items, TotalCount: uint(len(s.items))}, nil
 }
 
@@ -161,4 +164,40 @@ func TestGraphQLTorrentContentSearchDHTMSAndBypass(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int32(2), spy.calls.Load())
 	require.Equal(t, pgHash, resFB.Items[0].InfoHash.String())
+}
+
+// Listings that DH-TMS returns newest first walk the publication index in
+// PostgreSQL too; every other shape keeps its normal plan.
+func TestGraphQLNewestListingWalksPublicationOrder(t *testing.T) {
+	policy, err := serving.NewPolicy(serving.Config{
+		RequiredProcessor:               "reviewer",
+		RequiredProcessorArtifactDigest: strings.Repeat("a", 64),
+	}, []string{"syntheticadult"}, []string{"mkv"})
+	require.NoError(t, err)
+	tv, desc := model.ContentTypeTvShow, true
+	order := func(f gen.TorrentContentOrderByField) []gen.TorrentContentOrderByInput {
+		return []gen.TorrentContentOrderByInput{{Field: f, Descending: graphql.OmittableOf(&desc)}}
+	}
+	for name, tc := range map[string]struct {
+		input  TorrentContentSearchQueryInput
+		newest bool
+	}{
+		"no order":     {TorrentContentSearchQueryInput{}, true},
+		"empty text":   {TorrentContentSearchQueryInput{SearchParams: q.SearchParams{QueryString: model.NewNullString("")}}, true},
+		"published_at": {TorrentContentSearchQueryInput{OrderBy: order(gen.TorrentContentOrderByFieldPublishedAt)}, true},
+		"one type": {TorrentContentSearchQueryInput{Facets: &gen.TorrentContentFacetsInput{
+			ContentType: graphql.OmittableOf(&gen.ContentTypeFacetInput{Filter: graphql.OmittableOf([]*model.ContentType{&tv})}),
+		}}, true},
+		"text":    {TorrentContentSearchQueryInput{SearchParams: q.SearchParams{QueryString: model.NewNullString("title")}}, false},
+		"seeders": {TorrentContentSearchQueryInput{OrderBy: order(gen.TorrentContentOrderByFieldSeeders)}, false},
+		"grouped": {TorrentContentSearchQueryInput{GroupByContent: model.NewNullBool(true)}, false},
+		"genre":   {TorrentContentSearchQueryInput{Facets: &gen.TorrentContentFacetsInput{Genre: graphql.OmittableOf(&gen.GenreFacetInput{})}}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			spy := &spyGQLSearch{}
+			_, err := TorrentContentQuery{TorrentContentSearch: spy, ServingPolicy: policy}.Search(context.Background(), tc.input)
+			require.NoError(t, err)
+			require.Equal(t, tc.newest, spy.bounded)
+		})
+	}
 }

@@ -14,6 +14,7 @@ type Client interface {
 	MovieDetails(context.Context, MovieDetailsRequest) (MovieDetailsResponse, error)
 	SearchTv(context.Context, SearchTvRequest) (SearchTvResponse, error)
 	TvDetails(context.Context, TvDetailsRequest) (TvDetailsResponse, error)
+	TvSeason(context.Context, TvSeasonRequest) (TvSeasonResponse, error)
 	FindByID(context.Context, FindByIDRequest) (FindByIDResponse, error)
 }
 
@@ -166,6 +167,18 @@ type TvDetailsRequest struct {
 	SeriesID         int64
 	AppendToResponse []string
 	Language         model.NullString
+}
+
+type TvSeasonRequest struct {
+	SeriesID int64
+	Season   int
+}
+
+type TvSeasonResponse struct {
+	Episodes []struct {
+		EpisodeNumber int    `json:"episode_number"`
+		Name          string `json:"name"`
+	} `json:"episodes"`
 }
 
 type TvDetailsResponse struct {

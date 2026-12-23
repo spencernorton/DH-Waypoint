@@ -28,12 +28,7 @@ func (t TorrentContentQuery) trySearchDHTMS(
 		t.DHTMSMetrics.RecordRead("graphql", "bypass")
 		return TorrentContentSearchResult{}, false
 	}
-	if input.ContentIdentity != nil ||
-		input.ReleaseAttributes != nil ||
-		input.InfoHashes.IsSet() ||
-		input.TorrentCreatedAfter.IsSet() ||
-		input.TorrentCreatedBefore.IsSet() ||
-		(input.GroupByContent.Valid && input.GroupByContent.Bool) {
+	if input.refined() {
 		t.DHTMSMetrics.RecordRead("graphql", "bypass")
 		return TorrentContentSearchResult{}, false
 	}
@@ -225,6 +220,25 @@ func gqlSelectionEligibleForDHTMS(ctx context.Context) bool {
 		}
 	}
 	return true
+}
+
+// refined reports whether the input narrows or groups the listing in a way
+// that DH-TMS does not support.
+func (input TorrentContentSearchQueryInput) refined() bool {
+	return input.ContentIdentity != nil ||
+		input.ReleaseAttributes != nil ||
+		input.InfoHashes.IsSet() ||
+		input.TorrentCreatedAfter.IsSet() ||
+		input.TorrentCreatedBefore.IsSet() ||
+		(input.GroupByContent.Valid && input.GroupByContent.Bool)
+}
+
+// newestFirst reports whether DH-TMS would list this input by publication
+// date, so that PostgreSQL returns the same order while DH-TMS is away.
+func (input TorrentContentSearchQueryInput) newestFirst() bool {
+	_, _, facetsOK := gqlFacetsToDHTMSClauses(input.Facets)
+	return facetsOK && !input.refined() && strings.TrimSpace(input.QueryString.String) == "" &&
+		gqlOrderByEligibleForDHTMS("", input.OrderBy)
 }
 
 func gqlOrderByEligibleForDHTMS(qStr string, orderBy []gen.TorrentContentOrderByInput) bool {

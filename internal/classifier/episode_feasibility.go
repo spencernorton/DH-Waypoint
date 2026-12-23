@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -85,6 +86,9 @@ func contentEpisodeFeasibility(content model.Content, episodes model.Episodes) (
 
 	strictOK = true
 	for season, claims := range episodes {
+		if season >= 1900 { // "S2026E10" numbers the season by year; TMDB does not
+			continue
+		}
 		if numSeasons > 0 && season > numSeasons {
 			if season > numSeasons+1 {
 				return false, false
@@ -108,6 +112,32 @@ func contentEpisodeFeasibility(content model.Content, episodes model.Episodes) (
 		}
 	}
 	return strictOK, true
+}
+
+// seasonsMissing is the seasonMisfit of a show that lacks the named episodes by
+// more than a catalogue that is one season or two episodes behind explains.
+const seasonsMissing = 2
+
+// seasonMisfit grades how far a show falls short of the named episodes, as a
+// ranking penalty. It tells namesakes apart but refutes no unique title: 2.6% of
+// the releases of 3,805 uniquely titled shows ran past TMDB's season or episode
+// count, because broadcasters number differently.
+func seasonMisfit(content model.Content, episodes model.Episodes) int {
+	switch strict, grace := contentEpisodeFeasibility(content, episodes); {
+	case strict:
+		return 0
+	case grace:
+		return 1
+	}
+	return seasonsMissing
+}
+
+// seasonsKnown reports whether the season count of a show is stored. Rows saved
+// before the count was kept lack it.
+func seasonsKnown(content model.Content) bool {
+	return slices.ContainsFunc(content.Attributes, func(a model.ContentAttribute) bool {
+		return a.Source == model.SourceTmdb && a.Key == tmdb.AttrKeyNumberOfSeasons
+	})
 }
 
 const minPrimaryEpisodeFileBytes = 20 * 1024 * 1024 // 20 MiB

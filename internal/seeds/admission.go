@@ -34,14 +34,14 @@ func (s *Store) selectionAdmissionAt(startParam int) (string, []any) {
 	return sql, args
 }
 
-// withAdmission freezes only the minimum current facts around an egress or
-// persistence operation. Evidence/canonical SHARE locks exclude independently
+// withAdmission freezes only the minimum current facts while use sends packets
+// about these hashes and stores the answers. Evidence/canonical SHARE locks exclude independently
 // inserted privacy facts, which have no parent FK. Ordered parent UPDATE locks
 // exclude name/privacy changes and FK-backed child inserts; existing child
 // SHARE locks exclude in-place classification/tag changes. A source lookup
-// failure is returned, never stamped as tracker-unknown.
-// Network callers bound the complete transaction with the packet timeout.
-func (s *Store) withAdmission(ctx context.Context, hashes [][]byte, write bool, use func(pgx.Tx, [][]byte) error) error {
+// failure is returned, never stamped as tracker-unknown. The locks last as long
+// as use runs, which the packet timeout bounds.
+func (s *Store) withAdmission(ctx context.Context, hashes [][]byte, use func(pgx.Tx, [][]byte) error) error {
 	if len(hashes) == 0 {
 		return nil
 	}
@@ -63,16 +63,7 @@ func (s *Store) withAdmission(ctx context.Context, hashes [][]byte, write bool, 
 		defer cancel()
 		_ = tx.Rollback(cleanup)
 	}()
-	lockWait := 2 * time.Second
-	if !write {
-		if deadline, ok := ctx.Deadline(); ok {
-			lockWait = time.Until(deadline)
-		}
-	}
-	if lockWait <= 0 {
-		return context.DeadlineExceeded
-	}
-	if _, err = tx.Exec(ctx, `SELECT set_config('lock_timeout',$1,true)`, fmt.Sprintf("%dms", max(1, lockWait.Milliseconds()))); err != nil {
+	if _, err = tx.Exec(ctx, `SET LOCAL lock_timeout = '2s'`); err != nil {
 		return err
 	}
 	locks := []string{`SELECT 1 FROM torrents WHERE info_hash=ANY($1::bytea[]) ORDER BY info_hash FOR UPDATE`}
@@ -147,11 +138,7 @@ func (s *Store) withAdmission(ctx context.Context, hashes [][]byte, write bool, 
 		if !public {
 			decision = namepolicy.Decision{Eligible: false, Reason: namepolicy.ReasonNotServed, Version: namepolicy.Version}
 		}
-		stage := "seeds_dispatch"
-		if write {
-			stage = "seeds_persist"
-		}
-		s.names.Observe(stage, decision)
+		s.names.Observe("seeds_dispatch", decision)
 		if decision.Eligible {
 			allowedSet[string(hash)] = true
 		}

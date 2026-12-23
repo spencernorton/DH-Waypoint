@@ -216,7 +216,7 @@ func makePublicationRoom(ctx context.Context, tx pgx.Tx, limit int) (int, error)
  SELECT max(COALESCE(a.finished_at,a.started_at)) value FROM processor_attempts a JOIN doomed d USING(job_id)
 ), advance AS (
  UPDATE processor_control SET attempt_history_floor=GREATEST(attempt_history_floor,(SELECT value FROM boundary)) WHERE singleton RETURNING singleton
-), removed AS (DELETE FROM processor_jobs WHERE job_id IN(SELECT job_id FROM doomed) RETURNING job_id)
+), removed AS (DELETE FROM processor_jobs WHERE job_id IN(SELECT job_id FROM doomed) RETURNING info_hash,state)`+retryUnfinished+`
 SELECT count(*) FROM removed`, limit).Scan(&removed)
 	return removed, err
 }

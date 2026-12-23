@@ -44,8 +44,9 @@ type Config struct {
 	// BatchSize caps how many info-hashes one cycle scrapes. Env: SEEDS_BATCH_SIZE.
 	BatchSize int `yaml:"batch_size"`
 
-	// Concurrency caps how many trackers are scraped in parallel per batch.
-	// Env: SEEDS_CONCURRENCY.
+	// Concurrency caps how many packets of hashes are in flight. Each packet
+	// asks every tracker in parallel and holds one database connection until
+	// its answers are stored. Env: SEEDS_CONCURRENCY.
 	Concurrency int `yaml:"concurrency"`
 
 	// MaxHashesPerPacket caps info-hashes per BEP-15 scrape datagram. The wire
@@ -53,8 +54,8 @@ type Config struct {
 	// Env: SEEDS_MAX_HASHES_PER_PACKET.
 	MaxHashesPerPacket int `yaml:"max_hashes_per_packet"`
 
-	// ScrapeTimeout bounds one connect+scrape round trip to a single tracker.
-	// Env: SEEDS_SCRAPE_TIMEOUT.
+	// ScrapeTimeout is how long one packet waits for a tracker's answer. An
+	// unanswered packet is sent once more. Env: SEEDS_SCRAPE_TIMEOUT.
 	ScrapeTimeout time.Duration `yaml:"scrape_timeout"`
 
 	// PerTrackerInterval is the minimum spacing between successive scrape
@@ -80,7 +81,7 @@ func NewDefaultConfig() Config {
 		BatchSize:          2000,
 		Concurrency:        4,
 		MaxHashesPerPacket: 70,
-		ScrapeTimeout:      15 * time.Second,
+		ScrapeTimeout:      3 * time.Second,
 		PerTrackerInterval: 1 * time.Second,
 		TrackerUrls:        DefaultTrackerUrls(),
 	}

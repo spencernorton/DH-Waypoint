@@ -122,6 +122,43 @@ back; an operator can review the current version and retry. Delayed quarantine
 observations cannot change a completed restore, deletion or expiry back to
 quarantined.
 
+## Database size and refresh cost
+
+Two commands make a large catalogue smaller and its seed refreshes cheaper. Both
+can be repeated, and neither changes what is stored.
+
+`dh-waypoint storage search-indexes` lists the PostgreSQL indexes that sort
+search results by seeders, size or name, or filter them by language or quality.
+Six of them hold seeder or leecher counts, so every count update has to write to
+them. `--drop` removes the whole list without blocking reads or writes, and
+`--restore` builds it again.
+
+Drop them only if your clients do not need those orders. DH-TMS answers text, ID
+and newest-first searches from its own index, and PostgreSQL still answers them
+while DH-TMS is unavailable. A GraphQL request for another order, a language or
+quality filter, or one row per title always goes to PostgreSQL. In a catalogue of
+2 million torrents without these indexes, a language filter took half a second,
+one row per title took 1.5 to 5 seconds, and an ungrouped list by seeders, size
+or name ran into the 30-second limit.
+
+`GET /api/v2/search` finds any part of a name. DH-TMS answers it only if its own
+substring index was built, which by default happens below 2 million torrents. Set
+`DH_TMS_INDEX_TRIGRAMS=true` to always build it. Without either index, each such
+search scans the whole table of torrents.
+
+If the BM25 index is enabled, `dh-waypoint search bm25 disable` removes it with
+its two text columns. It holds seeder counts too, and PostgreSQL then uses its
+own text index.
+
+`dh-waypoint storage rewrite-tables` rewrites the large tables in info-hash order
+and returns the space left by old rows. Seed refreshes and full DH-TMS exports
+walk the catalogue in that order, so they read far fewer pages afterwards. Each
+table is locked while it is rewritten, about a minute per few million torrents.
+PostgreSQL may sort a copy first, so keep twice the size of the largest table
+free, plus its indexes, plus room for the same amount of write-ahead log. Run it
+at a quiet time. If you drop indexes, do that first, so that the rewrite does not
+have to build them again.
+
 ## Processor migration
 
 For mandatory positive review and optional piece-bound format evidence, see

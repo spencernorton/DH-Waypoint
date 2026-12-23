@@ -283,7 +283,7 @@ var fromSitePrefixRegex = regexp.MustCompile(`(?i)^\s*from\s*\[[^\]]+\]\s*[-–�
 var underscoreGluedYearRegex = regexp.MustCompile(`([\p{L}\p{N}])_((?:19|20)\d{2})_`)
 
 var genericFolderNameRegex = regexp.MustCompile(
-	`(?i)^(?:season[\s._-]*\d+(?:[\s._-]*[-–—][\s._-]*\d+)?|s\d{1,2}(?:[\s._-]*[-–—][\s._-]*s?\d{1,2})?|complete(?:[\s._-]+(?:series|season))?|episodes?|videos?|movies?|disc[\s._-]*\d+|extras?)$`,
+	`(?i)^(?:season[\s._-]*\d+(?:[\s._-]*[-–—][\s._-]*\d+)?|s\d{1,2}(?:[\s._-]*[-–—][\s._-]*s?\d{1,2})?|complete(?:[\s._-]+(?:series|season))?|episodes?|videos?|movies?|disc[\s._-]*\d+|extras?|samples?|unknown|untitled)$`,
 )
 
 var primaryVideoExts = map[string]bool{
@@ -572,7 +572,7 @@ func collapseYearRange(name string) string {
 // rather than a single movie.  When combined with a year-range and no episode
 // tokens the release is a pack and must NOT be attached to one movie.
 var moviePackRegex = regexp.MustCompile(
-	`(?i)(trilogy|dilog(?:y|ies)|quadrilogy|anthology|filmography|\bcollection\b|complete\s+(?:movies|films|collection)|\b\d+[- ]?movies?\b)`,
+	`(?i)(trilogy|d[iu]olog(?:y|ies)|quadrilogy|anthology|filmography|\bcollection\b|complete\s+(?:movies|films|collection)|\b\d+[- ]?movies?\b)`,
 )
 
 // episodeTokenRegex detects SxxExx / "Season N" / "S01-S09"-style markers that
@@ -668,6 +668,12 @@ func isWordRune(r rune) bool {
 }
 
 func parseTitleYearEpisodes(input string) (string, model.Year, model.Episodes, string, error) {
+	title, year, episodes, rest, _, err := parseTitleYearEpisodesAt(input)
+	return title, year, episodes, rest, err
+}
+
+// parseTitleYearEpisodesAt also returns where the accepted marker starts.
+func parseTitleYearEpisodesAt(input string) (string, model.Year, model.Episodes, string, int, error) {
 	// The first marker wins. Taking the last one split a range ("S01-S03"
 	// became the title "… S01" and season 3) and let a look-alike late in the
 	// name replace the real marker.
@@ -740,10 +746,10 @@ func parseTitleYearEpisodes(input string) (string, model.Year, model.Episodes, s
 			episodes = model.ParseEpisodes("S" + match[5] + "-S" + match[6])
 		}
 
-		return title, year, episodes, rest, nil
+		return title, year, episodes, rest, start, nil
 	}
 
-	return "", 0, nil, "", classification.ErrUnmatched
+	return "", 0, nil, "", 0, classification.ErrUnmatched
 }
 
 func ParseTitleYearEpisodes(

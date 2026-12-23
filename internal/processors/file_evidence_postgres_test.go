@@ -150,7 +150,8 @@ func TestNoRequiredProcessorStillReviewsTorrentWithoutFileEvidence(t *testing.T)
 	require.False(t, approved)
 	require.Equal(t, "incomplete_file_evidence", reason)
 	require.EqualValues(t, 1, svc.calls.Load())
-	// The catch-up pass finds it too.
+	// The next catch-up lap finds it too.
+	s.lapRest = time.Time{}
 	other := seedNamesOnly(t, p, 229)
 	_, e := p.Exec(testContext, `DELETE FROM processor_publication_pending`)
 	require.NoError(t, e)
