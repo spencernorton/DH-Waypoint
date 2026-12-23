@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"strings"
 	"time"
 
+	mi "github.com/anacrolix/torrent/metainfo"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/spencernorton/DH-Waypoint/internal/database/filebundles"
@@ -381,23 +384,87 @@ var (
 	ErrRejectedByPolicy   = errors.New("rejected by ingestion policy")
 )
 
+func isUploadPaddingEntry(info metainfo.Info, f mi.FileInfo, parts []string, offset int64, offsetOverflow bool) bool {
+	if offsetOverflow {
+		return false
+	}
+	// On hybrid torrents, BEP 52 treats only explicit attr="p" entries as v1-only padding.
+	if info.HasV2() && !strings.Contains(f.Attr, "p") {
+		return false
+	}
+	return model.IsValidPaddingFile(f.Attr, parts, f.Length, offset, info.PieceLength, len(f.SymlinkPath) > 0) &&
+		(len(f.Path) == 0 || model.IsValidPaddingPath(f.Attr, f.Path))
+}
+
+func projectUploadFiles(hash protocol.ID, info metainfo.Info) ([]model.TorrentFile, error) {
+	files := make([]model.TorrentFile, 0, len(info.Files))
+	var offset int64
+	for i, f := range info.Files {
+		if f.Length < 0 {
+			return nil, fmt.Errorf("%w: negative file length", ErrInvalidTorrentFile)
+		}
+		parts := f.Path
+		if len(f.PathUtf8) > 0 {
+			parts = f.PathUtf8
+		}
+		isPad := isUploadPaddingEntry(info, f, parts, offset, false)
+		if f.Length > 0 {
+			if offset > math.MaxInt64-f.Length {
+				return nil, fmt.Errorf("%w: file length overflow", ErrInvalidTorrentFile)
+			}
+			offset += f.Length
+		}
+		if isPad {
+			continue
+		}
+		files = append(files, model.TorrentFile{
+			InfoHash: protocol.InfoHashV1(hash),
+			Index:    uint(i),
+			Path:     f.DisplayPath(&info),
+			Size:     uint(f.Length),
+		})
+	}
+	return files, nil
+}
+
 // recordFiles mirrors the crawler's file-inventory persistence for
 // an uploaded torrent (the importer alone leaves files_status at
 // no-info).
 func realInfoSize(info metainfo.Info) int64 {
 	if len(info.Files) == 0 {
-		return info.TotalLength()
+		tl := info.TotalLength()
+		if tl < 0 {
+			return 0
+		}
+		return tl
 	}
 	var sum int64
+	var offset int64
+	offsetOverflow := false
 	for _, f := range info.Files {
+		if f.Length < 0 {
+			continue
+		}
 		parts := f.Path
 		if len(f.PathUtf8) > 0 {
 			parts = f.PathUtf8
 		}
-		if model.IsPaddingFile(f.Attr, parts) {
+		isPad := isUploadPaddingEntry(info, f, parts, offset, offsetOverflow)
+		if f.Length > 0 {
+			if offset > math.MaxInt64-f.Length {
+				offsetOverflow = true
+			} else {
+				offset += f.Length
+			}
+		}
+		if isPad {
 			continue
 		}
-		sum += f.Length
+		if sum > math.MaxInt64-f.Length {
+			sum = math.MaxInt64
+		} else {
+			sum += f.Length
+		}
 	}
 	return sum
 }
@@ -417,16 +484,9 @@ func (s *Store) recordFiles(ctx context.Context, hash protocol.ID, info metainfo
 	defer func() { _ = tx.Rollback(ctx) }()
 	if len(info.Files) > 0 {
 		status = model.FilesStatusMulti
-		files := make([]model.TorrentFile, 0, len(info.Files))
-		for i, f := range info.Files {
-			parts := f.Path
-			if len(f.PathUtf8) > 0 {
-				parts = f.PathUtf8
-			}
-			if model.IsPaddingFile(f.Attr, parts) {
-				continue
-			}
-			files = append(files, model.TorrentFile{InfoHash: protocol.InfoHashV1(hash), Index: uint(i), Path: f.DisplayPath(&info), Size: uint(f.Length)})
+		files, err := projectUploadFiles(hash, info)
+		if err != nil {
+			return err
 		}
 		mode, err := filebundles.WriteModeFromEnv()
 		if err != nil {

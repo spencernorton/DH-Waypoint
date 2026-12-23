@@ -186,3 +186,55 @@ func TestV2OuterPieceLayersAndInfoOnlyDistinction(t *testing.T) {
 	_, err = ParseTorrentBytes(encoded(t, torrent), &hash)
 	require.ErrorContains(t, err, "does not match")
 }
+
+func TestV2FileTreePreservesAttrAndSymlinkPath(t *testing.T) {
+	root := sha256.Sum256([]byte("synthetic-v2-payload"))
+
+	execInfo := encoded(t, map[string]any{
+		"name":         "Synthetic.V2.Exec",
+		"meta version": 2,
+		"piece length": 16384,
+		"file tree": map[string]any{
+			"Synthetic.Movie.mkv": map[string]any{
+				"": map[string]any{"length": 100, "pieces root": root[:], "attr": "x"},
+			},
+		},
+	})
+	parsedExec, err := ParseInfoBytes(protocol.InfoHashV2(sha256.Sum256(execInfo)), execInfo)
+	require.NoError(t, err)
+	require.Len(t, parsedExec.Files, 1)
+	require.Equal(t, "x", parsedExec.Files[0].Attr)
+	require.True(t, parsedExec.HasUnsafeFileAttributes())
+
+	symlinkInfo := encoded(t, map[string]any{
+		"name":         "Synthetic.V2.Symlink",
+		"meta version": 2,
+		"piece length": 16384,
+		"file tree": map[string]any{
+			"Synthetic.Movie.mkv": map[string]any{
+				"": map[string]any{"length": 100, "pieces root": root[:]},
+			},
+			"Sub.srt": map[string]any{
+				"": map[string]any{"attr": "l", "symlink path": []string{"..", "secret"}},
+			},
+		},
+	})
+	parsedSym, err := ParseInfoBytes(protocol.InfoHashV2(sha256.Sum256(symlinkInfo)), symlinkInfo)
+	require.NoError(t, err)
+	require.True(t, parsedSym.HasUnsafeFileAttributes())
+
+	padInfo := encoded(t, map[string]any{
+		"name":         "Synthetic.V2.AttrP",
+		"meta version": 2,
+		"piece length": 16384,
+		"file tree": map[string]any{
+			"Synthetic.Movie.mkv": map[string]any{
+				"": map[string]any{"length": 100, "pieces root": root[:], "attr": "p"},
+			},
+		},
+	})
+	parsedPad, err := ParseInfoBytes(protocol.InfoHashV2(sha256.Sum256(padInfo)), padInfo)
+	require.NoError(t, err)
+	require.Equal(t, "p", parsedPad.Files[0].Attr)
+	require.False(t, parsedPad.HasUnsafeFileAttributes())
+}
