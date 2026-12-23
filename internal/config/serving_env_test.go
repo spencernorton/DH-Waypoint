@@ -20,6 +20,18 @@ func TestServingAdultExclusionIsExplicitAndDefaultsOff(t *testing.T) {
 	}
 }
 
+func TestEnglishTrackLikelySettingsAreExplicitAndDefaultOff(t *testing.T) {
+	off := resolveSectionFromEnv(t, "serving", serving.Config{}, map[string]string{}).(serving.Config)
+	require.False(t, off.ServeEnglishTrackLikely)
+	require.False(t, off.AdmitEnglishTrackLikely)
+	on := resolveSectionFromEnv(t, "serving", serving.Config{}, map[string]string{
+		"SERVING_SERVE_ENGLISH_TRACK_LIKELY": "true",
+		"SERVING_ADMIT_ENGLISH_TRACK_LIKELY": "true",
+	}).(serving.Config)
+	require.True(t, on.ServeEnglishTrackLikely)
+	require.True(t, on.AdmitEnglishTrackLikely)
+}
+
 func TestRequiredPublicationReviewEnvironmentIsPinned(t *testing.T) {
 	cfg := resolveSectionFromEnv(t, "serving", serving.Config{}, map[string]string{
 		"SERVING_REQUIRE_ENGLISH_MAIN_AUDIO":                "true",

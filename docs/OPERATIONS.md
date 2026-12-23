@@ -231,6 +231,48 @@ Check agreement and counts before enabling the option. Torznab and the
 authenticated public-hash check advertise the active policy with
 `X-Publication-Audio: reviewed-english-main-audio-v1`.
 
+#### Inferred English track (`english_track_likely`)
+
+Some releases carry an English audio track that the model did not report as the
+main track. Two settings, both off by default and both needing the option above,
+let such releases through:
+
+- `SERVING_ADMIT_ENGLISH_TRACK_LIKELY=true` lets a movie or TV result that the
+  model called foreign or unknown (and not anime) pass stage 1, be matched to the
+  catalogue and be committed. A mapped work whose original language is not `en`,
+  or that was matched as the other content type (movie for TV or the reverse),
+  is dropped at stage 2. The commit then stores `english_track_likely` only when
+  the SQL rule agrees: every mapped work is English-original and neither the
+  release name nor any media path carries a foreign-audio tag.
+- `SERVING_SERVE_ENGLISH_TRACK_LIKELY=true` lists stored `english_track_likely`
+  releases next to `english_main` and `english_dub`. The response header becomes
+  `X-Publication-Audio: reviewed-english-audio-inferred-v1`.
+
+The SQL rule is not behind either setting. Any writer of publication reviews, the
+processor publication path included, can store `english_track_likely` once the
+migration is applied; with serving off those rows stay hidden, and switching
+admission off does not stop them being stored. Admission also lets model-foreign
+candidates reach the catalogue mapper (more TMDB lookups and unmatched retries),
+and hashes already negative-cached as non-English stay suppressed until their
+retention ends.
+
+The state is an inference from the catalogue's original language and the names.
+It is not observed audio and is never `english_main`. A name cannot show every
+foreign-audio tag, so some releases with only foreign audio will be listed; in a
+read of audio tracks from well-seeded releases (movies 101 of 110 with an
+English track, TV 66 of 67) the share without one was 8% for movies and 1.5% for
+TV, with a wide range, and releases with no language tag could not be counted.
+Switch admission on first and compare stored counts, then serving. Rows already
+stored as `foreign` or `unknown` keep their state until they are re-evaluated;
+that is a separate, batched operation (an `UPDATE` that sets `approved = approved`
+fires the audio trigger) and is not part of this release. To roll back, turn
+serving off (rows hide at once; the stored value is harmless), then admission.
+Known gap: the rule does not read `proposal.language.english_audio`.
+Migration 00115 adds no index. The serving filter lists one more audio value, and
+7.4.0 already replaced the approval indexes after measuring the filter on a
+production-size test catalogue; add an index in its own migration only if a plan
+on real data shows the new value needs one.
+
 For offline metadata recovery, run `go run ./scripts/metainfo_inventory DIRECTORY`
 against originals named by expected torrent hash. Each JSON line reports the
 native parser disposition and size. Public originals with safe file attributes

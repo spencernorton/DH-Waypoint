@@ -141,7 +141,8 @@ func New() fx.Option {
 					p.SyncWaker,
 					p.ServingConfig.RequireEnglishMainAudio,
 					p.Config.SkipApplicationJSON,
-				).WithRequireBookEnglishText(p.ServingConfig.RequireBookEnglishText)
+				).WithRequireBookEnglishText(p.ServingConfig.RequireBookEnglishText).
+					WithEnglishTrackLikely(p.ServingConfig.AdmitEnglishTrackLikely)
 				var seedQueuer admission.ImmediateSeedQueuer
 				if p.SeedRunner != nil {
 					seedQueuer = p.SeedRunner
@@ -232,22 +233,23 @@ func New() fx.Option {
 					})
 				}
 				pipe := admission.NewPipeline(admission.PipelineParams{
-					Config:              p.Config,
-					RequireEnglishAudio: p.ServingConfig.RequireEnglishMainAudio,
-					CsamBlocklist:       p.CsamBlocklist,
-					BanningChecker:      p.BanningChecker,
-					NamePolicy:          p.NamePolicy,
-					Curation:            p.Curation,
-					NegCache:            p.NegCache,
-					Processor:           procCaller,
-					OriginPinVerifier:   originVerifier,
-					Mapper:              mapper,
-					Committer:           committer,
-					SeedQueuer:          seedQueuer,
-					Metrics:             p.Metrics,
-					Logger:              p.Logger,
-					SavePieces:          false,
-					SaveFilesThreshold:  256,
+					Config:                  p.Config,
+					RequireEnglishAudio:     p.ServingConfig.RequireEnglishMainAudio,
+					AdmitEnglishTrackLikely: p.ServingConfig.AdmitEnglishTrackLikely,
+					CsamBlocklist:           p.CsamBlocklist,
+					BanningChecker:          p.BanningChecker,
+					NamePolicy:              p.NamePolicy,
+					Curation:                p.Curation,
+					NegCache:                p.NegCache,
+					Processor:               procCaller,
+					OriginPinVerifier:       originVerifier,
+					Mapper:                  mapper,
+					Committer:               committer,
+					SeedQueuer:              seedQueuer,
+					Metrics:                 p.Metrics,
+					Logger:                  p.Logger,
+					SavePieces:              false,
+					SaveFilesThreshold:      256,
 				})
 				var cancel context.CancelFunc
 				p.Lifecycle.Append(fx.Hook{

@@ -39,6 +39,7 @@ func New(p Params) Result {
 		Option: &builder{
 			schema:           p.Schema,
 			audioRequired:    p.Serving.RequireEnglishMainAudio,
+			audioContract:    p.Serving.AudioContract(),
 			bookTextRequired: p.Serving.RequireBookEnglishText,
 			memberAuthToken:  strings.TrimSpace(p.Serving.MemberAuthToken),
 		},
@@ -47,6 +48,7 @@ func New(p Params) Result {
 
 type builder struct {
 	audioRequired    bool
+	audioContract    string
 	bookTextRequired bool
 	memberAuthToken  string
 	schema           lazy.Lazy[graphql.ExecutableSchema]
@@ -66,7 +68,7 @@ func (b builder) Apply(e *gin.Engine) error {
 
 	e.POST("/graphql", httpserver.QueryBudget(30*time.Second), func(c *gin.Context) {
 		if b.audioRequired {
-			c.Header("X-Publication-Audio", serving.PublicationAudioContract)
+			c.Header("X-Publication-Audio", b.audioContract)
 			c.Header("Cache-Control", "no-store")
 		}
 		if b.bookTextRequired {
