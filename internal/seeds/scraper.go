@@ -202,7 +202,7 @@ func (s *Scraper) connect(ctx context.Context, trackerURL string) (*trackerConn,
 
 // close releases the clients and records a failure for every tracker that was
 // dropped or never answered. A small batch ends before a dead tracker reaches the
-// drop limit. When nobody answered, the fault is most likely on this side.
+// drop limit. When most stayed silent, the fault is most likely on this side.
 func (p *trackerPool) close() {
 	failed := p.failed
 	for _, c := range p.conns {
@@ -211,7 +211,7 @@ func (p *trackerPool) close() {
 		}
 		c.close()
 	}
-	if n, _ := p.responded(); n > 0 {
+	if n, _ := p.responded(); 2*n >= len(p.conns)+len(p.failed) {
 		for _, u := range failed {
 			p.s.health.RecordFailure(u, p.s.cooldownActive())
 		}

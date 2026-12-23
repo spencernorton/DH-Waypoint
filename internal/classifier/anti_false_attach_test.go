@@ -63,6 +63,7 @@ func TestAntiFalseAttachBlocksCoreNounAndSequelSwaps(t *testing.T) {
 	// even if the Korean series has higher popularity when PreferLang is active.
 	ranked, scored := rankMatchCandidatesScored(
 		"Big Mouth",
+		0,
 		[]item{
 			{title: "Big Mouth", year: 2022, lang: "ko", pop: 95.0},
 			{title: "Big Mouth", year: 2017, lang: "en", pop: 40.0},

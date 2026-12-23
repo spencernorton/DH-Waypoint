@@ -179,9 +179,10 @@ func (l localSearch) ContentBySearch(
 	}
 	ranked, scored := rankMatchCandidatesScored[search.ContentResultItem](
 		baseTitle,
+		year,
 		filtered,
 		func(item search.ContentResultItem) []string {
-			return withoutYear(contentMatchCandidates(item, l.altTitleMatch), baseTitle, year)
+			return contentMatchCandidates(item, l.altTitleMatch)
 		},
 		func(item search.ContentResultItem) int {
 			penalty := baseYearPenalty(item) + misfit[item.Content.Ref()]

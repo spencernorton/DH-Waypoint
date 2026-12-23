@@ -80,7 +80,7 @@ func BenchmarkRankAdmissionAliases(b *testing.B) {
 	candidates := [][]string{titles}
 	b.ReportAllocs()
 	for b.Loop() {
-		ranked, _ := rankMatchCandidatesScored("Synthetic Orbit", candidates, func(t []string) []string { return t }, nil, nil, true)
+		ranked, _ := rankMatchCandidatesScored("Synthetic Orbit", 0, candidates, func(t []string) []string { return t }, nil, nil, true)
 		if len(ranked) != 1 {
 			b.Fatal("missing title")
 		}
@@ -91,6 +91,7 @@ type admissionMovieCatalog struct {
 	tmdb.Client
 	details    int
 	detailDate string
+	gone       int64
 }
 
 func (m *admissionMovieCatalog) SearchMovie(context.Context, tmdb.SearchMovieRequest) (tmdb.SearchMovieResponse, error) {
@@ -98,6 +99,9 @@ func (m *admissionMovieCatalog) SearchMovie(context.Context, tmdb.SearchMovieReq
 }
 func (m *admissionMovieCatalog) MovieDetails(_ context.Context, req tmdb.MovieDetailsRequest) (tmdb.MovieDetailsResponse, error) {
 	m.details++
+	if req.ID == m.gone {
+		return tmdb.MovieDetailsResponse{}, tmdb.ErrNotFound
+	}
 	return tmdb.MovieDetailsResponse{ID: req.ID, Title: "Synthetic Orbit", ReleaseDate: m.detailDate}, nil
 }
 func TestAdmissionMovieRejectsDistantYearBeforeFetchingDetails(t *testing.T) {
@@ -196,7 +200,7 @@ func TestExactTitleEvidence(t *testing.T) {
 		}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, scored := rankMatchCandidatesScored("Paper Lantern", tc.works,
+			_, scored := rankMatchCandidatesScored("Paper Lantern", 0, tc.works,
 				func(w work) []string { return w.titles },
 				func(w work) int { return yearProximityPenalty(tc.year, w.year) },
 				func(w work) candidateTieBreak { return candidateTieBreak{VoteCount: w.votes, OwnTitles: w.own} }, true)
@@ -402,6 +406,18 @@ func TestAdmissionKeepsDeletedShow(t *testing.T) {
 		got, _ := LookupTMDBBySearch(WithSearchExactTitle(t.Context()), namesakeCatalog{shows: []namesake{gone}}, model.ContentTypeTvShow, orbit, tc.year,
 			model.Episodes{}.AddSeason(tc.season), false, true, &AmbiguousTitleError{candidates: []tmdbCandidate{stored(1)}})
 		require.Equal(t, tc.want, got.ID, "%+v", tc)
+	}
+}
+
+// So does a stored film, unless a live one fits better.
+func TestAdmissionKeepsDeletedFilm(t *testing.T) {
+	stored := model.Content{Type: model.ContentTypeMovie, Source: model.SourceTmdb, ID: "9", Title: "Synthetic Orbits"}
+	local := &AmbiguousTitleError{candidates: []tmdbCandidate{{id: 9, titles: []string{stored.Title}, stored: &stored}}}
+	m := &admissionMovieCatalog{detailDate: "2002-01-01", gone: 9}
+	for title, want := range map[string]string{"Synthetic Orbits": "9", "Synthetic Orbit": "77"} {
+		got, err := LookupTMDBBySearch(t.Context(), m, model.ContentTypeMovie, title, 2002, nil, false, true, local)
+		require.NoError(t, err)
+		require.Equal(t, want, got.ID)
 	}
 }
 

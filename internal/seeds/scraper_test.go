@@ -299,9 +299,9 @@ func TestRefreshReportsRespondingTrackersAndOffline(t *testing.T) {
 	})
 }
 
-// A batch smaller than the drop limit must still rest a tracker that never
-// answers, or every new release would wait for it.
-func TestSmallBatchRestsSilentTracker(t *testing.T) {
+// A batch smaller than the drop limit must still count against a tracker that
+// never answers, or it would never rest and every new release would wait for it.
+func TestSmallBatchCountsSilentTracker(t *testing.T) {
 	r := openRunner(trackerConfig("a", "dead"))
 	r.scraper.scrape = func(_ context.Context, url string, chunk []infohash.T) ([]scrapeItem, error) {
 		if url == "udp://a.invalid:80" {
@@ -315,10 +315,10 @@ func TestSmallBatchRestsSilentTracker(t *testing.T) {
 	require.Equal(t, 1, r.scraper.health.byURL["udp://dead.invalid:80"].consecutiveFails)
 }
 
-// When nobody answers, the network on this side is down. Resting the trackers
-// for that would leave the next refresh with too few of them.
+// When hardly anyone answers, the network on this side is down. Resting the
+// trackers for that would leave the next refresh with too few of them.
 func TestOutageRestsNoTracker(t *testing.T) {
-	r := openRunner(trackerConfig("a", "b"))
+	r := openRunner(trackerConfig("a", "b", "c"))
 	r.scraper.scrape = func(context.Context, string, []infohash.T) ([]scrapeItem, error) {
 		return nil, errors.New("udp timeout")
 	}
@@ -327,6 +327,15 @@ func TestOutageRestsNoTracker(t *testing.T) {
 		require.ErrorIs(t, err, ErrAllTrackersUnreachable)
 		r.scraper.preflight = func(context.Context, string) error { return errors.New("no such host") }
 	}
+	r.scraper.preflight = nil
+	r.scraper.scrape = func(_ context.Context, url string, chunk []infohash.T) ([]scrapeItem, error) {
+		if url == "udp://a.invalid:80" {
+			return make([]scrapeItem, len(chunk)), nil
+		}
+		return nil, errors.New("udp timeout")
+	}
+	_, err := r.scrapeAndPersist(context.Background(), testHashes(1), false, false)
+	require.NoError(t, err)
 	for url, st := range r.scraper.health.byURL {
 		require.Zero(t, st.consecutiveFails, url)
 	}

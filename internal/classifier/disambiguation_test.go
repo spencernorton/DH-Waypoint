@@ -315,6 +315,8 @@ func TestAdmissionLocalFilmNeedsItsTitle(t *testing.T) {
 		{event, "Lantern Night", 2018, "2", ""},
 		{event, "Lantern Night 2018", 2018, "2", ""},
 		{event[:1], "Lantern Night", 2018, "", "1"},
+		{[]search.ContentResultItem{film("1", "Lantern Night 2018", 2018), film("2", "Lantern Night", 2018)}, "Lantern Night", 2018, "2", ""},
+		{[]search.ContentResultItem{film("1", "Lantern Night 0", 2018)}, "Lantern Night", 0, "", ""},
 	} {
 		ctx := WithSearchAbstainAmbiguousNoYear(t.Context(), true)
 		got, err := NewLocalSearch(stubContentBackend{items: tc.items}, Config{AltTitleMatch: true, FuzzyMatchEnabled: true}).ContentBySearch(ctx, model.ContentTypeMovie, tc.title, tc.year)
