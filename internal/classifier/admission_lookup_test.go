@@ -414,17 +414,20 @@ func TestAdmissionKeepsDeletedFilm(t *testing.T) {
 	m := &admissionMovieCatalog{detailDate: "2002-01-01", gone: 9}
 	for _, tc := range []struct {
 		stored, title string
+		year          model.Year
 		yearOff       int
 		want          string
 	}{
-		{"Synthetic Lanterns", "Synthetic Lanterns", 1, "9"},
-		{"Synthetic Lanterns", "Synthetic Lantern", 0, "9"},
-		{"Synthetic Lanterns", "Synthetic Lantern", 1, ""},
-		{"Synthetic Orbits", "Synthetic Orbit", 0, "77"},
+		{"Synthetic Lanterns", "Synthetic Lanterns", 2002, 1, "9"},
+		{"Synthetic Lanterns", "Synthetic Lanterns", 0, 0, "9"},
+		{"Synthetic Lanterns", "Synthetic Lantern", 2002, 0, "9"},
+		{"Synthetic Lanterns", "Synthetic Lantern", 2002, 1, ""},
+		{"Synthetic Lanterns", "Synthetic Lantern", 0, 0, ""},
+		{"Synthetic Orbits", "Synthetic Orbit", 2002, 0, "77"},
 	} {
 		stored := model.Content{Type: model.ContentTypeMovie, Source: model.SourceTmdb, ID: "9", Title: tc.stored}
 		local := &AmbiguousTitleError{candidates: []tmdbCandidate{{id: 9, titles: []string{stored.Title}, penalty: tc.yearOff, stored: &stored}}}
-		got, err := LookupTMDBBySearch(t.Context(), m, model.ContentTypeMovie, tc.title, 2002, nil, false, true, local)
+		got, err := LookupTMDBBySearch(t.Context(), m, model.ContentTypeMovie, tc.title, tc.year, nil, false, true, local)
 		require.Equal(t, tc.want == "", errors.Is(err, classification.ErrUnmatched), "%+v: %v", tc, err)
 		require.Equal(t, tc.want, got.ID, "%+v", tc)
 	}
