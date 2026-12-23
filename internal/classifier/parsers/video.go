@@ -453,6 +453,11 @@ var fansubBareEpRegex = regexp.MustCompile(`^[sS]\d{1,2}\s-\s\d{2,3}(?:\D|$)`)
 // first number: "-12" or " ~ 12".
 var fansubRangeTailRegex = regexp.MustCompile(`^\s?[-~]\s?(\d{2,3})(?:[\s.\[\](){}]|$)`)
 
+// seasonTailRegex completes a marker that names a season only: the season token
+// has two digits ("S15|4E07"), and "Season 1|.03of12" numbers its episodes in
+// words.
+var seasonTailRegex = regexp.MustCompile(`^(?:(\d)[eE](\d{1,4})|[\s._-]*(\d{1,3})\s?(?i:of)\s?\d{1,3})(?:\D|$)`)
+
 // episodeCountRegex: the number before it counts episodes ("Season 2 - 22
 // Episodes").
 var episodeCountRegex = regexp.MustCompile(`^(?i:episodes|eps)(?:\W|$)`)
@@ -744,6 +749,14 @@ func parseTitleYearEpisodesAt(input string) (string, model.Year, model.Episodes,
 		// "S01 - 04 (1976 - 1981)" names seasons, not episode 4.
 		if match[6] != "" && len(episodes[season]) == 1 && seasonYearsRegex.MatchString(rest) {
 			episodes = model.ParseEpisodes("S" + match[5] + "-S" + match[6])
+		}
+
+		if match[1]+match[6]+match[7]+match[8] == "" {
+			if tail := seasonTailRegex.FindStringSubmatch(rest); tail != nil {
+				season, _ = strconv.Atoi(match[5] + tail[1])
+				episode, _ := strconv.Atoi(tail[2] + tail[3])
+				episodes = model.Episodes{}.AddEpisode(season, episode)
+			}
 		}
 
 		return title, year, episodes, rest, start, nil

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Read seasons of three digits and episodes counted in words. `Show.S154E07` was stored as the whole of season 15, or without any season, and `Show.Season.1.03of12` as the whole of season 1, so a search for the episode did not find them.
+
 ## 7.4.2 — 2026-12-23
 
 - Load a page of releases through GraphQL in about half the time. External IDs and alternate names, which are most of the rows behind a page, are only read if the query asks for `attributes` or `externalLinks`. In a test with 420 releases of 2 million torrents, a page took 52 ms instead of 107.
