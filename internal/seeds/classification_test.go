@@ -1,6 +1,7 @@
 package seeds
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
@@ -61,6 +62,10 @@ func TestTrackerHealthRegistryCooldownAndFastestFirst(t *testing.T) {
 	reg.RecordSuccess("udp://fast:3", 40*time.Millisecond)
 	reg.RecordSuccess("udp://med:4", 200*time.Millisecond)
 	reg.RecordFailure("udp://dead:2", true)
+	if active := reg.SelectActive(urls, 2, true); len(active) != 4 {
+		t.Fatalf("a single failure must not rest a tracker: %v", active)
+	}
+	reg.RecordFailure("udp://dead:2", true)
 
 	active := reg.SelectActive(urls, 2, true)
 	if len(active) != 3 {
@@ -71,7 +76,7 @@ func TestTrackerHealthRegistryCooldownAndFastestFirst(t *testing.T) {
 	}
 
 	// Even if all trackers fail, minQuorum trackers remain eligible so the pool recovers.
-	for _, u := range urls {
+	for _, u := range slices.Concat(urls, urls) {
 		reg.RecordFailure(u, true)
 	}
 	quorumActive := reg.SelectActive(urls, 2, true)

@@ -224,10 +224,15 @@ type sweepLane struct{ table, join, due string }
 
 const ledgerRange = "s.info_hash > $1 AND s.info_hash <= $2"
 
+// OFFSET 0 makes PostgreSQL look in the ledger first: nearly every row is in it,
+// and the admission rules cost far more than the lookup.
 var neverLane = sweepLane{
 	table: "torrents",
-	join:  "torrents t",
-	due:   "NOT EXISTS (SELECT 1 FROM torrent_tracker_seeds s WHERE s.info_hash = t.info_hash AND " + ledgerRange + ")",
+	join: `(SELECT t.info_hash, t.name, t.private FROM torrents t
+  WHERE t.info_hash > $1 AND t.info_hash <= $2
+    AND NOT EXISTS (SELECT 1 FROM torrent_tracker_seeds s WHERE s.info_hash = t.info_hash AND ` + ledgerRange + `)
+  ORDER BY t.info_hash OFFSET 0) t`,
+	due: "TRUE",
 }
 
 // minSweepWindow is the fewest rows one sweep step reads.

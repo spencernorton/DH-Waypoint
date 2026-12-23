@@ -85,6 +85,7 @@ type Scraper struct {
 	// Test seams standing in for the network.
 	scrape    func(context.Context, string, []infohash.T) ([]scrapeItem, error)
 	preflight func(context.Context, string) error
+	resolver  *net.Resolver // nil is the system's
 }
 
 // NewScraper builds a Scraper. metrics may be nil (the CLI path constructs its
@@ -126,8 +127,9 @@ type chunkScrapeFunc func(ctx context.Context, chunk []infohash.T) ([]scrapeItem
 
 // trackerPool is the set of trackers that passed preflight, reused for one batch.
 type trackerPool struct {
-	s     *Scraper
-	conns []*trackerConn
+	s      *Scraper
+	conns  []*trackerConn
+	failed []string // did not even connect
 }
 
 // trackerConn is one tracker's state for the length of a batch.
@@ -155,7 +157,6 @@ func (s *Scraper) open(ctx context.Context) (*trackerPool, error) {
 			c, err := s.connect(ctx, u)
 			if err != nil {
 				s.trackerResult(u, "error")
-				s.health.RecordFailure(u, s.cooldownActive())
 				s.logger.Debugw("seeds: tracker preflight failed", "tracker", u, "err", err)
 				return
 			}
@@ -164,9 +165,11 @@ func (s *Scraper) open(ctx context.Context) (*trackerPool, error) {
 	}
 	wg.Wait()
 	p := &trackerPool{s: s}
-	for _, c := range conns {
+	for i, c := range conns {
 		if c != nil {
 			p.conns = append(p.conns, c)
+		} else {
+			p.failed = append(p.failed, urls[i])
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -197,14 +200,21 @@ func (s *Scraper) connect(ctx context.Context, trackerURL string) (*trackerConn,
 	return &trackerConn{url: trackerURL, scrape: scrape, close: closeClient}, nil
 }
 
-// close releases the clients and rests every tracker that was dropped or never
-// answered. A small batch ends before a dead tracker reaches the drop limit.
+// close releases the clients and records a failure for every tracker that was
+// dropped or never answered. A small batch ends before a dead tracker reaches the
+// drop limit. When nobody answered, the fault is most likely on this side.
 func (p *trackerPool) close() {
+	failed := p.failed
 	for _, c := range p.conns {
 		if !c.live() || c.silent() {
-			p.s.health.RecordFailure(c.url, p.s.cooldownActive())
+			failed = append(failed, c.url)
 		}
 		c.close()
+	}
+	if n, _ := p.responded(); n > 0 {
+		for _, u := range failed {
+			p.s.health.RecordFailure(u, p.s.cooldownActive())
+		}
 	}
 }
 
@@ -354,18 +364,15 @@ func (s *Scraper) initNetworkTracker(ctx context.Context, trackerURL string) (ch
 		return nil, nil, errors.New("seeds: empty tracker host")
 	}
 	if net.ParseIP(host) == nil {
-		probeTimeout := 5 * time.Second
-		if s.cfg.ScrapeTimeout > 0 && s.cfg.ScrapeTimeout < probeTimeout {
-			probeTimeout = s.cfg.ScrapeTimeout
+		ip, err := s.resolve(ctx, host)
+		if err != nil {
+			return nil, nil, err
 		}
-		resolveCtx, resolveCancel := context.WithTimeout(ctx, probeTimeout)
-		_, dnsErr := net.DefaultResolver.LookupIPAddr(resolveCtx, host)
-		resolveCancel()
-		if dnsErr != nil {
-			return nil, nil, dnsErr
+		if u.Scheme == "udp" { // every other scheme needs its name or address family
+			u.Host = net.JoinHostPort(ip.String(), u.Port())
 		}
 	}
-	cl, err := tracker.NewClient(trackerURL, tracker.NewClientOpts{})
+	cl, err := tracker.NewClient(u.String(), tracker.NewClientOpts{})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -381,6 +388,27 @@ func (s *Scraper) initNetworkTracker(ctx context.Context, trackerURL string) (ch
 		return items, nil
 	}
 	return connected, func() { _ = cl.Close() }, nil
+}
+
+// resolve looks a tracker up once per batch: given a name, the client would ask
+// again for every packet, while the torrents in it are locked. A lost query is
+// repeated here because Go's resolver waits five seconds before it does.
+func (s *Scraper) resolve(ctx context.Context, host string) (net.IP, error) {
+	var addrs []net.IPAddr
+	var err error
+	for range 3 {
+		tryCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		addrs, err = s.resolver.LookupIPAddr(tryCtx, host)
+		cancel()
+		if err == nil || ctx.Err() != nil {
+			break
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	v4 := slices.IndexFunc(addrs, func(a net.IPAddr) bool { return a.IP.To4() != nil })
+	return addrs[max(0, v4)].IP, nil
 }
 
 func isImmediateUnreachableErr(err error) bool {

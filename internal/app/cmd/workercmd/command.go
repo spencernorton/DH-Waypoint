@@ -5,14 +5,17 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/worker"
 	"github.com/urfave/cli/v2"
 	"go.uber.org/fx"
+	"gorm.io/gorm"
 )
 
 type Params struct {
 	fx.In
 	Workers worker.Registry
+	DB      lazy.Lazy[*gorm.DB]
 }
 
 type Result struct {
@@ -46,6 +49,11 @@ func New(p Params) (Result, error) {
 						if err := p.Workers.Enable(ctx.StringSlice("keys")...); err != nil {
 							return err
 						}
+					}
+					// Opening the database applies pending migrations. Workers
+					// with their own pool would otherwise run on the old schema.
+					if _, err := p.DB.Get(); err != nil {
+						return err
 					}
 					if err := p.Workers.Start(ctx.Context); err != nil {
 						return err

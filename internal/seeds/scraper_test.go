@@ -1,8 +1,11 @@
 package seeds
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"net"
 	"net/url"
 	"strings"
 	"sync"
@@ -312,6 +315,23 @@ func TestSmallBatchRestsSilentTracker(t *testing.T) {
 	require.Equal(t, 1, r.scraper.health.byURL["udp://dead.invalid:80"].consecutiveFails)
 }
 
+// When nobody answers, the network on this side is down. Resting the trackers
+// for that would leave the next refresh with too few of them.
+func TestOutageRestsNoTracker(t *testing.T) {
+	r := openRunner(trackerConfig("a", "b"))
+	r.scraper.scrape = func(context.Context, string, []infohash.T) ([]scrapeItem, error) {
+		return nil, errors.New("udp timeout")
+	}
+	for range 2 {
+		_, err := r.scrapeAndPersist(context.Background(), testHashes(1), false, false)
+		require.ErrorIs(t, err, ErrAllTrackersUnreachable)
+		r.scraper.preflight = func(context.Context, string) error { return errors.New("no such host") }
+	}
+	for url, st := range r.scraper.health.byURL {
+		require.Zero(t, st.consecutiveFails, url)
+	}
+}
+
 func TestLockConflictRetriesPacketAtTheEnd(t *testing.T) {
 	r := openRunner(trackerConfig("a"))
 	r.cfg.Concurrency = 1
@@ -416,4 +436,69 @@ func TestQuorumMet(t *testing.T) {
 			t.Errorf("quorumMet(%d, %d) = %v, want %v", tc.responded, tc.configured, got, tc.want)
 		}
 	}
+}
+
+// udpServer answers each packet with reply's result; nil leaves it unanswered.
+func udpServer(t *testing.T, reply func(req []byte) []byte) string {
+	t.Helper()
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, from, err := conn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if out := reply(buf[:n]); out != nil {
+				_, _ = conn.WriteTo(out, from)
+			}
+		}
+	}()
+	return conn.LocalAddr().String()
+}
+
+// A tracker is looked up once per batch, and a lost query does not cost its answers.
+func TestNetworkTrackerSurvivesLostLookupAndAsksOnce(t *testing.T) {
+	be := binary.BigEndian
+	var queries atomic.Int32
+	dns := udpServer(t, func(q []byte) []byte {
+		if queries.Add(1) <= 2 {
+			return nil // the first A and AAAA queries are lost
+		}
+		end := 12 + bytes.IndexByte(q[12:], 0) + 5 // header, name, type and class
+		out := append([]byte{q[0], q[1], 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0}, q[12:end]...)
+		if be.Uint16(q[end-4:]) == 1 { // A record
+			out[7] = 1
+			out = append(out, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1)
+		}
+		return out
+	})
+	_, port, err := net.SplitHostPort(udpServer(t, func(q []byte) []byte {
+		if be.Uint32(q[8:]) == 0 { // connect: action, transaction, connection id
+			return append(append(make([]byte, 4), q[12:16]...), 0, 0, 0, 0, 0, 0, 0, 1)
+		}
+		out := append([]byte{0, 0, 0, 2}, q[12:16]...)
+		for range (len(q) - 16) / 20 {
+			out = append(out, 0, 0, 0, 5, 0, 0, 0, 7, 0, 0, 0, 3) // seeders, completed, leechers
+		}
+		return out
+	}))
+	require.NoError(t, err)
+
+	s := NewScraper(Config{ScrapeTimeout: 3 * time.Second}, nil, zap.NewNop().Sugar())
+	s.resolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, "udp4", dns)
+	}}
+	c, err := s.connect(context.Background(), "udp://tracker.test:"+port+"/announce")
+	require.NoError(t, err)
+	defer c.close()
+	asked := queries.Load()
+	for range 3 {
+		got, err := c.scrape(context.Background(), make([]infohash.T, 2))
+		require.NoError(t, err)
+		require.Equal(t, []scrapeItem{{Seeders: 5, Leechers: 3, Completed: 7}, {Seeders: 5, Leechers: 3, Completed: 7}}, got)
+	}
+	require.Equal(t, asked, queries.Load(), "a packet must not cost another lookup")
 }
