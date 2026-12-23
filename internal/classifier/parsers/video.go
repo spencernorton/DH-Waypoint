@@ -291,34 +291,34 @@ var primaryVideoExts = map[string]bool{
 	"wmv": true, "ts": true, "m2ts": true, "webm": true, "mpg": true, "mpeg": true,
 }
 
-func fallbackNameFromPrimaryVideoFile(torrent model.Torrent) string {
-	if !genericFolderNameRegex.MatchString(strings.TrimSpace(torrent.Name)) || len(torrent.Files) == 0 {
-		return torrent.Name
+// fallbackNameFromPrimaryVideoFile names a torrent called "Season 1" or the like
+// after its largest video, and reports whether that is one of several.
+func fallbackNameFromPrimaryVideoFile(torrent model.Torrent) (name string, pack bool) {
+	if !genericFolderNameRegex.MatchString(strings.TrimSpace(torrent.Name)) {
+		return torrent.Name, false
 	}
-	bestPath := ""
-	var bestSize uint
-	for _, f := range torrent.Files {
-		base := f.Path
-		if idx := strings.LastIndexAny(base, "/\\"); idx >= 0 {
-			base = base[idx+1:]
-		}
-		dot := strings.LastIndexByte(base, '.')
-		if dot <= 0 || dot >= len(base)-1 {
-			continue
-		}
-		ext := strings.ToLower(base[dot+1:])
-		if !primaryVideoExts[ext] {
-			continue
-		}
-		if bestPath == "" || f.Size > bestSize {
-			bestSize = f.Size
-			bestPath = base[:dot]
-		}
+	name, videos := primaryVideoFile(torrent)
+	if name == "" {
+		return torrent.Name, false
 	}
-	if bestPath == "" {
-		return torrent.Name
+	return name, videos > 1
+}
+
+// StoredEpisodes returns the episodes to store for a parsed torrent. A pack
+// called "Season 1" or the like is parsed by the name of its largest video. Its
+// episode helps to tell shows of the same name apart, but the pack is a season.
+func StoredEpisodes(torrent model.Torrent, episodes model.Episodes) model.Episodes {
+	if len(episodes) == 0 {
+		return episodes
 	}
-	return bestPath
+	if _, pack := fallbackNameFromPrimaryVideoFile(torrent); !pack {
+		return episodes
+	}
+	seasons := make(model.Episodes, len(episodes))
+	for season := range episodes {
+		seasons.AddSeason(season)
+	}
+	return seasons
 }
 
 func stripSiteNoisePrefixV2(name string) string {
@@ -797,7 +797,7 @@ func ParseVideoContentWithOptions(
 ) (classification.ContentAttributes, error) {
 	sourceName := torrent.Name
 	if opts.NoiseV2 {
-		sourceName = fallbackNameFromPrimaryVideoFile(torrent)
+		sourceName, _ = fallbackNameFromPrimaryVideoFile(torrent)
 	}
 	stripped := stripSiteNoisePrefix(sourceName)
 	if opts.NoiseV2 {

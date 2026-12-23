@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/spencernorton/DH-Waypoint/internal/anime"
+	"github.com/spencernorton/DH-Waypoint/internal/classifier/parsers"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dhtms"
 	"github.com/spencernorton/DH-Waypoint/internal/database/filebundles"
@@ -158,7 +159,7 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 		ContentSource:   model.NewNullString(content.Source),
 		ContentID:       model.NewNullString(content.ID),
 		Languages:       langs,
-		Episodes:        attrs.Episodes,
+		Episodes:        parsers.StoredEpisodes(rel.Torrent, attrs.Episodes),
 		VideoResolution: attrs.VideoResolution,
 		VideoSource:     attrs.VideoSource,
 		VideoCodec:      attrs.VideoCodec,
@@ -175,6 +176,7 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 		Torrent:         rel.Torrent, // retain bounded file paths for UpdateTsv
 		Content:         content,
 	}
+	tc.ReleaseAttributes = attrs.ReleaseAttributes
 	if rel.ProcessorResult.Proposal != nil && rel.ProcessorResult.Proposal.Language != nil {
 		ea := rel.ProcessorResult.Proposal.Language.EnglishAudio
 		if ea == "dub" || ea == "sub" || ea == "none" {

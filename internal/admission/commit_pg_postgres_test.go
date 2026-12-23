@@ -303,6 +303,23 @@ func TestPGCommitterDirectAudioGUCAndRollbackPostgres(t *testing.T) {
 			meta.Identities.Canonical().Bytes()).Scan(&undated).Error)
 		require.True(t, undated)
 
+		// The largest video of a pack names one episode; the pack is the season.
+		meta = makeValidatedTorrent(705, "Season 2", false, []mi.FileInfo{
+			{Path: []string{"Synthetic.Nightly.S02E07.1080p.WEB.DDP5.1.mkv"}, Length: 900_000_000},
+			{Path: []string{"Synthetic.Nightly.S02E08.1080p.WEB.DDP5.1.mkv"}, Length: 800_000_000},
+		}, 0)
+		torrent = model.TorrentFromMetadata(meta, "dht", false, 256)
+		mapped, err = mapper.Map(ctx, MapCandidate{Torrent: torrent, ContentType: model.ContentTypeTvShow})
+		require.NoError(t, err)
+		require.Equal(t, "S02E07", mapped.Attributes.Episodes.String())
+		result.JobID = strings.Repeat("7", 64)
+		commitTV()
+		var pack string
+		require.NoError(t, gdb.Raw(`SELECT concat_ws(' ', episodes, release_attributes->'audioFormats', release_attributes->>'audioChannels')
+			FROM torrent_contents WHERE info_hash = ?`,
+			meta.Identities.Canonical().Bytes()).Scan(&pack).Error)
+		require.Equal(t, `{"2": {}} ["EAC3"] 5.1`, pack)
+
 		// A repeat fetch refreshes what later matches are decided on.
 		for _, seasons := range []string{"2", "3"} {
 			mapped.Content.VoteCount = model.NewNullUint(40)

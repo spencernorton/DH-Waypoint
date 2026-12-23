@@ -47,6 +47,7 @@ func (s *Store) CoreParse(_ context.Context, req v1.CoreParseRequest) (v1.CorePa
 	if err != nil {
 		return v1.CoreParseResponse{}, err
 	}
+	parsed.Episodes = parsers.StoredEpisodes(t, parsed.Episodes)
 	ex := v1.Extraction{
 		Title: parsed.BaseTitle.String,
 		Year:  int(parsed.Date.Year),

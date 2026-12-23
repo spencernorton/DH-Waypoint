@@ -123,17 +123,10 @@ func IsValidPaddingPath(attr string, pathParts []string) bool {
 		return false
 	}
 
-	// Case 1: BEP 47 ".pad/<digits>" (must be immediate parent of a strictly numeric filename).
+	// Case 1: BEP 47 ".pad/<digits>", or ".pad/<number>_<size>" as BiglyBT writes it.
+	// ".pad" must be the immediate parent.
 	if padIdx >= 0 {
-		if padIdx != len(pathParts)-2 || len(base) == 0 {
-			return false
-		}
-		for i := 0; i < len(base); i++ {
-			if base[i] < '0' || base[i] > '9' {
-				return false
-			}
-		}
-		return true
+		return padIdx == len(pathParts)-2 && strings.Trim(base, "0123456789_") == ""
 	}
 
 	dot := strings.LastIndexByte(lowerBase, '.')

@@ -89,7 +89,7 @@ func primaryVideoFile(torrent model.Torrent) (name string, videos int) {
 	var sizes []uint
 	var largest uint
 	for _, f := range torrent.Files {
-		base := path.Base(f.Path)
+		base := f.Path[strings.LastIndexAny(f.Path, `/\`)+1:]
 		ext := path.Ext(base)
 		if !primaryVideoExts[strings.ToLower(strings.TrimPrefix(ext, "."))] {
 			continue
