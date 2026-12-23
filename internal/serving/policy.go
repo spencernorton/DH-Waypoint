@@ -474,6 +474,18 @@ func (p *Policy) reviewedAudioSQL() string {
 	return ""
 }
 
+// reviewedBookLanguageSQL keeps books hidden from an English-only audio listing
+// until their text is reviewed too: a book has no audio verdict to check.
+func (p *Policy) reviewedBookLanguageSQL() string {
+	if p.RequiresBookEnglishText() {
+		return " AND review.release_text_lang_v1 = 'english'"
+	}
+	if p.RequiresEnglishMainAudio() {
+		return " AND FALSE"
+	}
+	return ""
+}
+
 func reviewAudienceSQL(alias string, audience Audience) string {
 	if NormalizeAudience(audience) == AudienceMemberOnly {
 		return " AND " + alias + ".audience IN ('public','member_only')"
@@ -486,16 +498,17 @@ func reviewAudienceSQL(alias string, audience Audience) string {
 //   - video (or NULL legacy): preserves exact audio contract, enforces
 //     lockContentType when approved_content_type is set, and blocks legacy NULL
 //     reviews from serving ebook/game rows as video.
-//   - book: requires single-type torrent_contents = 'ebook' + optional English text check.
+//   - book: requires single-type torrent_contents = 'ebook' + optional English text check;
+//     hidden when English main audio is required without that check.
 //   - game_rom: requires single-type torrent_contents = 'game' (member_only enforced by trigger & audience gate).
 //   - game_pc: requires single-type torrent_contents = 'game' AND live active origin_pins join
 //     bound to review.info_hash (plus matching info_hash_v2 on hybrid torrents),
 //     origin_enabled=true, and first_seen_utc <= CURRENT_TIMESTAMP - minPinAgeHours.
+//
+// The video test is written without COALESCE because PostgreSQL has no statistics
+// for that expression: it expected one row instead of millions, and pages timed out.
 func (p *Policy) reviewedFamilyGateSQL() string {
-	bookLang := ""
-	if p.RequiresBookEnglishText() {
-		bookLang = " AND review.release_text_lang_v1 = 'english'"
-	}
+	bookLang := p.reviewedBookLanguageSQL()
 	minPinHours := p.gamePCMinPinAgeHours
 	if minPinHours < 24 {
 		minPinHours = 24
@@ -506,7 +519,7 @@ func (p *Policy) reviewedFamilyGateSQL() string {
 		` OR (review.approved_content_type IN ('movie','tv_show')` + lockContentType + `))`
 
 	return fmt.Sprintf(` AND (
-  (COALESCE(review.approved_family, 'video') = 'video'%s%s)
+  ((review.approved_family IS NULL OR review.approved_family = 'video')%s%s)
   OR (review.approved_family = 'book' AND review.approved_content_type = 'ebook'%s%s)
   OR (review.approved_family = 'game_rom' AND review.approved_content_type = 'game'%s)
   OR (review.approved_family = 'game_pc' AND review.approved_content_type = 'game'%s
@@ -706,10 +719,7 @@ func (p *Policy) PayloadExpirySQL(table string) (clause.Expr, bool) {
 	validateServingTable(table)
 	root := table + ".info_hash"
 	idSQL, idVars := p.publicationIdentitySQL()
-	bookLang := ""
-	if p.RequiresBookEnglishText() {
-		bookLang = " AND review.release_text_lang_v1 = 'english'"
-	}
+	bookLang := p.reviewedBookLanguageSQL()
 	nonAVPublicBookSQL := `CASE WHEN EXISTS (
   SELECT 1 FROM processor_publication_reviews review
   JOIN processor_publication_sources reviewed_t ON reviewed_t.info_hash=review.info_hash
