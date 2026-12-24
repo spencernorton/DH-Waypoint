@@ -2736,7 +2736,9 @@ impl EngineHost {
         // policy batch can acknowledge on the old engine after swap.
         let _ = cur.policy.freeze_for_reload();
         let scrub_all = cur.policy.tombstoned_count() > 0
-            || self.scrub_pending.load(std::sync::atomic::Ordering::Acquire);
+            || self
+                .scrub_pending
+                .load(std::sync::atomic::Ordering::Acquire);
         self.engine.store(Arc::new(next_eng));
         drop(cur);
         let wal_res = prune_old_wal_dirs(&self.wal_dir, resp.generation_id, scrub_all);
@@ -2806,7 +2808,9 @@ impl EngineHost {
             num_docs: next_eng.core.num_docs,
             pg_lsn,
         };
-        let retry_scrub = self.scrub_pending.load(std::sync::atomic::Ordering::Acquire);
+        let retry_scrub = self
+            .scrub_pending
+            .load(std::sync::atomic::Ordering::Acquire);
         self.engine.store(Arc::new(next_eng));
         let wal_res = prune_old_wal_dirs(&self.wal_dir, resp.generation_id, retry_scrub);
         if retry_scrub {
