@@ -85,7 +85,7 @@ func TestBootstrapStore_skipsMalformedLines(t *testing.T) {
 		// Not public: a snapshot must not point the crawler at the
 		// operator's own network, nor at IPv6 on an IPv4-only DHT.
 		"127.0.0.1:5432\n" +
-		netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 168, 1, 10}), 6881).String() + "\n" + // a LAN address
+		netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 168, 1, 1}), 6881).String() + "\n" + // a LAN address
 		"[2001:db8::1]:6881\n"
 	require.NoError(t, os.WriteFile(path, []byte(body), 0o644))
 
