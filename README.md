@@ -72,6 +72,9 @@ saturation, and Grafana dashboards ship in [`observability/`](observability/).
 
 ## Install
 
+> [!WARNING]
+> **Run the DHT crawler behind a VPN with a killswitch.** DH-Waypoint joins the public BitTorrent DHT and fetches torrent metadata (`BEP-9`) directly from swarm peers. Third-party swarm monitors (including anti-CSAM and copyright monitoring groups) log every IP that connects to a swarm and frequently treat metadata fetchers identically to downloaders — before any post-fetch classifier sees the torrent's title. Do not crawl the public DHT from an unprotected residential IP. See [security](docs/operations/security.md#dht-and-ip-exposure), [CSAM defence](docs/csam-defense.md), and the [legal disclaimer](docs/legal/disclaimer.md).
+
 ### Docker — Docker Compose
 
 ```sh

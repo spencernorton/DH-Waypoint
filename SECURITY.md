@@ -82,51 +82,70 @@ findings are credited in `SECURITY.md` once a fix has shipped.
 ## CSAM defense
 
 A DHT crawler must connect to swarms to fetch metadata, so the operator's
-IP is briefly visible to peer-tracking services in every swarm dh-waypoint
-fetches from — including swarms hosting CSAM. We close that exposure
-window for **community-known** infohashes via a layered defense:
+egress IP is briefly visible to peer-tracking and monitoring services in
+every swarm DH-Waypoint fetches from — including swarms hosting CSAM —
+before any post-fetch filter can inspect the torrent name or files.
+**Operators should always run DHT crawler egress behind a VPN with a
+killswitch** rather than an unprotected residential IP.
+
+We close the swarm-exposure window for locally-observed and
+community-known infohashes via a layered defense:
 
 1. **Pre-fetch infohash blocklist** (`internal/csamblocklist`) — an
-   in-memory bloom filter of SHA-256-of-(SHA-1 infohash) double-hashes
-   loaded from configurable feed URLs. Every DHT-discovered infohash is
-   double-hashed and tested against the filter **before** any BEP-9
-   metadata fetch is initiated. A match short-circuits the pipeline,
-   so the operator's IP never touches the swarm.
-2. **Defense-in-depth re-check** at the BEP-9 fetch site, in case a
-   feed refresh introduced the hash after triage.
-3. **Post-fetch CEL classifier** (`keywords.banned` in
-   `internal/classifier/classifier.core.yml`, `PROCESSING_MODE=full`
-   only) catches first-observation hashes that aren't yet in any
-   community feed: title and file paths are matched against a
-   banned-keyword list and the classifier decides to delete the torrent.
-   Catalogue removal and crawler blocking are disabled in current
-   releases, so that delete is held, counted by
-   `dh_waypoint_classifier_delete_held_total`, and nothing is removed or
-   added to this instance's bloom filter
-   ([catalogue removal](docs/OPERATIONS.md#catalogue-removal)).
-4. **Self-export** (`csamblocklist.Exporter`) re-checks the
-   banned-keyword regex on every classifier delete decision, held or
-   not, and on match appends the double-hash to a local JSONL log. An
-   optional outbound POST to a community collection endpoint contributes
-   the observation back into the feeds other operators consume at step 1.
+   in-memory bloom filter of `SHA-256` double-hashes loaded
+   synchronously (fail-closed for local observations) from
+   `csam_local_observations` and any configured external feed URLs
+   before DHT crawling starts. Every discovered infohash is checked at
+   discovery (`acceptDiscoveredHash`) and triage **before** any
+   `get_peers`, DHT `scrape`, or `BEP-9` metadata request is initiated.
+   Pre-fetch rejects never write raw infohashes to PostgreSQL verdicts.
+2. **Defense-in-depth egress re-checks** at `get_peers`, DHT `scrape`,
+   and `BEP-9` metainfo fetch, in case a feed refresh or local
+   observation added the hash while it was buffered in a channel.
+3. **Unconditional built-in banned-keyword check & stored-row cleanup**
+   (active in **every** `PROCESSING_MODE`, with no disable switch) —
+   fetches, `/import` items, and quarantine restores matching the
+   built-in `keywords.banned` list in
+   `internal/classifier/classifier.core.yml` are dropped before storage;
+   stored matches are removed atomically by the processor and one-time
+   background sweep (`CSAM_SWEEP_MODE=apply` by default; operator-owned
+   protected false positives are held rather than deleted). Every
+   dropped or removed match has its double-hash persisted to
+   `csam_local_observations` so future discoveries are blocked at step 1
+   across restarts.
+4. **Stage-1 processor CSAM exclusions** (`ADMISSION_MODE=mapped_only`)
+   — when an external Stage-1 processor excludes a never-stored
+   candidate with one of the documented canonical CSAM exclusion codes,
+   DH-Waypoint caches it under `ReasonCSAM`, records its double-hash
+   locally in `csam_local_observations` and the local JSONL log
+   (`reason: "processor_csam"`, never POSTed to upstream community
+   feeds), and withholds it from offline telemetry.
+5. **Self-export** (`csamblocklist.Exporter`) appends only the
+   double-hash (never the raw infohash, title, or file paths) to a local
+   JSONL log. An optional outbound POST to a community collection
+   endpoint contributes core-verified `banned_keyword` observations back
+   into feeds other operators consume at step 1.
 
 The double-hash function (`internal/csamblocklist/doublehash.go`) is
-**SHA-256 of the raw 20-byte SHA-1 infohash bytes**. The hex form is
-the only on-the-wire encoding for both feeds and the local log.
+**SHA-256 of the raw complete torrent identity bytes** (20-byte SHA-1
+for v1 or 32-byte SHA-256 for v2). The 64-char lowercase hex form is the
+only on-the-wire encoding for both feeds and the local log.
 
-The defense **converges, it does not eliminate**: the first time any
-network observes a new CSAM infohash, one BEP-9 fetch happens before
-the post-fetch defense fires. That observation propagates back into
-community feeds via self-export. Subsequent observations (anywhere)
-are rejected pre-fetch.
+The defense **converges, it does not eliminate**: the first time a
+network observes a new CSAM infohash that is not yet in any configured
+feed, one `BEP-9` fetch happens before the post-fetch defense fires.
+That observation persists locally and can propagate into community feeds
+via opt-in self-export so subsequent observations are rejected
+pre-fetch.
 
-The raw infohash is **never** written to disk by the export pipeline.
-The local JSONL log only contains double-hashes — its leak does not
-re-expose the underlying CSAM infohashes.
+The raw infohash is **never** written to disk by the export pipeline or
+by pre-fetch verdict recording. The local JSONL log and
+`csam_local_observations` only contain double-hashes — their leak does
+not re-expose underlying CSAM infohashes.
 
 See [`docs/csam-defense.md`](docs/csam-defense.md) for the full
 architecture, wire format, operator config, and metric surface.
-Inspired by upstream issue
+Inspired by upstream discussion
 [bitmagnet-io/bitmagnet#494](https://github.com/bitmagnet-io/bitmagnet/discussions/494).
 
 ## Hall of fame

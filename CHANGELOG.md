@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Start the `csamblocklist` worker deterministically before `dht_crawler` and all other workers in `internal/worker` (stopping in reverse order), closing a map-iteration startup race where DHT crawling could start before `csam_local_observations` finished loading fail-closed.
+- Stop recording raw plaintext infohashes in `torrent_verdict_state` and `torrent_verdict_events` on pre-fetch CSAM blocklist rejects so the one-way double-hash blocklist cannot accumulate a plaintext CSAM hash table in PostgreSQL.
+- Wire canonical Stage-1 processor CSAM exclusions in `ADMISSION_MODE=mapped_only` into `negcache.ReasonCSAM`, local-only `csamblocklist.Manager.Observe` (`source=admission_processor`, logged locally with `reason=processor_csam` and never POSTed to upstream feeds), and fail-safe offline telemetry suppression across full and 160-bit wire identities.
+- Add defense-in-depth pre-fetch CSAM egress checks in DHT `get_peers` and `scrape` (including full 32-byte v2 identities) alongside discovery, triage, and `BEP-9` metadata fetch; classify post-fetch v2 CSAM blocklist hits as `ReasonCSAM` / `errCsamBlocklistBlocked`; and count only pre-fetch crawler blocks in `dh_waypoint_csam_blocklist_prefetch_blocks_total` (excluding `/import` and post-fetch checks, and removing duplicate Stage-0 `lookups_total` calls).
+- Add prominent upfront VPN and swarm-monitoring warnings in `README.md`, `docs/quickstart.md`, `docs/operations/security.md`, `docs/legal/disclaimer.md`, and `SECURITY.md`, and reconcile `SECURITY.md`, `docs/operations/security.md`, `docs/csam-defense.md`, `docs/legal/disclaimer.md`, `docs/processors/v1.md`, and `docs/reference/metrics.md` with current CSAM defense behavior.
+
 ## 7.5.0 — 2026-12-23
 
 - Add deterministic ebook bibliographic parsing (checksum-verified ISBN-10/ISBN-13 normalization, format, series, author, and honest language detection), an opt-in Open Library HTTP client and high-precision Stage 2 `BookCatalogMapper` with strict abstention guards, canonical book metadata sources (`openlibrary`, `isbn`, `hardcover`), and upgraded Torznab `t=book` support (`isbn` parameter, `7020` `Books/EBook` subcategory, and `author`, `booktitle`, and `isbn` response attributes).

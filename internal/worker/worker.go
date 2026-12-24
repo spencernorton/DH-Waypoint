@@ -193,13 +193,28 @@ func (r *registry) DisableAll() {
 
 var ErrNoWorkersEnabled = errors.New("no workers enabled")
 
+// orderedWorkerKeys returns a deterministic startup order for registered
+// workers. "csamblocklist" always runs first so local observations and any
+// initial blocklist refresh finish (and fail closed if local observations
+// cannot load) before the DHT crawler or any other worker begins network I/O.
+func (r *registry) orderedWorkerKeys() []string {
+	keys := slices.Collect(maps.Keys(r.workers))
+	sort.Strings(keys)
+	if idx := slices.Index(keys, "csamblocklist"); idx > 0 {
+		copy(keys[1:idx+1], keys[0:idx])
+		keys[0] = "csamblocklist"
+	}
+	return keys
+}
+
 func (r *registry) Start(ctx context.Context) error {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 
 	i := 0
 
-	for _, w := range r.workers {
+	for _, key := range r.orderedWorkerKeys() {
+		w := r.workers[key]
 		if w.Enabled() {
 			if w.Started() {
 				return fmt.Errorf("worker %s already started", w.Key())
@@ -231,7 +246,10 @@ func (r *registry) Stop(ctx context.Context) error {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 
-	for _, w := range r.workers {
+	keys := r.orderedWorkerKeys()
+	slices.Reverse(keys)
+	for _, key := range keys {
+		w := r.workers[key]
 		if w.Started() {
 			stopHook := w._hook().OnStop
 			if stopHook != nil {

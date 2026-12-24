@@ -74,7 +74,7 @@ type service struct {
 	// observations in memory only.
 	pool     lazy.Lazy[*pgxpool.Pool]
 	exporter interface {
-		export(context.Context, protocol.InfoHash)
+		export(context.Context, protocol.InfoHash, string, bool)
 	}
 
 	// observeMu keeps Refresh from saving a pending hash while the Observe
@@ -126,7 +126,7 @@ func New(cfg Config, logger *zap.SugaredLogger, metrics *Metrics, pool lazy.Lazy
 	s := NewService(cfg, logger, metrics).(*service)
 	s.pool = pool
 	s.exporter, _ = exp.(interface {
-		export(context.Context, protocol.InfoHash)
+		export(context.Context, protocol.InfoHash, string, bool)
 	})
 	return s
 }
@@ -138,6 +138,30 @@ func (s *service) IsBlocked(infoHash protocol.InfoHash) bool {
 		s.metrics.LookupsTotal.Inc()
 	}
 	return s.blocked(DoubleHash(infoHash))
+}
+
+func (s *service) isBlockedPrefetch(infoHash protocol.InfoHash) bool {
+	if !s.IsBlocked(infoHash) {
+		return false
+	}
+	if s.metrics != nil {
+		s.metrics.PrefetchBlocksTotal.Inc()
+	}
+	return true
+}
+
+// IsBlockedPrefetch checks whether infoHash is blocked on a pre-fetch crawler
+// path (discovery, get_peers, scrape, or BEP-9 egress) and increments
+// PrefetchBlocksTotal when blocked. Callers after metadata fetch should use
+// Manager.IsBlocked so post-fetch checks do not inflate pre-fetch metrics.
+func IsBlockedPrefetch(mgr Manager, infoHash protocol.InfoHash) bool {
+	if mgr == nil {
+		return false
+	}
+	if pm, ok := mgr.(interface{ isBlockedPrefetch(protocol.InfoHash) bool }); ok {
+		return pm.isBlockedPrefetch(infoHash)
+	}
+	return mgr.IsBlocked(infoHash)
 }
 
 func (s *service) blocked(dh [DoubleHashLen]byte) bool {
@@ -192,9 +216,20 @@ func (s *service) remember(ctx context.Context, source string, infoHashes []prot
 	if s.exporter == nil {
 		return
 	}
+	reason, allowUpstream := exportPolicyForSource(source)
 	for _, h := range fresh {
-		s.exporter.export(ctx, h)
+		s.exporter.export(ctx, h, reason, allowUpstream)
 	}
+}
+
+func exportPolicyForSource(source string) (reason string, allowUpstream bool) {
+	if source == "admission_processor" {
+		// External processor CSAM exclusions are persisted locally only —
+		// never POSTed to community upstream feeds — so a plugin false
+		// positive cannot poison shared feeds or block admission on HTTP I/O.
+		return "processor_csam", false
+	}
+	return "banned_keyword", true
 }
 
 // admit puts the hashes in the pending set and in the table, and returns

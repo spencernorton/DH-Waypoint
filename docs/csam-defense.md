@@ -8,10 +8,10 @@ A standard DHT crawler discovers infohashes via DHT `get_peers` / `announce_peer
 
 That post-fetch decision is too late for one specific concern. Peer-tracking services (e.g. "I know what you download") record every IP they see participating in a swarm. By the time the classifier has the title, the operator's IP has already been seen connecting to the swarm. For most content this is fine — your IP appears in countless swarms — but for **CSAM** it is not acceptable under any operational tradeoff.
 
-The community discussion (originally [bitmagnet-io/bitmagnet#494](https://github.com/bitmagnet-io/bitmagnet/issues/494)) settled on a **double-hashed public blocklist** as the only credible defense:
+The community discussion (originally [bitmagnet-io/bitmagnet#494](https://github.com/bitmagnet-io/bitmagnet/discussions/494)) settled on a **double-hashed public blocklist** as the only credible defense:
 
 - A public list of plaintext CSAM infohashes would itself be a directory of CSAM. Distributing such a list is harmful.
-- A public list of **SHA-256-of-(SHA-1 infohash)** is one-way: receivers can compute the same double-hash on every infohash they discover and reject matches; nobody can run the list backwards to find content.
+- A public list of **SHA-256 of the raw infohash bytes** (20-byte SHA-1 for v1, 32-byte SHA-256 for v2) is one-way: receivers can compute the same double-hash on every infohash they discover and reject matches; nobody can run the list backwards to find content.
 
 This is the defense DH-Waypoint implements.
 
@@ -23,18 +23,19 @@ In execution order on every newly-discovered infohash:
 DHT discovery
     │
     ▼
-[1] csamblocklist.Manager.Filter ─── community-feed double-hashes
-    │   and this instance's own banned-keyword matches (see [3a])
-    │   reject pre-fetch
+[1] csamblocklist pre-fetch gates (discovery + triage) ─── community-feed
+    │   double-hashes and this instance's own observations (see [3a]/[3c])
+    │   reject pre-fetch with no raw infohash written to PostgreSQL verdicts
     │
     ▼
 [2] BlockingManager.Filter ─── this instance's own observations
     │   reject pre-fetch
     │
     ▼
-[3] BEP-9 metadata fetch ─── the swarm-touching network call
-    │   (defense-in-depth: csamblocklist.IsBlocked re-checks here
-    │   in case a feed refresh introduced the hash after triage)
+[3] DHT get_peers / scrape / BEP-9 metadata fetch ─── swarm-touching calls
+    │   (defense-in-depth: csamblocklist.IsBlockedPrefetch re-checks at
+    │   get_peers, scrape, and BEP-9 egress in case a feed refresh or
+    │   local observation added the hash after triage)
     │
     ▼
 [3a] Built-in banned-keyword check ─── every PROCESSING_MODE
@@ -53,6 +54,22 @@ DHT discovery
     │   a stored match".
     │
     ▼
+[3c] Stage-1 processor CSAM exclusion ─── ADMISSION_MODE=mapped_only
+    │   when an external Stage-1 processor excludes a never-stored
+    │   candidate with a canonical CSAM reason code (`csam`,
+    │   `csam_content`, `csam_exploitation`, `csam_violation`,
+    │   `csam_match`, `csam_blocked`, `child_exploitation`,
+    │   `child_sexual_abuse`, `child_sexual_exploitation`,
+    │   `underage_sexual`, `underage_sexual_content`), its full and
+    │   160-bit wire identities are negatively cached as `csam`, saved
+    │   as double-hashes in `csam_local_observations` (source
+    │   `admission_processor`), logged locally with reason
+    │   `processor_csam` (never POSTed upstream), and withheld from
+    │   offline telemetry. Non-canonical exclusion reasons mentioning
+    │   CSAM are also withheld from telemetry without modifying
+    │   `csam_local_observations`.
+    │
+    ▼
 [4] CEL classifier ─── post-fetch, sees the title + files
     │   (PROCESSING_MODE=full only)
     │   `keywords.banned` regex → ErrDeleteTorrent. [3b] has already
@@ -62,8 +79,7 @@ DHT discovery
     │   disabled, so nothing is removed or added to [2]
     │
     ▼
-[5] csamblocklist.Exporter.Record ─── re-checks banned-keyword regex,
-        appends double-hash to local JSONL log,
+[5] csamblocklist.Exporter ─── appends double-hash to local JSONL log,
         optional POST to community upstream
         (closes the loop: this instance's observation
          is published as a community-feed seed, so other
@@ -145,7 +161,7 @@ de47c9b27eb8d300dbb5f2c353e632c393262cf06340c4fa7f1b40c4cbd36f90
 - Non-conforming lines are counted as parse errors but do not abort ingest of the rest of the feed.
 - Maximum body size defaults to 64 MiB (~1M entries); configurable via `CSAM_BLOCKLIST_FEED_MAX_BYTES`.
 
-The double-hash function is **SHA-256 of the raw 20-byte SHA-1 infohash bytes** — not the hex-encoded string. Feeds using a different hash function will not match.
+The double-hash function is **SHA-256 of the raw complete torrent identity bytes** (20-byte SHA-1 for v1, or 32-byte SHA-256 for v2) — not the hex-encoded string. Feeds using a different hash function will not match.
 
 ## Operator config
 
@@ -161,7 +177,7 @@ The double-hash function is **SHA-256 of the raw 20-byte SHA-1 infohash bytes** 
 | `BLOOM_CAPACITY` | `1000000` | Bloom filter capacity. |
 | `BLOOM_FALSE_POSITIVE_RATE` | `0.001` | Target FPR. |
 | `EXPORT_ENABLED` | `true` | Self-export of confirmed observations. |
-| `EXPORT_FILE_PATH` | `data/csam-double-hashes.jsonl` | Local JSONL log path. |
+| `EXPORT_FILE_PATH` | `$XDG_CONFIG_HOME/csam/csam-double-hashes.jsonl` (or `data/csam-double-hashes.jsonl` when `XDG_CONFIG_HOME` is unset) | Local JSONL log path. |
 | `EXPORT_UPSTREAM_URL` | *(empty)* | Optional outbound POST endpoint. |
 | `EXPORT_UPSTREAM_AUTH_HEADER` | *(empty)* | Full `Authorization` header value. |
 | `EXPORT_UPSTREAM_TIMEOUT` | `10s` | Per-POST timeout. |
@@ -177,13 +193,13 @@ The double-hash function is **SHA-256 of the raw 20-byte SHA-1 infohash bytes** 
 
 All under namespace `dh_waypoint_csam_blocklist_`:
 
-- `prefetch_blocks_total` — counter. Hashes rejected pre-fetch.
+- `prefetch_blocks_total` — counter. Hashes rejected pre-fetch across discovery, triage, `get_peers`, `scrape`, and `BEP-9` egress (local observations and community feeds).
 - `lookups_total` — counter. Total hot-path lookups.
 - `feed_refresh_total{feed,outcome}` — counter. `outcome=success|error`.
 - `feed_refresh_duration_seconds{feed}` — histogram.
 - `feed_entries{feed}` — gauge. Per-feed entry count.
 - `entries` — gauge. Total entries across all feeds.
-- `keyword_matches_total{source}` — counter. Matches dropped before storage. `source=crawler|import`.
+- `keyword_matches_total{source}` — counter. Matches dropped before storage (`source=crawler|import|admission_processor`).
 - `stored_matches_total{source,outcome}` — counter. Stored matches handled. `source=processor|sweep`, `outcome=removed|hidden_protected`.
 - `sweep_rows_scanned{table}` — gauge. Rows the sweep has read in this pass. In a side table every row is read and only a row whose torrent is gone is tested.
 - `sweep_matches{table,outcome}` — gauge. Matches the sweep found in this pass. `outcome=removed|hidden_protected` with `apply`, `would_remove|would_hide_protected` with `dry_run`.
@@ -195,15 +211,15 @@ See [reference/metrics.md](reference/metrics.md) for the catalogue context.
 
 ## Self-export observation log
 
-When a torrent matches the built-in banned-keyword list, before storage ([3a]) or as a stored row the processor removes ([3b]), one JSONL line is appended to `EXPORT_FILE_PATH`:
+When a torrent matches the built-in banned-keyword list before storage ([3a]), is removed as a stored row ([3b]), or is excluded for CSAM by a Stage-1 processor ([3c]), one JSONL line is appended to `EXPORT_FILE_PATH`:
 
 ```json
 {"ts":"2026-04-27T03:14:15.926Z","double_hash":"de47c9b2...","reason":"banned_keyword"}
 ```
 
-The raw infohash is never written. The title and file paths are never written. The log itself is non-useful as a CSAM directory if it leaks: it is the same shape as a public feed.
+Stage-1 processor CSAM exclusions use `"reason":"processor_csam"` and are written only to the local JSONL log (never POSTed to `EXPORT_UPSTREAM_URL`). The raw infohash is never written. The title and file paths are never written. The log itself is non-useful as a CSAM directory if it leaks: it is the same shape as a public feed.
 
-If `EXPORT_UPSTREAM_URL` is set, the same JSON object is POSTed to the configured endpoint with `Content-Type: application/json` and the optional `Authorization` header. POST failures are counted + logged but do not affect the local append.
+If `EXPORT_UPSTREAM_URL` is set, core-verified `banned_keyword` observations are also POSTed to the configured endpoint with `Content-Type: application/json` and the optional `Authorization` header. POST failures are counted + logged but do not affect the local append.
 
 ## Testing the wiring
 
@@ -230,7 +246,7 @@ The operator should see `feed_entries{feed="localhost:18080/feed.txt"}=1` within
 
 ## Relationship to upstream
 
-The original issue is open at `bitmagnet-io/bitmagnet#494`. As of the DH-Waypoint fork (2026-04-24), there is no upstream movement on the proposal. This is DH-Waypoint's independent implementation. If upstream later ships a compatible mechanism, the wire format is intentionally simple (plain-text lowercase hex, one per line) so feed compatibility is likely.
+The original discussion is open at `bitmagnet-io/bitmagnet` [discussion #494](https://github.com/bitmagnet-io/bitmagnet/discussions/494). As of the DH-Waypoint fork (2026-04-24), there is no upstream movement on the proposal. This is DH-Waypoint's independent implementation. If upstream later ships a compatible mechanism, the wire format is intentionally simple (plain-text lowercase hex, one per line) so feed compatibility is likely.
 
 ## See also
 

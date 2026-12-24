@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
+	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/ktable"
 )
 
@@ -46,6 +48,10 @@ func (c *crawler) requestPeersForHash(
 	ctx context.Context,
 	req nodeHasPeersForHash,
 ) (infoHashWithPeers, error) {
+	if csamblocklist.IsBlockedPrefetch(c.csamBlocklist, protocol.InfoHashV1(req.infoHash)) {
+		c.discovery.observe("get_peers", "csam_blocked", 1)
+		return infoHashWithPeers{}, errCsamBlocklistBlocked
+	}
 	res, err := c.client.GetPeers(ctx, req.node, req.infoHash)
 	if err != nil {
 		c.kTable.BatchCommand(ktable.DropAddr{

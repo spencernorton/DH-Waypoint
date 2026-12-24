@@ -135,20 +135,26 @@ func (e *exporter) Record(ctx context.Context, t model.Torrent) {
 		}
 		return
 	}
-	e.export(ctx, t.InfoHash)
+	e.export(ctx, t.InfoHash, "banned_keyword", true)
 }
 
 // export writes one observation without testing anything. Callers have
-// already matched the torrent against the built-in banned-keyword list.
-func (e *exporter) export(ctx context.Context, infoHash protocol.InfoHash) {
+// already matched the torrent against the built-in banned-keyword list or a
+// canonical Stage-1 processor CSAM exclusion. allowUpstream gates outbound
+// POST to ExportUpstreamURL so only core-verified banned-keyword matches can
+// be contributed to community feeds.
+func (e *exporter) export(ctx context.Context, infoHash protocol.InfoHash, reason string, allowUpstream bool) {
 	if e.closed.Load() {
 		return
+	}
+	if reason == "" {
+		reason = "banned_keyword"
 	}
 
 	rec := observationRecord{
 		Timestamp:  time.Now().UTC().Format(time.RFC3339Nano),
 		DoubleHash: DoubleHashHex(infoHash),
-		Reason:     "banned_keyword",
+		Reason:     reason,
 	}
 
 	// Local JSONL append.
@@ -163,8 +169,8 @@ func (e *exporter) export(ctx context.Context, infoHash protocol.InfoHash) {
 		}
 	}
 
-	// Optional upstream POST.
-	if e.cfg.ExportUpstreamURL != "" {
+	// Optional upstream POST (core-verified banned-keyword matches only).
+	if allowUpstream && e.cfg.ExportUpstreamURL != "" {
 		if err := e.postUpstream(ctx, rec); err != nil {
 			if e.metrics != nil {
 				e.metrics.ExportTotal.WithLabelValues("upstream_err").Inc()
@@ -253,6 +259,6 @@ func (e *exporter) Close() error {
 
 type noOpExporter struct{}
 
-func (noOpExporter) Record(context.Context, model.Torrent)     {}
-func (noOpExporter) export(context.Context, protocol.InfoHash) {}
-func (noOpExporter) Close() error                              { return nil }
+func (noOpExporter) Record(context.Context, model.Torrent)                   {}
+func (noOpExporter) export(context.Context, protocol.InfoHash, string, bool) {}
+func (noOpExporter) Close() error                                            { return nil }

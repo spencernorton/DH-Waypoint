@@ -185,7 +185,7 @@ func (c *crawler) acceptDiscoveredHash(hash protocol.ID, now time.Time) bool {
 		return false
 	}
 	v1Hash := protocol.InfoHashV1(hash)
-	if c.csamBlocklist != nil && c.csamBlocklist.IsBlocked(v1Hash) {
+	if csamblocklist.IsBlockedPrefetch(c.csamBlocklist, v1Hash) {
 		c.discovery.observe("hash_discover", "csam_blocked", 1)
 		return false
 	}

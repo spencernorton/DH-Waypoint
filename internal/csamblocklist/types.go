@@ -25,12 +25,14 @@ type Manager interface {
 	// the call sites read consistently.
 	Filter(infoHashes []protocol.InfoHash) []protocol.InfoHash
 
-	// Observe remembers the identities of one torrent whose name or file
-	// paths matched the built-in banned-keyword list (see
-	// MatchesBannedKeyword). IsBlocked and Filter reject them from this
-	// call on, and across restarts. source names the caller for the
-	// metric and the stored row: "crawler" or "import". Only double
-	// hashes are kept. Failures are logged, never returned.
+	// Observe remembers the identities of one torrent matched by the
+	// built-in banned-keyword list (see MatchesBannedKeyword) or a
+	// canonical Stage-1 processor CSAM exclusion. IsBlocked and Filter
+	// reject them from this call on, and across restarts. source names
+	// the caller for the metric and the stored row: "crawler", "import",
+	// or "admission_processor". Only double hashes are kept; processor
+	// observations stay local and are never POSTed to upstream feeds.
+	// Failures are logged, never returned.
 	Observe(ctx context.Context, source string, infoHashes ...protocol.InfoHash)
 
 	// RemoveStored removes a stored torrent that matches the built-in

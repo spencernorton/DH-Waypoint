@@ -241,10 +241,16 @@ func (i *activeImport) gateItems(items []Item) ([]Item, error) {
 
 	before := len(hashes)
 	if i.csamBlocklist != nil {
-		hashes = i.csamBlocklist.Filter(hashes)
-		if dropped := before - len(hashes); dropped > 0 {
+		kept := hashes[:0:len(hashes)]
+		for _, h := range hashes {
+			if !i.csamBlocklist.IsBlocked(h) {
+				kept = append(kept, h)
+			}
+		}
+		if dropped := before - len(kept); dropped > 0 {
 			i.metrics.Gated("csam", dropped)
 		}
+		hashes = kept
 	}
 
 	if i.blockingManager != nil {

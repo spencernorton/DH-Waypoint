@@ -28,8 +28,9 @@ type Metrics struct {
 	FeedEntriesGauge *prometheus.GaugeVec
 
 	// KeywordMatchesTotal counts torrents dropped before they were stored
-	// because they matched the built-in banned-keyword list, by source
-	// (crawler / import).
+	// for CSAM matches (built-in banned keywords or canonical Stage-1
+	// processor CSAM exclusions), by source (crawler / import /
+	// admission_processor).
 	KeywordMatchesTotal *prometheus.CounterVec
 
 	// StoredMatchesTotal counts stored torrents that matched the built-in
@@ -63,7 +64,7 @@ func NewMetrics() *Metrics {
 	return &Metrics{
 		PrefetchBlocksTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: ns, Subsystem: sub, Name: "prefetch_blocks_total",
-			Help: "Infohashes rejected pre-fetch by the CSAM blocklist (community-feed-known double-hashes).",
+			Help: "Infohashes rejected pre-fetch by the CSAM blocklist (local observations and community-feed double-hashes).",
 		}),
 		LookupsTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: ns, Subsystem: sub, Name: "lookups_total",
@@ -84,7 +85,7 @@ func NewMetrics() *Metrics {
 		}, []string{"feed"}),
 		KeywordMatchesTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: ns, Subsystem: sub, Name: "keyword_matches_total",
-			Help: "Torrents dropped before storage because the name or a file path matched the built-in banned-keyword list. source=crawler|import.",
+			Help: "Torrents dropped before storage for CSAM matches (built-in banned keywords or processor CSAM exclusions). source=crawler|import|admission_processor.",
 		}, []string{"source"}),
 		StoredMatchesTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: ns, Subsystem: sub, Name: "stored_matches_total",
