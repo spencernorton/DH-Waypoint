@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 7.5.1 — 2026-12-23
+
 - Start the `csamblocklist` worker deterministically before `dht_crawler` and all other workers in `internal/worker` (stopping in reverse order), closing a map-iteration startup race where DHT crawling could start before `csam_local_observations` finished loading fail-closed.
 - Stop recording raw plaintext infohashes in `torrent_verdict_state` and `torrent_verdict_events` on pre-fetch CSAM blocklist rejects so the one-way double-hash blocklist cannot accumulate a plaintext CSAM hash table in PostgreSQL.
 - Wire canonical Stage-1 processor CSAM exclusions in `ADMISSION_MODE=mapped_only` into `negcache.ReasonCSAM`, local-only `csamblocklist.Manager.Observe` (`source=admission_processor`, logged locally with `reason=processor_csam` and never POSTed to upstream feeds), and fail-safe offline telemetry suppression across full and 160-bit wire identities.
