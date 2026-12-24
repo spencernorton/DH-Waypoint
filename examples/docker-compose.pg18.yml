@@ -174,26 +174,29 @@ services:
 
   armiger-ultra:
     profiles: [armiger]
-    image: ghcr.io/spencernorton/armiger:${ARMIGER_VERSION:-3.13.2}
-    restart: unless-stopped
-
-  armiger:
-    profiles: [armiger]
-    build:
-      context: .
-      dockerfile: adapters/armiger/Dockerfile
+    image: ghcr.io/spencernorton/armiger:${ARMIGER_VERSION:-5.1.0}
     restart: unless-stopped
     network_mode: service:dh-waypoint
     depends_on:
       dh-waypoint:
         condition: service_started
         restart: true
-      armiger-ultra:
-        condition: service_started
+    command: ["python", "-m", "armiger", "serve", "--host", "127.0.0.1", "--port", "8095"]
     environment:
-      ARMIGER_URL: http://armiger-ultra:8096
-      ARMIGER_VERSION: ${ARMIGER_VERSION:-3.13.2}
       ARMIGER_MIN_CONFIDENCE: ${ARMIGER_MIN_CONFIDENCE:-0.6}
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8095/healthz', timeout=3).read()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
 
   stremio:
     profiles: [stremio]

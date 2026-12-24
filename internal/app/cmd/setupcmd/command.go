@@ -45,9 +45,10 @@ const configTemplate = `# DH-Waypoint configuration. Every value here can also b
 
 # Processing mode: full | basic | raw
 #   full  - built-in CEL classifier, title parsing and matching
-#   basic - core stamps a coarse category from file extensions (recommended
-#           default when pairing with an external processor plugin)
+#   basic - core stamps a coarse category from file extensions; plugins that
+#           select unknown types see only what is left
 #   raw   - core stores metainfo untouched; plugins do everything
+#           (recommended with a classifier plugin such as Armiger)
 processing:
   mode: basic
 

@@ -1,15 +1,19 @@
 # Armiger Ultra: classifies torrents that nothing else could label, using the
 # Armiger Ultra model (https://github.com/spencernorton/armiger) on this host's
-# CPU. No API key or GPU is needed.
+# CPU in one container (Armiger 5.1.0+ answers the processor protocol directly).
+# No API key or GPU is needed.
 #
 # Turn it on:
 #   1. In .env, add `armiger` to COMPOSE_PROFILES (for example
-#      COMPOSE_PROFILES=armiger, or COMPOSE_PROFILES=openrouter,armiger).
+#      COMPOSE_PROFILES=armiger, or COMPOSE_PROFILES=openrouter,armiger) and
+#      set PROCESSING_MODE=raw, so that Armiger labels every torrent. In the
+#      default mode it gets only those whose file extensions give no type.
 #   2. Set `enabled: true` below.
 #   3. Run `docker compose up -d`. The first start downloads the Armiger image.
 #
-# Categories Armiger reports with less than 0.6 confidence are left unlabelled;
-# set ARMIGER_MIN_CONFIDENCE in .env to change that.
+# Optional settings under `configuration`:
+#   min_confidence: 0.6     # 0..1; defaults to ARMIGER_MIN_CONFIDENCE in .env
+#   exclude_junk: false     # true to exclude junk/malware traps instead of abstaining
 id: armiger-ultra
 enabled: false
 driver: http

@@ -6,7 +6,7 @@ template here starts with `enabled: false`; set it to `true` to turn it on.
 | Template | What it does | Needs |
 |---|---|---|
 | [`regex-classifier.plugin.yml`](regex-classifier.plugin.yml) | Labels and tags torrents from patterns in their name or file paths | Nothing |
-| [`armiger-ultra.plugin.yml`](armiger-ultra.plugin.yml) | Labels what is left with the Armiger Ultra model, on the CPU | `armiger` in `COMPOSE_PROFILES` |
+| [`armiger-ultra.plugin.yml`](armiger-ultra.plugin.yml) | Labels what is left with the Armiger Ultra model, on the CPU | `armiger` in `COMPOSE_PROFILES`; `PROCESSING_MODE=raw` recommended |
 | [`openrouter.plugin.yml`](openrouter.plugin.yml) | Labels what is still left with a hosted model through OpenRouter | `OPENROUTER_API_KEY`, `openrouter` in `COMPOSE_PROFILES` |
 
 They run in that order. A torrent one of them labels is skipped by the next,

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Replace the two-container Armiger setup (`armiger-ultra` plus the `adapters/armiger` Go bridge) with a single `armiger-ultra` container defaulting to `ghcr.io/spencernorton/armiger:5.1.0` on `127.0.0.1:8095` in `dh-waypoint`'s network namespace. The old bridge read a field Armiger 5 no longer returns, which caused it to abstain on every torrent with Armiger 5.x and kept the default pinned to `3.13.2`. Armiger `5.1.0` answers `dh-waypoint.processor.v1` natively and proposes category, title/year/season/episodes, audio language and safety exclusions. `adapters/armiger` has been removed. Existing setups keep working without editing `plugins/armiger-ultra.plugin.yml`, except users who pinned an older `ARMIGER_VERSION` in `.env` must remove that pin (versions before `5.1.0` do not answer the processor protocol) and run `docker compose up -d --remove-orphans` to remove the orphaned `armiger` bridge container.
+- Recommend `PROCESSING_MODE=raw` with Armiger, in its guide, its plugin file and `.env.example`. In the default mode, DH-Waypoint first gives most torrents a type from their file extensions, so Armiger never saw them, and adult videos and season packs were stored as movies.
+
 ## 7.5.1 — 2026-12-23
 
 - Start the `csamblocklist` worker deterministically before `dht_crawler` and all other workers in `internal/worker` (stopping in reverse order), closing a map-iteration startup race where DHT crawling could start before `csam_local_observations` finished loading fail-closed.
