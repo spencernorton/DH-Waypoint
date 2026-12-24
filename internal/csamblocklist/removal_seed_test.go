@@ -90,6 +90,11 @@ var removalSeed = []struct{ table, sql string }{
  select 'seed',$1::bytea,$2::text,jsonb_build_object('name',$2::text,'path',$3::text)`},
 	{"origin_pin_holds", `insert into origin_pin_holds(info_hash,origin_id,release_slug)
  select $1::bytea,'origin.example.invalid',$2::text where $3::text is not null`},
+	{"origin_pins", `insert into origin_pins(origin_id,canonical_url,release_slug,info_hash_v1,canonical_file_tree_digest)
+ select 'origin.example.invalid','https://origin.example.invalid/'||encode(sha256($1::bytea),'hex'),$2::text,$1::bytea,encode(sha256($1::bytea),'hex') where $3::text is not null`},
+	{"processor_publication_reviews", `insert into processor_publication_reviews(info_hash,processor_id,source_revision,execution_generation,processor_identity,approved,reason,job_id,origin_pin_id)
+ select $1::bytea,'seed-processor',1,1,'{}'::jsonb,true,'seed',encode(sha256($1::bytea),'hex'),
+  (select max(id) from origin_pins where info_hash_v1=$1::bytea) where $2::text is not null and $3::text is not null`},
 	{"private_torrent_files", `insert into private_torrent_files(info_hash,torrent_file)
  select $1::bytea,convert_to($2::text||' '||$3::text,'UTF8')`},
 	{"torrent_verdict_events", `insert into torrent_verdict_events(info_hash,verdict,mechanism,reason,evidence)

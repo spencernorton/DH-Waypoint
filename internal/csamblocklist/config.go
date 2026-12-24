@@ -1,8 +1,10 @@
 package csamblocklist
 
 import (
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -22,7 +24,7 @@ type Config struct {
 	// remembered and rejected either way. Default true.
 	Enabled bool `yaml:"enabled"`
 
-	// FeedUrls — space-separated list of community-feed URLs. Each
+	// FeedUrls — comma-separated list of HTTPS community-feed URLs. Each
 	// feed is fetched on startup and re-fetched at FeedRefreshInterval.
 	// Format: newline-delimited 64-char lowercase hex (one
 	// double-hash per line); leading/trailing whitespace ignored;
@@ -153,4 +155,45 @@ func defaultExportFilePath() string {
 		return filepath.Join(xdg, "csam", "csam-double-hashes.jsonl")
 	}
 	return "data/csam-double-hashes.jsonl"
+}
+
+// sanitizeConfig normalizes and bounds critical CSAM blocklist parameters so
+// misconfiguration (e.g. BloomFalsePositiveRate=1, NaN, <=0, or whitespace
+// around comma-separated FeedUrls) cannot collapse the bloom filter to 1 bit,
+// OOM the process, or silently break feed URLs.
+func sanitizeConfig(cfg Config) Config {
+	def := NewDefaultConfig()
+	if cfg.BloomCapacity == 0 {
+		cfg.BloomCapacity = def.BloomCapacity
+	} else if cfg.BloomCapacity > 50_000_000 {
+		cfg.BloomCapacity = 50_000_000
+	}
+	if math.IsNaN(cfg.BloomFalsePositiveRate) || math.IsInf(cfg.BloomFalsePositiveRate, 0) ||
+		cfg.BloomFalsePositiveRate <= 0 || cfg.BloomFalsePositiveRate >= 1 {
+		cfg.BloomFalsePositiveRate = def.BloomFalsePositiveRate
+	} else if cfg.BloomFalsePositiveRate < 1e-7 {
+		cfg.BloomFalsePositiveRate = 1e-7
+	} else if cfg.BloomFalsePositiveRate > 0.1 {
+		cfg.BloomFalsePositiveRate = 0.1
+	}
+	if cfg.FeedFetchTimeout <= 0 {
+		cfg.FeedFetchTimeout = def.FeedFetchTimeout
+	}
+	if cfg.FeedMaxBytes <= 0 {
+		cfg.FeedMaxBytes = def.FeedMaxBytes
+	}
+	if len(cfg.FeedUrls) > 0 {
+		cleaned := make([]string, 0, len(cfg.FeedUrls))
+		for _, raw := range cfg.FeedUrls {
+			// Also split accidental whitespace-separated URLs while trimming
+			// spaces around comma-separated values.
+			for _, part := range strings.Fields(raw) {
+				if part != "" {
+					cleaned = append(cleaned, part)
+				}
+			}
+		}
+		cfg.FeedUrls = cleaned
+	}
+	return cfg
 }

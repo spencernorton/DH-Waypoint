@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/contentfilter"
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
 	"github.com/spencernorton/DH-Waypoint/internal/serving"
@@ -87,6 +88,7 @@ type Store struct {
 	altTitleMatch    bool
 	singleEpisodeMax int64
 	names            *namepolicy.Policy
+	csam             csamblocklist.Manager
 	active           atomic.Bool
 	publication      serving.Config
 	pool             lazy.Lazy[*pgxpool.Pool]
@@ -122,6 +124,10 @@ func NewStore(c Config, p lazy.Lazy[*pgxpool.Pool], policy string) (*Store, erro
 // SetLogger attaches a logger for background work (plugin directory
 // sync). Optional; the store is silent without one.
 func (s *Store) SetLogger(l *zap.SugaredLogger) { s.logger = l }
+
+// SetCSAMBlocklist attaches the CSAM blocklist manager so post-storage
+// processor CSAM exclusions and payload-proof leases enforce CSAM defenses.
+func (s *Store) SetCSAMBlocklist(mgr csamblocklist.Manager) { s.csam = mgr }
 
 // Transport returns the configured HTTP processor transport.
 func (s *Store) Transport() *Transport { return s.transport }

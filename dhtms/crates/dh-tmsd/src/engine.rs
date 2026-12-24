@@ -1,4 +1,7 @@
-use crate::builder::{build_empty_generation, build_generation_from_ndjson, BuildFileInput};
+use crate::builder::{
+    build_empty_generation, build_generation_from_ndjson, prune_old_generations_with_keep,
+    BuildFileInput,
+};
 use arc_swap::ArcSwap;
 use dh_tms_core::{CorePlane, DocExtrasPlane, DocExtrasRow};
 use dh_tms_format::catalog::{ContentRecord, MmapContentCatalog};
@@ -2648,6 +2651,7 @@ pub struct EngineHost {
     wal_dir: PathBuf,
     allow_clock_override: bool,
     swap_mu: Mutex<HashMap<u64, u64>>,
+    scrub_pending: std::sync::atomic::AtomicBool,
 }
 
 impl EngineHost {
@@ -2681,6 +2685,7 @@ impl EngineHost {
             wal_dir: wal_dir.to_path_buf(),
             allow_clock_override,
             swap_mu: Mutex::new(high_water),
+            scrub_pending: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -2696,6 +2701,7 @@ impl EngineHost {
             wal_dir,
             allow_clock_override,
             swap_mu: Mutex::new(high_water),
+            scrub_pending: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -2729,8 +2735,23 @@ impl EngineHost {
         // Freeze the retiring policy plane right before swapping so no concurrent
         // policy batch can acknowledge on the old engine after swap.
         let _ = cur.policy.freeze_for_reload();
+        let scrub_all = cur.policy.tombstoned_count() > 0
+            || self.scrub_pending.load(std::sync::atomic::Ordering::Acquire);
         self.engine.store(Arc::new(next_eng));
-        prune_old_wal_dirs(&self.wal_dir, resp.generation_id);
+        drop(cur);
+        let wal_res = prune_old_wal_dirs(&self.wal_dir, resp.generation_id, scrub_all);
+        let gen_res = if scrub_all {
+            // Physical CSAM/delete scrub: remove all retired generation
+            // directories immediately rather than keeping MAX_GENERATIONS_TO_KEEP=2.
+            prune_old_generations_with_keep(&self.db_root, resp.generation_id, 1)
+        } else {
+            Ok(())
+        };
+        if scrub_all {
+            let failed = wal_res.is_err() || gen_res.is_err();
+            self.scrub_pending
+                .store(failed, std::sync::atomic::Ordering::Release);
+        }
         Ok(resp)
     }
 
@@ -2785,18 +2806,48 @@ impl EngineHost {
             num_docs: next_eng.core.num_docs,
             pg_lsn,
         };
+        let retry_scrub = self.scrub_pending.load(std::sync::atomic::Ordering::Acquire);
         self.engine.store(Arc::new(next_eng));
-        prune_old_wal_dirs(&self.wal_dir, resp.generation_id);
+        let wal_res = prune_old_wal_dirs(&self.wal_dir, resp.generation_id, retry_scrub);
+        if retry_scrub {
+            let gen_res = prune_old_generations_with_keep(&self.db_root, resp.generation_id, 1);
+            self.scrub_pending.store(
+                wal_res.is_err() || gen_res.is_err(),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
         Ok(resp)
     }
 }
 
-fn prune_old_wal_dirs(wal_dir: &Path, current_gen: u64) {
-    let Ok(entries) = std::fs::read_dir(wal_dir) else {
-        return;
+fn prune_old_wal_dirs(
+    wal_dir: &Path,
+    current_gen: u64,
+    scrub_all: bool,
+) -> Result<(), std::io::Error> {
+    let entries = match std::fs::read_dir(wal_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            eprintln!(
+                "dh-tmsd: failed to read WAL directory {} during prune: {}",
+                wal_dir.display(),
+                e
+            );
+            return Err(e);
+        }
     };
     let mut dirs: Vec<(u64, PathBuf)> = Vec::new();
-    for ent in entries.flatten() {
+    let mut last_err: Option<std::io::Error> = None;
+    for ent in entries {
+        let ent = match ent {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("dh-tmsd: error enumerating WAL directory: {}", e);
+                last_err = Some(e);
+                continue;
+            }
+        };
         let name = ent.file_name();
         let s = name.to_string_lossy();
         if let Some(hex) = s.strip_prefix("gen-") {
@@ -2808,10 +2859,32 @@ fn prune_old_wal_dirs(wal_dir: &Path, current_gen: u64) {
         }
     }
     dirs.sort_by_key(|(id, _)| *id);
-    if dirs.len() > 1 {
+    if scrub_all {
+        for (_, path) in dirs {
+            if let Err(e) = std::fs::remove_dir_all(&path) {
+                eprintln!(
+                    "dh-tmsd: failed to scrub retired WAL directory {}: {}",
+                    path.display(),
+                    e
+                );
+                last_err = Some(e);
+            }
+        }
+    } else if dirs.len() > 1 {
         let drop_n = dirs.len() - 1;
         for (_, path) in dirs.into_iter().take(drop_n) {
-            let _ = std::fs::remove_dir_all(path);
+            if let Err(e) = std::fs::remove_dir_all(&path) {
+                eprintln!(
+                    "dh-tmsd: failed to prune old WAL directory {}: {}",
+                    path.display(),
+                    e
+                );
+                last_err = Some(e);
+            }
         }
+    }
+    match last_err {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }

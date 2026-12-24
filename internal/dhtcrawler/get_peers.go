@@ -9,6 +9,7 @@ import (
 
 	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
+	dhtclient "github.com/spencernorton/DH-Waypoint/internal/protocol/dht/client"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/ktable"
 )
 
@@ -29,9 +30,11 @@ func (c *crawler) runGetPeers(ctx context.Context) {
 			})
 		}
 
-		c.kTable.BatchCommand(
-			ktable.PutHash{ID: req.infoHash, Peers: hashPeers},
-		)
+		if c.kTable != nil && (c.csamBlocklist == nil || !c.csamBlocklist.IsBlocked(protocol.InfoHashV1(req.infoHash))) {
+			c.kTable.BatchCommand(
+				ktable.PutHash{ID: req.infoHash, Peers: hashPeers},
+			)
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -48,12 +51,21 @@ func (c *crawler) requestPeersForHash(
 	ctx context.Context,
 	req nodeHasPeersForHash,
 ) (infoHashWithPeers, error) {
-	if csamblocklist.IsBlockedPrefetch(c.csamBlocklist, protocol.InfoHashV1(req.infoHash)) {
+	wireHash := protocol.InfoHashV1(req.infoHash)
+	blocked := csamblocklist.IsBlockedPrefetch(c.csamBlocklist, wireHash)
+	if !blocked && req.identity != nil && *req.identity != wireHash {
+		blocked = csamblocklist.IsBlockedPrefetch(c.csamBlocklist, *req.identity)
+	}
+	if blocked {
 		c.discovery.observe("get_peers", "csam_blocked", 1)
 		return infoHashWithPeers{}, errCsamBlocklistBlocked
 	}
 	res, err := c.client.GetPeers(ctx, req.node, req.infoHash)
 	if err != nil {
+		if errors.Is(err, dhtclient.ErrCSAMBlocked) {
+			c.discovery.observe("get_peers", "csam_blocked", 1)
+			return infoHashWithPeers{}, errCsamBlocklistBlocked
+		}
 		c.kTable.BatchCommand(ktable.DropAddr{
 			Addr:   req.node.Addr(),
 			Reason: fmt.Errorf("failed to get peers: %w", err),

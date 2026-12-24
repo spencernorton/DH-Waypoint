@@ -286,6 +286,7 @@ func TestPostgresLockedRowSkipsOnlyItsPacket(t *testing.T) {
 	}
 	tx, err := pool.Begin(ctx)
 	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
 	_, err = tx.Exec(ctx, `select 1 from torrents where info_hash=$1 for update`, busy)
 	require.NoError(t, err)
 	st, err := r.RunBatch(ctx, true)

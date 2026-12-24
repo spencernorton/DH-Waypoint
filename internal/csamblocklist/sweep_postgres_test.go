@@ -81,6 +81,7 @@ func rowCounts(t *testing.T, pool *pgxpool.Pool) map[string]int {
 var sideSources = []string{
 	"junkpurge_quarantine", "junkpurge_judgments", "junkpurge_batch_runs", "junkpurge_batch_attempts",
 	"junkpurge_batch_items", "torrent_verdict_events", "eval_frozen",
+	"processor_jobs", "llm_evaluation_captures", "llm_evaluation_capture_admissions", "origin_pins",
 }
 
 // The operator's path: count first, then remove. The dry run finds every
@@ -129,6 +130,10 @@ func TestSweepDryRunThenApply(t *testing.T) {
 	// Another segment that sorts first, with a hash that sorts last.
 	_, err = pool.Exec(ctx, `insert into eval_frozen(segment,info_hash,name) values('other',$1,$2)`, sweepHash(0x5a), banned+" f0")
 	require.NoError(t, err)
+	// Orphaned processor_jobs, llm_evaluation_capture_admissions, and origin_pins rows.
+	seedTables(t, pool, 0x5b, banned+" p1", plainPath, "processor_jobs")
+	seedTables(t, pool, 0x5c, banned+" c1", plainPath, "llm_evaluation_captures", "llm_evaluation_capture_admissions")
+	seedTables(t, pool, 0x5d, banned+" o1", plainPath, "origin_pins")
 	// Gone, matched, and tied to the operator's tools.
 	seedTables(t, pool, 0x57, banned+" k7", plainPath, "junkpurge_quarantine")
 	_, err = pool.Exec(ctx, `insert into label_evidence(source,source_kind,source_instance,source_object_id,info_hash,observed_at,strength) values('radarr','grab','fixture','gone',$1,now(),3)`, sweepHash(0x57))
@@ -142,16 +147,20 @@ func TestSweepDryRunThenApply(t *testing.T) {
 	scanned := map[string]int64{
 		"torrents": 4, "junkpurge_quarantine": 5, "junkpurge_judgments": 6, "junkpurge_batch_items": 5,
 		"catalogue_recovery_snapshots": 4, "torrent_verdict_events": 5, "eval_frozen": 5,
+		"processor_jobs": 4, "llm_evaluation_capture_admissions": 4, "origin_pins": 4,
 	}
 	matches := func(remove, hide Outcome, verdicts int64) map[string]map[Outcome]int64 {
 		return map[string]map[Outcome]int64{
-			"torrents":                     {remove: 2, hide: 1},
-			"junkpurge_quarantine":         {remove: 1, hide: 1},
-			"junkpurge_judgments":          {remove: 1},
-			"junkpurge_batch_items":        {remove: 2},
-			"catalogue_recovery_snapshots": {remove: 1},
-			"torrent_verdict_events":       {remove: verdicts},
-			"eval_frozen":                  {remove: 2},
+			"torrents":                          {remove: 2, hide: 1},
+			"junkpurge_quarantine":              {remove: 1, hide: 1},
+			"junkpurge_judgments":               {remove: 1},
+			"junkpurge_batch_items":             {remove: 2},
+			"catalogue_recovery_snapshots":      {remove: 1},
+			"torrent_verdict_events":            {remove: verdicts},
+			"eval_frozen":                       {remove: 2},
+			"processor_jobs":                    {remove: 1},
+			"llm_evaluation_capture_admissions": {remove: 1},
+			"origin_pins":                       {remove: 1},
 		}
 	}
 	for _, src := range sweepSources {
@@ -176,21 +185,22 @@ func TestSweepDryRunThenApply(t *testing.T) {
 	// Apply is another pass: it starts from the first row again.
 	cleanBefore := [2]map[string]int{tablesHolding(t, pool, cleanName), tablesHolding(t, pool, cleanPath)}
 	svc, st = sweepToEnd(t, pool, SweepApply, 50)
-	// Removing the first stored match deleted its quarantine entry, judgment,
-	// batch item and evaluation row before those tables were read. Its
-	// snapshot and verdict stay, blanked. The seven removals before the
-	// verdict table was read each added one verdict to it.
+	// Removing the first stored match deleted all of its side rows (including
+	// its recovery snapshot, verdict events, processor job, capture admission,
+	// and origin pin) before those tables were read, and added zero raw-hash
+	// CSAM verdicts.
 	require.Equal(t, map[string]int64{
 		"torrents": 4, "junkpurge_quarantine": 4, "junkpurge_judgments": 4, "junkpurge_batch_items": 4,
-		"catalogue_recovery_snapshots": 4, "torrent_verdict_events": 12, "eval_frozen": 4,
+		"catalogue_recovery_snapshots": 3, "torrent_verdict_events": 4, "eval_frozen": 4,
+		"processor_jobs": 3, "llm_evaluation_capture_admissions": 3, "origin_pins": 3,
 	}, st.Scanned)
 	require.Equal(t, matches(OutcomeRemoved, OutcomeHiddenProtected, 1), st.Matches, "one removal for the hash with two verdicts")
-	require.Equal(t, 1, count(t, pool, `select count(*) from torrent_verdict_events where info_hash=$1 and mechanism='csam'`, sweepHash(0x55)))
+	require.Zero(t, count(t, pool, `select count(*) from torrent_verdict_events where info_hash=$1`, sweepHash(0x55)))
 	require.Equal(t, 2.0, testutil.ToFloat64(svc.metrics.SweepMatches.WithLabelValues("torrents", "removed")))
 	require.Equal(t, 1.0, testutil.ToFloat64(svc.metrics.SweepDone))
 
 	// Lengths and counts only: a failure must not print a name.
-	for _, tag := range []string{" a1", " b2", " q1", " j2", " i3", " i9", " s4", " e5", " f6", " f0"} {
+	for _, tag := range []string{" a1", " b2", " q1", " j2", " i3", " i9", " s4", " e5", " f6", " f0", " p1", " c1", " o1"} {
 		require.Zero(t, len(tablesHolding(t, pool, banned+tag)), "copies left of match%s", tag)
 	}
 	require.Equal(t, map[string]int{"torrents": 1, "junkpurge_judgments": 1}, tablesHolding(t, pool, banned+" c3"), "a protected stored match is kept, with its side rows")
@@ -198,13 +208,14 @@ func TestSweepDryRunThenApply(t *testing.T) {
 	require.Equal(t, 1, tablesHolding(t, pool, banned+" k7")["junkpurge_quarantine"], "a protected copy without a torrent is kept")
 	require.Equal(t, cleanBefore, [2]map[string]int{tablesHolding(t, pool, cleanName), tablesHolding(t, pool, cleanPath)}, "clean rows")
 	require.Equal(t, 2, count(t, pool, `select count(*) from torrents`))
-	for _, first := range []byte{0x10, 0x20, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x59, 0x5a} {
+	for _, first := range []byte{0x10, 0x20, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x59, 0x5a, 0x5b, 0x5c, 0x5d} {
 		dh := sha256.Sum256(sweepHash(first))
 		require.Equal(t, 1, count(t, pool, `select count(*) from csam_local_observations where double_hash=$1 and source='sweep'`, dh[:]), "match %x is remembered", first)
-		require.Equal(t, 1, count(t, pool, `select count(*) from torrent_verdict_state where info_hash=$1 and verdict='tombstoned' and mechanism='csam'`, sweepHash(first)))
+		require.Zero(t, count(t, pool, `select count(*) from torrent_verdict_state where info_hash=$1`, sweepHash(first)), "no raw CSAM infohash verdict state left for %x", first)
+		require.Zero(t, count(t, pool, `select count(*) from torrent_verdict_events where info_hash=$1`, sweepHash(first)), "no raw CSAM infohash verdict events left for %x", first)
 	}
-	// Ten v1 hashes, and the v2 hash in its full and its 20-byte form.
-	require.Equal(t, 12, count(t, pool, `select count(*) from csam_local_observations`), "hidden and clean hashes are not remembered")
+	// Thirteen v1 hashes, and the v2 hash in its full and its 20-byte form.
+	require.Equal(t, 15, count(t, pool, `select count(*) from csam_local_observations`), "hidden and clean hashes are not remembered")
 
 	// A finished pass is not run again.
 	rowsBefore = rowCounts(t, pool)

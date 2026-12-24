@@ -23,28 +23,31 @@ In execution order on every newly-discovered infohash:
 DHT discovery
     │
     ▼
-[1] csamblocklist pre-fetch gates (discovery + triage) ─── community-feed
-    │   double-hashes and this instance's own observations (see [3a]/[3c])
+[1] csamblocklist pre-fetch & inbound DHT gates (responder + discovery + triage)
+    │   community-feed double-hashes and this instance's own observations
     │   reject pre-fetch with no raw infohash written to PostgreSQL verdicts
+    │   or negcache.bin; inbound DHT responder refuses announce_peer, withholds
+    │   peer Values on get_peers, and strips blocked hashes from sample_infohashes
     │
     ▼
 [2] BlockingManager.Filter ─── this instance's own observations
     │   reject pre-fetch
     │
     ▼
-[3] DHT get_peers / scrape / BEP-9 metadata fetch ─── swarm-touching calls
+[3] DHT get_peers / scrape / BEP-9 / BEP-15 UDP tracker egress ─── swarm-touching calls
     │   (defense-in-depth: csamblocklist.IsBlockedPrefetch re-checks at
-    │   get_peers, scrape, and BEP-9 egress in case a feed refresh or
-    │   local observation added the hash after triage)
+    │   dhtcrawler, dht/client, metainforequester before TCP/MSE/uTP dial,
+    │   seeds / refresh-seeds UDP tracker scrape, and liveness revalidation)
     │
     ▼
-[3a] Built-in banned-keyword check ─── every PROCESSING_MODE
+[3a] Built-in banned-keyword check ─── every PROCESSING_MODE (BEFORE namePolicy)
     │   the fetched name and file paths are tested against the built-in
-    │   `keywords.banned` list before anything is stored. A match is
-    │   dropped, its double-hash is saved in `csam_local_observations`
-    │   and exported as in [5], and [1] rejects the hash from then on,
-    │   across restarts. The import API and the quarantine restore
-    │   apply the same check before they write a torrent.
+    │   `keywords.banned` list before namePolicy or storage. A match is
+    │   dropped and evicted from kTable, its full and wire double-hashes
+    │   are saved in `csam_local_observations` and exported as in [5],
+    │   and [1] rejects the hash from then on, across restarts. The import
+    │   API, private tracker uploads, quarantine restore, and catalogue-
+    │   recovery restore apply the same check before writing a torrent.
     │
     ▼
 [3b] Processor check ─── every PROCESSING_MODE, reprocess requests too
@@ -54,20 +57,21 @@ DHT discovery
     │   a stored match".
     │
     ▼
-[3c] Stage-1 processor CSAM exclusion ─── ADMISSION_MODE=mapped_only
-    │   when an external Stage-1 processor excludes a never-stored
-    │   candidate with a canonical CSAM reason code (`csam`,
-    │   `csam_content`, `csam_exploitation`, `csam_violation`,
-    │   `csam_match`, `csam_blocked`, `child_exploitation`,
-    │   `child_sexual_abuse`, `child_sexual_exploitation`,
-    │   `underage_sexual`, `underage_sexual_content`), its full and
-    │   160-bit wire identities are negatively cached as `csam`, saved
-    │   as double-hashes in `csam_local_observations` (source
-    │   `admission_processor`), logged locally with reason
-    │   `processor_csam` (never POSTed upstream), and withheld from
-    │   offline telemetry. Non-canonical exclusion reasons mentioning
-    │   CSAM are also withheld from telemetry without modifying
-    │   `csam_local_observations`.
+[3c] Processor CSAM exclusion ─── ADMISSION_MODE=mapped_only & optional processors
+    │   when an external processor excludes a candidate with a canonical
+    │   CSAM reason code (`csam`, `csem`, `csae`, `csam_detected`,
+    │   `child_abuse`, `csam_content`, `csam_exploitation`,
+    │   `csam_violation`, `csam_match`, `csam_blocked`,
+    │   `child_exploitation`, `child_sexual_abuse`,
+    │   `child_sexual_exploitation`, `underage_sexual`,
+    │   `underage_sexual_content`), its full and 160-bit wire identities
+    │   are saved as double-hashes in `csam_local_observations` (source
+    │   `admission_processor` or `processor_exclusion`), logged locally
+    │   with reason `processor_csam` (never POSTed upstream), never stored
+    │   as `ReasonCSAM` in `negcache.bin` or raw CSAM rows in
+    │   `processor_exclusions`, and withheld from offline telemetry.
+    │   Non-canonical exclusion reasons mentioning CSAM are also withheld
+    │   from telemetry without modifying `csam_local_observations`.
     │
     ▼
 [4] CEL classifier ─── post-fetch, sees the title + files
@@ -90,9 +94,9 @@ DHT discovery
 
 The processor tests every stored torrent it loads against the built-in list. This has no switch. The sweep described below hands its matches to the same removal. The stored row is locked and tested again, so a row that was renamed in the meantime is left alone. A match is then removed in one transaction:
 
-- **Deleted:** the torrent row and the tables that follow it (files, contents, hints, tags, sources, pieces, tracker seeds), and every other row that can hold its name or a file path: processor jobs with their attempts, applications, exclusions, feedback events and reprocess requests; junk-purge judgments, quarantine entries and batch items; evaluation captures and the retired LLM queue; the frozen evaluation set, the shadow-policy log, the private file list and the field-repair journal.
-- **Blanked:** verdict events for the hash lose `reason` and `evidence`. A catalogue-recovery snapshot of it loses its copy and reason, and can no longer be restored. A junk-purge batch input file that contains it is emptied, because one file holds the names of the whole run.
-- **Kept:** one verdict (`tombstoned`, mechanism `csam`, no reason, no evidence), the double hash in `csam_local_observations`, and tables that hold no name or path (liveness, tracker statistics, receipts, publication state).
+- **Deleted:** the torrent row and the tables that follow it (files, file bundles, contents, hints, tags, sources, pieces, tracker seeds), every side table that can hold its name or a file path (processor jobs with their attempts, applications, exclusions, feedback events and reprocess requests; junk-purge judgments, quarantine entries and batch items; evaluation captures and the retired LLM queue; the frozen evaluation set, the shadow-policy log, origin pins and holds, the private file list, the field-repair journal, catalogue-recovery snapshots and events, and verdict events), and auxiliary raw-hash tables (`torrent_verdict_state`, `torrent_liveness`, `queue_jobs`, tracker swarms/peers, lean winners/tombstones, and processor review/pending/hold tables).
+- **Blanked:** a junk-purge batch input file that contains it is emptied, because one file holds the names of the whole run.
+- **Kept:** the one-way double-hash in `csam_local_observations`, plus only the two architectural nameless sync/fence tables (`dhtms_outbox` so `dh-tmsd` revokes the hash and triggers a physical index rebuild + retired-generation prune, and `processor_publication_sources` for revision fencing). Zero raw CSAM infohashes are left in PostgreSQL verdict tables or `negcache.bin`.
 
 No copy is made and there is no undo. The removal does not go through catalogue recovery and is not held while catalogue removal is disabled. A torrent with a v1 and a v2 hash is removed under both.
 
@@ -120,8 +124,8 @@ The setting covers the sweep only. In every mode, `dry_run` and `off` too, the p
 
 What it reads:
 
-- `torrents`, with the file paths in `torrent_files`.
-- Copies whose torrent row is gone: junk-purge quarantine entries (name and file list), junk-purge judgments and batch items (name), catalogue-recovery snapshots (name and file list), the name that earlier releases sampled into the evidence of a classifier-delete verdict, and the frozen evaluation set (name).
+- `torrents`, with the file paths in `torrent_files` / `torrent_file_bundles`.
+- Copies whose torrent row is gone: junk-purge quarantine entries (name and file list), junk-purge judgments and batch items (name), catalogue-recovery snapshots (name and file list), the name that earlier releases sampled into the evidence of a classifier-delete verdict, the frozen evaluation set (name), orphaned `processor_jobs` snapshots, orphaned `llm_evaluation_capture_admissions` / `llm_evaluation_captures` inputs, and `origin_pins` release slugs.
 
 Every row of a side table is read. A row is tested only when no stored torrent has its hash, because removing a stored torrent cleans its side rows. A match found there is removed by its hash, together with every other row for that hash. When that hash is tied to your own tools the copy is kept as it is and counted as `hidden_protected`: there is no torrent to hold, and nothing serves the copy.
 
@@ -133,7 +137,7 @@ The pass runs once for each list and mode. A release that changes the built-in l
 
 ## Honest limits
 
-- **The sweep reads names where they are stored as names.** For a torrent that is gone it does not read the tables that hold only processor payloads or derived rows: jobs, applications, exclusions, feedback events, reprocess requests, the retired LLM queue, evaluation captures, the field-repair journal, the name-policy shadow and the private file list. It reaches those rows through another copy. The junk purge kept a quarantine entry and catalogue recovery keeps a snapshot, and a match in either removes every row for the hash. Such a row is missed only when its torrent row was deleted some other way and no such copy is left.
+- **The sweep reads names where they are stored as names.** For a torrent that is gone it does not read derived tables that hold only secondary copies without a primary snapshot (applications, exclusions, feedback events, reprocess requests, the retired LLM queue, the field-repair journal, the name-policy shadow and the private file list). It reaches those rows through another copy (`torrents`, quarantine, recovery snapshot, verdict sample, `processor_jobs`, evaluation captures, or `origin_pins`), and a match in any of those removes every row for the hash. Such a row is missed only when its torrent row was deleted some other way and none of those copies remain.
 - **A torrent that is gone is protected by less.** Its private flag, tags and hints went with the torrent row. Only a canonical label, *arr or qBittorrent evidence or a grab attempt keeps its copies.
 - **In a judgment, a batch item and a verdict sample the sweep tests the name only.** Those tables hold no file paths. The judge's free-text reason is not tested.
 - **A dry run counts rows.** A torrent that left a copy in several tables counts once in each. `apply` removes every copy at the first one.
@@ -161,7 +165,9 @@ de47c9b27eb8d300dbb5f2c353e632c393262cf06340c4fa7f1b40c4cbd36f90
 - Non-conforming lines are counted as parse errors but do not abort ingest of the rest of the feed.
 - Maximum body size defaults to 64 MiB (~1M entries); configurable via `CSAM_BLOCKLIST_FEED_MAX_BYTES`.
 
-The double-hash function is **SHA-256 of the raw complete torrent identity bytes** (20-byte SHA-1 for v1, or 32-byte SHA-256 for v2) — not the hex-encoded string. Feeds using a different hash function will not match.
+The double-hash function is **SHA-256 of the raw complete torrent identity bytes** (20-byte SHA-1 for v1, or 32-byte SHA-256 for v2) — not the hex-encoded string. Feeds using a different hash function will not match. For pure BitTorrent v2 torrents, community feeds targeting pre-fetch blocking should publish both `SHA-256(v2_32_bytes)` and `SHA-256(v2_32_bytes[:20])` (the 20-byte DHT wire ID); if a feed only includes the 32-byte double-hash, the post-fetch verifier records the 20-byte wire alias locally (never POSTed upstream) so subsequent discoveries block pre-fetch.
+
+External feed URLs must use `https://` (plain `http://` is permitted only for loopback addresses during local testing), cannot resolve to private/link-local/loopback IP ranges (unless the configured URL host is itself loopback), reject HTML error pages and redirect downgrades, and refuse to wipe a previously loaded non-empty feed on an empty HTTP 200 response.
 
 ## Operator config
 
@@ -170,7 +176,7 @@ The double-hash function is **SHA-256 of the raw complete torrent identity bytes
 | Variable | Default | Meaning |
 |---|---|---|
 | `ENABLED` | `true` | Switches the outside feeds. `false` fetches none. The built-in banned-keyword check has no switch. |
-| `FEED_URLS` | *(empty)* | Comma/space-separated feed URLs. Empty = no feed is fetched. |
+| `FEED_URLS` | *(empty)* | Comma-separated feed URLs (whitespace trimmed). Empty = no feed is fetched. Non-loopback URLs must use `https://`. |
 | `FEED_REFRESH_INTERVAL` | `6h` | How often to re-poll all feeds. |
 | `FEED_FETCH_TIMEOUT` | `30s` | Per-feed HTTP timeout. |
 | `FEED_MAX_BYTES` | `67108864` | Per-feed body cap (64 MiB). |
@@ -211,15 +217,15 @@ See [reference/metrics.md](reference/metrics.md) for the catalogue context.
 
 ## Self-export observation log
 
-When a torrent matches the built-in banned-keyword list before storage ([3a]), is removed as a stored row ([3b]), or is excluded for CSAM by a Stage-1 processor ([3c]), one JSONL line is appended to `EXPORT_FILE_PATH`:
+When a torrent matches the built-in banned-keyword list before storage ([3a]), is removed as a stored row ([3b]), or is excluded for CSAM by a processor ([3c]), one JSONL line is appended (with `0700` directory / `0600` file permissions and explicit `fsync`) to `EXPORT_FILE_PATH`:
 
 ```json
 {"ts":"2026-04-27T03:14:15.926Z","double_hash":"de47c9b2...","reason":"banned_keyword"}
 ```
 
-Stage-1 processor CSAM exclusions use `"reason":"processor_csam"` and are written only to the local JSONL log (never POSTed to `EXPORT_UPSTREAM_URL`). The raw infohash is never written. The title and file paths are never written. The log itself is non-useful as a CSAM directory if it leaks: it is the same shape as a public feed.
+Processor CSAM exclusions and local v2 wire-alias observations use `"reason":"processor_csam"` (or local-only DB persistence) and are never POSTed to `EXPORT_UPSTREAM_URL`. The raw infohash is never written. The title and file paths are never written. The log itself is non-useful as a CSAM directory if it leaks: it is the same shape as a public feed.
 
-If `EXPORT_UPSTREAM_URL` is set, core-verified `banned_keyword` observations are also POSTed to the configured endpoint with `Content-Type: application/json` and the optional `Authorization` header. POST failures are counted + logged but do not affect the local append.
+If `EXPORT_UPSTREAM_URL` is set, core-verified `banned_keyword` observations are also POSTed asynchronously on a bounded background worker (never stalling the DHT crawler hot path, with HTTP redirects disabled so `EXPORT_UPSTREAM_AUTH_HEADER` cannot leak cross-origin) with `Content-Type: application/json` and the optional `Authorization` header. POST failures are counted + logged but do not affect the local append.
 
 ## Testing the wiring
 

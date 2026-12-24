@@ -105,6 +105,21 @@ var sweepSources = []struct{ table, start, sql string }{
 	{"eval_frozen", ":", `select encode(convert_to(f.segment,'UTF8'),'hex')||':'||encode(f.info_hash,'hex'),f.info_hash,null::bytea,f.name,'','{}'::text[],` + gone("f") + `
  from eval_frozen f where (f.segment,f.info_hash)>(convert_from(decode(split_part($1,':',1),'hex'),'UTF8'),decode(split_part($1,':',2),'hex'))
  order by f.segment,f.info_hash limit $2`},
+	// Orphaned processor jobs, evaluation captures, and origin pins can retain
+	// torrent names or file paths after the torrent row is deleted.
+	{"processor_jobs", "", `select j.job_id,j.info_hash,null::bytea,
+ coalesce(j.source->>'name',''),coalesce(j.source->>'files_status',''),
+ array(select coalesce(e->>'path','') from jsonb_array_elements(case when jsonb_typeof(j.source->'files')='array' then j.source->'files' else '[]' end) e),` + gone("j") + `
+ from processor_jobs j where j.job_id>$1 order by j.job_id limit $2`},
+	{"llm_evaluation_capture_admissions", "", `select encode(a.capture_key,'hex'),a.info_hash,null::bytea,
+ coalesce(c.task_input->>'torrent_name',c.task_input->>'title',c.task_input->>'name',c.model_input->>'name',''),
+ coalesce(c.task_input->>'files_status',c.model_input->>'files_status',''),
+ array(select coalesce(e->>'path','') from jsonb_array_elements(case when jsonb_typeof(c.task_input->'files')='array' then c.task_input->'files' else '[]' end) e)
+  || array(select coalesce(e->>'path','') from jsonb_array_elements(case when jsonb_typeof(c.model_input->'files')='array' then c.model_input->'files' else '[]' end) e),` + gone("a") + `
+ from llm_evaluation_capture_admissions a left join llm_evaluation_captures c using(capture_key) where a.capture_key>decode($1,'hex') order by a.capture_key limit $2`},
+	{"origin_pins", "0", `select p.id::text,coalesce(p.info_hash_v1,p.info_hash_v2),case when p.info_hash_v1 is not null then p.info_hash_v2 else null::bytea end,p.release_slug,'','{}'::text[],
+ (not exists(select 1 from torrents t where (p.info_hash_v1 is not null and t.info_hash=p.info_hash_v1) or (p.info_hash_v2 is not null and (t.info_hash=p.info_hash_v2 or t.info_hash_v2=p.info_hash_v2))))
+ from origin_pins p where p.id>($1::text)::bigint and coalesce(p.info_hash_v1,p.info_hash_v2) is not null order by p.id limit $2`},
 }
 
 // sweepState is the saved position and the totals of one pass. It lives in

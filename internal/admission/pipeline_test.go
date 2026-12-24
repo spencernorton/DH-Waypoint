@@ -309,9 +309,11 @@ func TestAdmissionPipelineEndToEndMappedOnlyInvariants(t *testing.T) {
 	require.Len(t, committer.committed, 2)
 	require.Len(t, seedQ.queued, 2, "fast-lane seed scraper must receive only the 2 admitted v1 hashes")
 
-	// Negative cache holds all 7 dropped hashes and NONE of the 2 admitted hashes.
+	// Negative cache holds dropped non-CSAM items (1..6) and NONE of the CSAM (0) or admitted (7..8) hashes.
 	now := time.Now().Add(time.Minute)
-	for idx := 0; idx <= 6; idx++ {
+	_, csamNegHit := nc.Contains(batch[0].Validated.Identities.Canonical(), now)
+	require.False(t, csamNegHit, "CSAM item 0 must NOT be persisted in negcache")
+	for idx := 1; idx <= 6; idx++ {
 		_, hit := nc.Contains(batch[idx].Validated.Identities.Canonical(), now)
 		require.True(t, hit, "dropped item %d must be in negcache", idx)
 	}
@@ -555,12 +557,12 @@ func TestStage1CSAMExclusionObservesBlocklistAndSkipsTelemetry(t *testing.T) {
 	require.False(t, csamMgr.IsBlocked(suspectedItem.Identities.Canonical()))
 	require.False(t, csamMgr.IsBlocked(scopeItem.Identities.Canonical()))
 
-	// NegCache stores ReasonCSAM for full v2/hybrid identities and wire IDs.
+	// NegCache MUST NOT store ReasonCSAM slots on disk (CSAM enforcement lives
+	// solely in the one-way double-hash csamblocklist store).
 	now := time.Now().Add(time.Second)
 	for _, h := range []protocol.InfoHash{v2Hash, protocol.InfoHashV1(v2Hash.WireID()), hybV1, hybV2, protocol.InfoHashV1(hybV2.WireID())} {
-		reason, hit := nc.Contains(h, now)
-		require.True(t, hit)
-		require.Equal(t, negcache.ReasonCSAM, reason)
+		_, hit := nc.Contains(h, now)
+		require.False(t, hit, "ReasonCSAM must not be persisted in negcache")
 	}
 
 	// Telemetry tap must suppress BOTH canonical CSAM exclusions AND freeform CSAM-mentioning reasons,

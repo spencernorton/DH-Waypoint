@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"slices"
 
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/server"
@@ -15,11 +16,16 @@ import (
 // A single datagram can carry thousands; honest nodes send far fewer.
 const maxPerReply = 100
 
+// ErrCSAMBlocked is returned when an outbound DHT swarm RPC (get_peers or
+// scrape) is refused because the target infohash is on the CSAM blocklist.
+var ErrCSAMBlocked = errors.New("dht client: infohash blocked by CSAM blocklist")
+
 type serverAdapter struct {
-	nodeID     protocol.ID
-	nodeIDv6   protocol.ID
-	enableIPv6 bool
-	server     server.Server
+	nodeID        protocol.ID
+	nodeIDv6      protocol.ID
+	enableIPv6    bool
+	server        server.Server
+	csamBlocklist csamblocklist.Manager
 }
 
 func (a serverAdapter) idFor(addr netip.AddrPort) protocol.ID {
@@ -67,6 +73,9 @@ func (a serverAdapter) GetPeers(
 	addr netip.AddrPort,
 	infoHash protocol.ID,
 ) (GetPeersResult, error) {
+	if csamblocklist.IsBlockedPrefetch(a.csamBlocklist, protocol.InfoHashV1(infoHash)) {
+		return GetPeersResult{}, ErrCSAMBlocked
+	}
 	res, err := a.server.Query(ctx, addr, dht.QGetPeers, dht.MsgArgs{ID: a.idFor(addr), InfoHash: infoHash, Want: a.wantArgs()})
 	if err != nil {
 		return GetPeersResult{}, err
@@ -85,6 +94,9 @@ func (a serverAdapter) GetPeersScrape(
 	addr netip.AddrPort,
 	infoHash protocol.ID,
 ) (GetPeersScrapeResult, error) {
+	if csamblocklist.IsBlockedPrefetch(a.csamBlocklist, protocol.InfoHashV1(infoHash)) {
+		return GetPeersScrapeResult{}, ErrCSAMBlocked
+	}
 	res, err := a.server.Query(ctx, addr, dht.QGetPeers, dht.MsgArgs{ID: a.idFor(addr), InfoHash: infoHash, Scrape: 1, Want: a.wantArgs()})
 	if err != nil {
 		return GetPeersScrapeResult{}, err

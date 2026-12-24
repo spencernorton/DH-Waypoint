@@ -4,6 +4,7 @@ import (
 	"crypto/sha1"
 	"encoding/binary"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -91,13 +92,16 @@ func TestStoreBucketEvictsEarliestExpiry(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, s.Close()) }()
 
-	// Construct 9 distinct hashes that map to bucket 0.
+	// Find 9 distinct hashes that map to bucket 0 under this store's random salt.
 	bucketZero := make([]protocol.InfoHash, 0, 9)
 	for i := uint64(1); len(bucketZero) < 9; i++ {
 		var id protocol.ID
-		binary.LittleEndian.PutUint64(id[0:8], i*s.numBuckets) // % numBuckets == 0
-		binary.LittleEndian.PutUint64(id[8:16], i)
-		bucketZero = append(bucketZero, protocol.InfoHashV1(id))
+		binary.LittleEndian.PutUint64(id[0:8], i)
+		binary.LittleEndian.PutUint64(id[8:16], i*0x9e3779b97f4a7c15)
+		h := protocol.InfoHashV1(id)
+		if _, b := s.keyAndBucket(h); b == 0 {
+			bucketZero = append(bucketZero, h)
+		}
 	}
 
 	// Slot 0 gets the shortest TTL (1h); slots 1..7 get 24h..168h.
@@ -114,6 +118,73 @@ func TestStoreBucketEvictsEarliestExpiry(t *testing.T) {
 		require.True(t, hit, "entry %d should remain cached", i)
 	}
 	require.Equal(t, uint64(1), s.Stats().Evictions)
+}
+
+func TestStoreV2KeyedSaltHidesRawPrefixAndRejectsCSAMAndProtectsSafetyOnEviction(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "negcache.bin")
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	// Seed a legacy v1 file on disk; Open must reinitialize to v2 with a non-zero salt.
+	legacySize := int64(headerSize) + int64(minBuckets)*int64(bucketSize)
+	legacy := make([]byte, legacySize)
+	copy(legacy[0:8], fileMagic)
+	binary.LittleEndian.PutUint32(legacy[8:12], 1) // legacy v1
+	binary.LittleEndian.PutUint32(legacy[12:16], slotSize)
+	binary.LittleEndian.PutUint32(legacy[16:20], slotsPerBucket)
+	binary.LittleEndian.PutUint64(legacy[24:32], minBuckets)
+	require.NoError(t, os.WriteFile(path, legacy, 0o600))
+
+	s, err := Open(Config{Enabled: true, Path: path, MaxEntries: minBuckets * slotsPerBucket}, nil)
+	require.NoError(t, err)
+
+	// 1. ReasonCSAM must NEVER be persisted in negcache.
+	csamID := protocol.ID{0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x11, 0x22, 0x33, 0x44}
+	s.Put(protocol.InfoHashV1(csamID), ReasonCSAM, 90*24*time.Hour, now)
+	_, csamHit := s.Contains(protocol.InfoHashV1(csamID), now.Add(time.Minute))
+	require.False(t, csamHit)
+
+	// 2. Non-CSAM entry must be stored keyed — raw 16-byte prefix must NOT appear on disk.
+	rawID := protocol.ID{0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xfe, 0xed, 0xfa, 0x01, 0x02, 0x03, 0x04}
+	s.Put(protocol.InfoHashV1(rawID), ReasonAdult, 90*24*time.Hour, now)
+	require.NoError(t, s.Sync())
+	require.NoError(t, s.Close())
+
+	onDisk, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, fileVersion, binary.LittleEndian.Uint32(onDisk[8:12]))
+	require.False(t, isAllZeroBytes(onDisk[saltOffset:saltOffset+saltSize]))
+	require.NotContains(t, string(onDisk), string(rawID[0:16]), "raw 128-bit infohash prefix must never appear in v2 negcache.bin")
+	require.NotContains(t, string(onDisk), string(csamID[0:16]))
+
+	// 3. Reopen preserves salt and lookup hit, and eviction prefers non-protected over protected reasons.
+	s2, err := Open(Config{Enabled: true, Path: path, MaxEntries: minBuckets * slotsPerBucket}, nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, s2.Close()) }()
+	r, hit := s2.Contains(protocol.InfoHashV1(rawID), now.Add(time.Minute))
+	require.True(t, hit)
+	require.Equal(t, ReasonAdult, r)
+
+	bucketOne := make([]protocol.InfoHash, 0, 9)
+	for i := uint64(1); len(bucketOne) < 9; i++ {
+		var id protocol.ID
+		binary.LittleEndian.PutUint64(id[0:8], i+100_000)
+		binary.LittleEndian.PutUint64(id[8:16], i*0x517cc1b727220a95)
+		h := protocol.InfoHashV1(id)
+		if _, b := s2.keyAndBucket(h); b == 1 {
+			bucketOne = append(bucketOne, h)
+		}
+	}
+	// Slot 0 is protected (ReasonPrivate) with shortest TTL (1h); slots 1..7 are ReasonUnmapped with longer TTLs (2h..8h).
+	s2.Put(bucketOne[0], ReasonPrivate, 1*time.Hour, now)
+	for i := 1; i < 8; i++ {
+		s2.Put(bucketOne[i], ReasonUnmapped, time.Duration(i+1)*time.Hour, now)
+	}
+	s2.Put(bucketOne[8], ReasonNamePolicy, 90*24*time.Hour, now)
+	_, privHit := s2.Contains(bucketOne[0], now.Add(time.Minute))
+	require.True(t, privHit, "protected ReasonPrivate slot must not be evicted while non-protected slots exist")
+	_, unmapped1Hit := s2.Contains(bucketOne[1], now.Add(time.Minute))
+	require.False(t, unmapped1Hit, "earliest non-protected ReasonUnmapped slot must be evicted first")
 }
 
 func TestStoreSeedFromReaderAndConcurrentAccess(t *testing.T) {

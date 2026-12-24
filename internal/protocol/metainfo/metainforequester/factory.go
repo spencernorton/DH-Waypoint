@@ -10,6 +10,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spencernorton/DH-Waypoint/internal/concurrency"
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo/peerrep"
 	"github.com/spencernorton/DH-Waypoint/internal/telemetry/dualemit"
@@ -23,6 +24,7 @@ type Params struct {
 	fx.In
 	Config        Config
 	PeerRepConfig peerrep.Config
+	CSAMBlocklist csamblocklist.Manager `optional:"true"`
 	Logger        *zap.SugaredLogger
 }
 
@@ -81,6 +83,7 @@ func New(p Params) Result {
 		enableUTP:         p.Config.EnableUTP,
 		disableUTPMSE:     p.Config.DisableUtpMse,
 		transportTotal:    transportTotal,
+		csamBlocklist:     p.CSAMBlocklist,
 	})
 
 	// Per-peer reputation cache. Defaults: Enabled=false, so the

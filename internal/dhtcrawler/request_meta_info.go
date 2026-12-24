@@ -18,6 +18,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
 	"github.com/spencernorton/DH-Waypoint/internal/negcache"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
+	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/ktable"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo/metainforequester"
 )
@@ -42,7 +43,11 @@ var errMetaInfoPeersExhausted = errors.New("metainfo: all attempted peers failed
 
 func (c *crawler) runRequestMetaInfo(ctx context.Context) {
 	_ = c.requestMetaInfo.Run(ctx, func(req infoHashWithPeers) {
-		mi, reqErr := c.doRequestMetaInfo(ctx, req.infoHash, req.peers)
+		reqCtx := ctx
+		if req.identity != nil {
+			reqCtx = metainforequester.WithExpectedIdentity(reqCtx, *req.identity)
+		}
+		mi, reqErr := c.doRequestMetaInfo(reqCtx, req.infoHash, req.peers)
 		if reqErr != nil {
 			// When direct announce_peer peers all fail to serve metadata (e.g.,
 			// firewalled announcer), fall back non-blockingly to get_peers with
@@ -229,6 +234,10 @@ func (c *crawler) doRequestMetaInfo(
 			}
 			res, reqErr := c.metainfoRequester.Request(ctx, hash, p)
 			if reqErr != nil {
+				if errors.Is(reqErr, metainforequester.ErrCSAMBlocked) {
+					c.discovery.observe("metainfo", "csam_blocked", 1)
+					return metainforequester.Response{}, errCsamBlocklistBlocked
+				}
 				c.discovery.RecordMetaOutcome(p, false)
 				errs = append(errs, reqErr)
 				continue
@@ -278,6 +287,13 @@ func (c *crawler) doRequestMetaInfo(
 				}
 				res, reqErr := c.metainfoRequester.Request(raceCtx, hash, p)
 				if reqErr != nil {
+					if errors.Is(reqErr, metainforequester.ErrCSAMBlocked) {
+						errMu.Lock()
+						errs = append(errs, errCsamBlocklistBlocked)
+						errMu.Unlock()
+						raceCancel()
+						return
+					}
 					if raceCtx.Err() == nil {
 						c.discovery.RecordMetaOutcome(p, false)
 						errMu.Lock()
@@ -310,17 +326,20 @@ func (c *crawler) doRequestMetaInfo(
 		c.discovery.observe("metainfo", "ok", 1)
 		return win.res, nil
 	}
+	errMu.Lock()
+	all := append([]error(nil), errs...)
+	errMu.Unlock()
+	for _, e := range all {
+		if errors.Is(e, errCsamBlocklistBlocked) {
+			c.discovery.observe("metainfo", "csam_blocked", 1)
+			return metainforequester.Response{}, errCsamBlocklistBlocked
+		}
+	}
 	if ctx.Err() != nil {
-		errMu.Lock()
-		all := append([]error(nil), errs...)
-		errMu.Unlock()
 		return metainforequester.Response{}, errors.Join(append(all, ctx.Err())...)
 	}
 	c.discovery.observe("metainfo", "peers_exhausted", 1)
-	errMu.Lock()
-	all := append([]error{errMetaInfoPeersExhausted}, errs...)
-	errMu.Unlock()
-	return metainforequester.Response{}, errors.Join(all...)
+	return metainforequester.Response{}, errors.Join(append([]error{errMetaInfoPeersExhausted}, all...)...)
 }
 
 func (c *crawler) putNegCache(reason negcache.Reason, wireHash protocol.ID, identities []protocol.InfoHash) {
@@ -352,13 +371,45 @@ func (c *crawler) validateFetchedMetaInfo(
 			identities = append(identities, *h)
 		}
 	}
+	wireHash := protocol.InfoHashV1(hash)
+	expanded := csamblocklist.ExpandIdentities(res.Validated.Identities, wireHash)
+	dropKTableHashes := func() {
+		if c.kTable == nil {
+			return
+		}
+		for _, h := range expanded {
+			c.kTable.BatchCommand(ktable.DropHash{ID: h.WireID(), Reason: errCsamBlocklistBlocked})
+		}
+	}
 	if c.csamBlocklist != nil {
-		for _, h := range identities {
+		for _, h := range expanded {
 			if c.csamBlocklist.IsBlocked(h) {
-				c.putNegCache(negcache.ReasonCSAM, hash, identities)
+				// Persist the wire alias locally (never POSTed upstream) so
+				// subsequent DHT discoveries of a v2-only/hybrid feed entry
+				// are blocked pre-fetch across restarts, and never write
+				// ReasonCSAM to negcache.bin.
+				c.csamBlocklist.Observe(ctx, "crawler_wire_alias", expanded...)
+				dropKTableHashes()
 				return errCsamBlocklistBlocked
 			}
 		}
+	}
+	// The built-in banned-keyword list MUST run BEFORE namePolicy so CSAM
+	// torrents whose titles also fail namePolicy (e.g. CJK/Cyrillic/adult
+	// terms) are still permanently observed in csam_local_observations and
+	// blocked pre-fetch on future DHT discoveries.
+	banned := csamblocklist.MatchesBannedKeyword(model.TorrentFromMetadata(res.Validated, "dht", false, metainfo.MaxFilesCount))
+	if !banned && uint(len(res.Validated.Files)) > c.saveFilesThreshold {
+		// Only the first files are stored. The processor's rule sees
+		// that shorter list, where other paths sit side by side.
+		banned = csamblocklist.MatchesBannedKeyword(model.TorrentFromMetadata(res.Validated, "dht", false, c.saveFilesThreshold))
+	}
+	if banned {
+		if c.csamBlocklist != nil {
+			c.csamBlocklist.Observe(ctx, "crawler", expanded...)
+		}
+		dropKTableHashes()
+		return errBannedKeyword
 	}
 	for _, h := range identities {
 		if c.namePolicy.ExcludesHash(h) {
@@ -371,22 +422,6 @@ func (c *crawler) validateFetchedMetaInfo(
 		c.namePolicy.Observe("crawler_acquisition", decision)
 		c.putNegCache(negcache.ReasonNamePolicy, hash, identities)
 		return namepolicy.ErrExcluded
-	}
-	// The built-in banned-keyword list applies in every processing mode,
-	// before anything is stored. The check covers every file path, not
-	// only those under the save threshold. Triage tests the 160-bit wire
-	// key, so that is remembered with the verified identities and this
-	// swarm is not contacted again.
-	banned := csamblocklist.MatchesBannedKeyword(model.TorrentFromMetadata(res.Validated, "dht", false, metainfo.MaxFilesCount))
-	if !banned && uint(len(res.Validated.Files)) > c.saveFilesThreshold {
-		// Only the first files are stored. The processor's rule sees
-		// that shorter list, where other paths sit side by side.
-		banned = csamblocklist.MatchesBannedKeyword(model.TorrentFromMetadata(res.Validated, "dht", false, c.saveFilesThreshold))
-	}
-	if banned {
-		c.csamBlocklist.Observe(ctx, "crawler", append(identities, protocol.InfoHashV1(hash))...)
-		c.putNegCache(negcache.ReasonCSAM, hash, identities)
-		return errBannedKeyword
 	}
 	// Discovery triage knows only the 160-bit wire key. Recheck complete
 	// verified identities so a pure-v2 block or either hybrid side cannot
@@ -401,19 +436,16 @@ func (c *crawler) validateFetchedMetaInfo(
 			return namepolicy.ErrExcluded
 		}
 	}
-	if banErr := c.banningChecker.Check(res.Info); banErr != nil {
-		// Remember the rejection so triage stops fetching this torrent again.
-		// Triage tests the 160-bit wire key, so that goes in with the verified
-		// identities. Nothing was stored yet and nothing is removed: Block,
-		// the removal path, stays held while catalogue removal is disabled.
-		if c.blockingManager != nil {
-			c.blockingManager.Ignore(append(identities, protocol.InfoHashV1(hash)))
+	if c.banningChecker != nil {
+		if banErr := c.banningChecker.Check(res.Info); banErr != nil {
+			// Remember the rejection via blockingManager (one-way bloom) and
+			// keyed negcache without writing raw infohashes to PostgreSQL verdicts.
+			if c.blockingManager != nil {
+				c.blockingManager.Ignore(expanded)
+			}
+			c.putNegCache(negcache.ReasonScopeExcluded, hash, identities)
+			return banErr
 		}
-		c.putNegCache(negcache.ReasonScopeExcluded, hash, identities)
-		// Phase-C: dual-write a blocking verdict for the ban-driven
-		// block. Recording-only, after the block (never rolls it back).
-		c.recordBlockingVerdict(ctx, identity)
-		return banErr
 	}
 	return nil
 }

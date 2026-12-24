@@ -77,6 +77,9 @@ func (t TorrentContentQuery) trySearchDHTMS(
 	tier := dhtms.TierForPolicy(t.ServingPolicy)
 
 	recordErr := func(err error) {
+		if ctx.Err() != nil {
+			return
+		}
 		if errors.Is(err, dhtms.ErrLeaseExpired) {
 			t.DHTMSMetrics.RecordRead("graphql", "fallback_lease")
 		} else {

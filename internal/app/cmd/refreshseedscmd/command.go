@@ -12,9 +12,13 @@
 package refreshseedscmd
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/evidence/liveness"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
@@ -26,12 +30,13 @@ import (
 
 type Params struct {
 	fx.In
-	Config   seeds.Config
-	Pool     lazy.Lazy[*pgxpool.Pool]
-	Metrics  *seeds.Metrics
-	Liveness *liveness.Store    `optional:"true"`
-	Names    *namepolicy.Policy `optional:"true"`
-	Logger   *zap.SugaredLogger
+	Config        seeds.Config
+	Pool          lazy.Lazy[*pgxpool.Pool]
+	Metrics       *seeds.Metrics
+	Liveness      *liveness.Store       `optional:"true"`
+	Names         *namepolicy.Policy    `optional:"true"`
+	CSAMBlocklist csamblocklist.Manager `optional:"true"`
+	Logger        *zap.SugaredLogger
 }
 
 type Result struct {
@@ -75,11 +80,24 @@ func (p Params) action(cctx *cli.Context) error {
 		cfg.BatchSize = limit
 	}
 
+	if p.CSAMBlocklist != nil {
+		refreshCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		err := p.CSAMBlocklist.Refresh(refreshCtx)
+		cancel()
+		if err != nil {
+			if errors.Is(err, csamblocklist.ErrLocalObservationsLoad) {
+				return fmt.Errorf("refresh-seeds: initial CSAM blocklist load failed: %w", err)
+			}
+			logger.Warnw("refresh-seeds: CSAM feed refresh had errors; continuing with local observations", "err", err)
+		}
+	}
+
 	var livenessRec seeds.LivenessRecorder
 	if p.Liveness != nil {
 		livenessRec = p.Liveness
 	}
-	runner := seeds.NewRunner(cfg, p.Pool, p.Metrics, livenessRec, logger, p.Names)
+	runner := seeds.NewRunner(cfg, p.Pool, p.Metrics, livenessRec, logger, p.Names).
+		WithCSAMBlocklist(p.CSAMBlocklist)
 
 	var total seeds.Stats
 	batchNum := 0

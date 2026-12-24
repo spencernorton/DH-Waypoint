@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 )
@@ -167,6 +168,7 @@ func (c *crawler) runInfoHashTriage(ctx context.Context) {
 			var result []*triageResult
 			if queryErr := c.dao.Torrent.WithContext(ctx).Select(
 				c.dao.Torrent.InfoHash,
+				c.dao.Torrent.InfoHashV2,
 				c.dao.Torrent.Name,
 				c.dao.Torrent.FilesStatus,
 				c.dao.Torrent.FilesCount,
@@ -193,7 +195,26 @@ func (c *crawler) runInfoHashTriage(ctx context.Context) {
 			for _, h := range filteredHashes {
 				r := reqMap[h]
 				t := foundTorrents[h]
+				if t != nil && t.InfoHashV2 != nil {
+					if csamblocklist.IsBlockedPrefetch(c.csamBlocklist, *t.InfoHashV2) {
+						c.discovery.observe("triage", "csam_blocked", 1)
+						continue
+					}
+					v2Wire := protocol.InfoHashV1(t.InfoHashV2.WireID())
+					if v2Wire != h && csamblocklist.IsBlockedPrefetch(c.csamBlocklist, v2Wire) {
+						c.discovery.observe("triage", "csam_blocked", 1)
+						continue
+					}
+					if r.identity == nil {
+						v2Copy := *t.InfoHashV2
+						r.identity = &v2Copy
+					}
+				}
 				if t != nil && t.Name != "" {
+					if csamblocklist.MatchesBannedKeyword(model.Torrent{Name: t.Name, FilesStatus: t.FilesStatus}) {
+						c.discovery.observe("triage", "csam_blocked", 1)
+						continue
+					}
 					d := c.namePolicy.Evaluate(h, t.Name)
 					if !d.Eligible {
 						c.namePolicy.Observe("crawler_existing", d)
@@ -243,6 +264,7 @@ func (c *crawler) runInfoHashTriage(ctx context.Context) {
 type triageResult struct {
 	Name        string
 	InfoHash    protocol.InfoHash
+	InfoHashV2  *protocol.InfoHash
 	FilesStatus model.FilesStatus
 	FilesCount  model.NullUint
 	Seeders     model.NullUint

@@ -64,6 +64,13 @@ func (l *customLogger) Error(_ context.Context, msg string, data ...interface{})
 	l.zap.Errorw("gorm", "msg", msg, "data", data)
 }
 
+// ParamsFilter implements gorm.io/gorm.ParamsFilter so GORM emits
+// parameterized SQL placeholders ($1, $2, ...) instead of interpolating raw
+// infohashes, torrent names, or file paths into error and slow-query logs.
+func (l *customLogger) ParamsFilter(_ context.Context, sql string, _ ...interface{}) (string, []interface{}) {
+	return sql, nil
+}
+
 func (l *customLogger) Trace(_ context.Context, begin time.Time, fc func() (string, int64), err error) {
 	if l.logLevel <= gormlogger.Silent {
 		return

@@ -143,6 +143,9 @@ func (a Adapter) trySearchDHTMS(
 	}
 
 	recordErr := func(err error) {
+		if ctx.Err() != nil {
+			return
+		}
 		if errors.Is(err, dhtms.ErrLeaseExpired) {
 			a.dhtmsMetrics.RecordRead("torznab", "fallback_lease")
 		} else {

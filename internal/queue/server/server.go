@@ -7,12 +7,15 @@ package server
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
+	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/queue"
 	"github.com/spencernorton/DH-Waypoint/internal/queue/handler"
 	"go.uber.org/zap"
@@ -26,9 +29,10 @@ type server struct {
 	stopped chan struct{}
 	query   *dao.Query
 	// pool       *pgxpool.Pool
-	handlers   []handler.Handler
-	gcInterval time.Duration
-	logger     *zap.SugaredLogger
+	handlers      []handler.Handler
+	csamBlocklist csamblocklist.Manager
+	gcInterval    time.Duration
+	logger        *zap.SugaredLogger
 }
 
 func (s *server) Start(ctx context.Context) (err error) {
@@ -51,9 +55,10 @@ func (s *server) Start(ctx context.Context) (err error) {
 	for i, h := range s.handlers {
 		listenerChan := make(chan pgconn.Notification)
 		sh := serverHandler{
-			Handler: h,
-			sem:     semaphore.NewWeighted(int64(h.Concurrency)),
-			query:   s.query,
+			Handler:       h,
+			sem:           semaphore.NewWeighted(int64(h.Concurrency)),
+			query:         s.query,
+			csamBlocklist: s.csamBlocklist,
 			// listenerConn: listenerConn,
 			listenerChan: listenerChan,
 			logger:       s.logger.With("queue", h.Queue),
@@ -147,8 +152,9 @@ func (s *server) runGarbageCollection(ctx context.Context) {
 
 type serverHandler struct {
 	handler.Handler
-	sem   *semaphore.Weighted
-	query *dao.Query
+	sem           *semaphore.Weighted
+	query         *dao.Query
+	csamBlocklist csamblocklist.Manager
 	// listenerConn *pgx.Conn
 	listenerChan chan pgconn.Notification
 	logger       *zap.SugaredLogger
@@ -250,6 +256,16 @@ func (h *serverHandler) handleJob(
 			processed = true
 		}
 
+		if h.csamBlocklist != nil && job.Queue == "process_torrent" {
+			if scrubbed, deleteRow, changed := scrubBlockedQueuePayload(job.Payload, h.csamBlocklist); changed {
+				if deleteRow {
+					_, delErr := tx.QueueJob.WithContext(ctx).Where(tx.QueueJob.ID.Eq(job.ID)).Delete()
+					return delErr
+				}
+				job.Payload = scrubbed
+			}
+		}
+
 		_, updateErr := tx.QueueJob.WithContext(ctx).Updates(job)
 
 		return updateErr
@@ -261,6 +277,49 @@ func (h *serverHandler) handleJob(
 	}
 
 	return
+}
+
+// scrubBlockedQueuePayload strips CSAM-blocklisted infohashes out of a
+// process_torrent job payload so finished queue rows never retain raw CSAM
+// infohashes while keeping clean sibling hashes in the batch intact.
+func scrubBlockedQueuePayload(raw string, mgr csamblocklist.Manager) (string, bool, bool) {
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &body); err != nil {
+		return raw, false, false
+	}
+	rawHashes, ok := body["InfoHashes"]
+	if !ok {
+		return raw, false, false
+	}
+	var hashes []protocol.InfoHash
+	if err := json.Unmarshal(rawHashes, &hashes); err != nil || len(hashes) == 0 {
+		return raw, false, false
+	}
+	kept := make([]protocol.InfoHash, 0, len(hashes))
+	removed := false
+	for _, ih := range hashes {
+		if mgr.IsBlocked(ih) {
+			removed = true
+			continue
+		}
+		kept = append(kept, ih)
+	}
+	if !removed {
+		return raw, false, false
+	}
+	if len(kept) == 0 {
+		return "", true, true
+	}
+	encodedKept, err := json.Marshal(kept)
+	if err != nil {
+		return raw, false, false
+	}
+	body["InfoHashes"] = encodedKept
+	out, err := json.Marshal(body)
+	if err != nil {
+		return raw, false, false
+	}
+	return string(out), false, true
 }
 
 var ErrJobExceededDeadline = errors.New("the job did not complete before its deadline")

@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dhtms"
 	"github.com/spencernorton/DH-Waypoint/internal/database/swarm"
 	"github.com/spencernorton/DH-Waypoint/internal/evidence/liveness"
@@ -96,6 +97,15 @@ func NewRunner(cfg Config, pool lazy.Lazy[*pgxpool.Pool], metrics *Metrics, live
 func (r *Runner) WithSyncWaker(w *dhtms.SyncWaker) *Runner {
 	if r != nil {
 		r.waker = w
+	}
+	return r
+}
+
+// WithCSAMBlocklist attaches the CSAM blocklist manager so BEP-15 UDP tracker
+// scrapes refuse any blocklisted v1, v2, or wire-ID infohash.
+func (r *Runner) WithCSAMBlocklist(mgr csamblocklist.Manager) *Runner {
+	if r != nil && r.store != nil {
+		r.store.csam = mgr
 	}
 	return r
 }

@@ -45,12 +45,18 @@ func TestSelectivePurgeForFamilyExpansionPreservesProtectedSafetyReasons(t *test
 		store.Put(makeTestHash(tc.id), tc.reason, 0, now)
 	}
 
-	// Refuses to purge ANY protected safety/privacy reason directly.
+	// Refuses to purge ANY protected safety/privacy reason directly via PurgeReasons or PurgeReason.
 	for _, protected := range []Reason{ReasonPrivate, ReasonCSAM, ReasonNamePolicy, ReasonAdult, ReasonJunkMalware} {
 		require.True(t, IsProtectedReason(protected))
 		_, err := store.PurgeReasons([]Reason{protected}, time.Time{})
 		require.Error(t, err, "must refuse purging protected reason %s", protected)
+		_, err = store.PurgeReason(protected, time.Time{})
+		require.Error(t, err, "PurgeReason must also refuse purging protected reason %s", protected)
 	}
+
+	// ReasonCSAM is never stored in negcache.bin (lives exclusively in csamblocklist).
+	_, csamHit := store.Contains(makeTestHash(2), now)
+	require.False(t, csamHit, "ReasonCSAM must never be persisted in negcache")
 
 	// Ebook expansion clears ONLY no_allowed_media and scope_excluded.
 	purgedBook, err := store.PurgeForFamilyExpansion("book", time.Time{})
@@ -61,7 +67,7 @@ func TestSelectivePurgeForFamilyExpansionPreservesProtectedSafetyReasons(t *test
 		_, hit := store.Contains(makeTestHash(cleared), now)
 		require.False(t, hit, "reason %d should be purged for book expansion", cleared)
 	}
-	for _, kept := range []byte{1, 2, 3, 5, 6, 7, 8, 10} {
+	for _, kept := range []byte{1, 3, 5, 6, 7, 8, 10} {
 		_, hit := store.Contains(makeTestHash(kept), now)
 		require.True(t, hit, "reason %d must remain after book expansion", kept)
 	}
@@ -79,7 +85,7 @@ func TestSelectivePurgeForFamilyExpansionPreservesProtectedSafetyReasons(t *test
 		_, hit := store.Contains(makeTestHash(cleared), now)
 		require.False(t, hit, "reason %d should be purged for game_rom expansion", cleared)
 	}
-	for _, kept := range []byte{1, 2, 3, 5, 6, 7, 8, 10} {
+	for _, kept := range []byte{1, 3, 5, 6, 7, 8, 10} {
 		_, hit := store.Contains(makeTestHash(kept), now)
 		require.True(t, hit, "reason %d must remain after game_rom expansion", kept)
 	}
@@ -95,7 +101,7 @@ func TestSelectivePurgeForFamilyExpansionPreservesProtectedSafetyReasons(t *test
 		_, hit := store.Contains(makeTestHash(cleared), now)
 		require.False(t, hit, "reason %d should be purged for game_pc expansion", cleared)
 	}
-	for _, protected := range []byte{1, 2, 3, 6, 7, 8, 10} {
+	for _, protected := range []byte{1, 3, 6, 7, 8, 10} {
 		_, hit := store.Contains(makeTestHash(protected), now)
 		require.True(t, hit, "protected/unrelated reason %d must remain after game_pc expansion", protected)
 	}

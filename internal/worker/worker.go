@@ -123,9 +123,10 @@ func (w *worker) setStarted(started bool) {
 }
 
 type registry struct {
-	mutex   *sync.RWMutex
-	workers map[string]Worker
-	logger  *zap.SugaredLogger
+	mutex            *sync.RWMutex
+	workers          map[string]Worker
+	csamExplicitlyOff bool
+	logger           *zap.SugaredLogger
 }
 
 func (r *registry) Workers() []Worker {
@@ -141,10 +142,25 @@ func (r *registry) Workers() []Worker {
 	})
 }
 
+// csamDependentWorkers lists workers that perform DHT/tracker swarm I/O,
+// ingest metadata, or process/serve torrents and therefore require
+// "csamblocklist" to be enabled and started first whenever it is registered.
+var csamDependentWorkers = map[string]bool{
+	"dht_crawler":                   true,
+	"http_server":                   true,
+	"seeds":                         true,
+	"evidence_liveness_revalidator": true,
+	"processors":                    true,
+	"queue_server":                  true,
+}
+
+var ErrCSAMBlocklistRequired = errors.New("worker csamblocklist must be enabled when acquisition or serving workers are enabled")
+
 func (r *registry) Enable(names ...string) error {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 
+	needsCSAM := false
 	for _, name := range names {
 		w, ok := r.workers[name]
 		if !ok {
@@ -152,6 +168,20 @@ func (r *registry) Enable(names ...string) error {
 		}
 
 		w.setEnabled(true)
+		if name == "csamblocklist" {
+			r.csamExplicitlyOff = false
+		}
+		if csamDependentWorkers[name] {
+			needsCSAM = true
+		}
+	}
+	if needsCSAM && !r.csamExplicitlyOff {
+		if cw, ok := r.workers["csamblocklist"]; ok && !cw.Enabled() {
+			cw.setEnabled(true)
+			if r.logger != nil {
+				r.logger.Infow("auto-enabled csamblocklist worker as required dependency")
+			}
+		}
 	}
 
 	return nil
@@ -168,6 +198,9 @@ func (r *registry) Disable(names ...string) error {
 		}
 
 		w.setEnabled(false)
+		if name == "csamblocklist" {
+			r.csamExplicitlyOff = true
+		}
 	}
 
 	return nil
@@ -177,6 +210,7 @@ func (r *registry) EnableAll() {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 
+	r.csamExplicitlyOff = false
 	for _, w := range r.workers {
 		w.setEnabled(true)
 	}
@@ -186,6 +220,7 @@ func (r *registry) DisableAll() {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 
+	r.csamExplicitlyOff = false
 	for _, w := range r.workers {
 		w.setEnabled(false)
 	}
@@ -210,6 +245,14 @@ func (r *registry) orderedWorkerKeys() []string {
 func (r *registry) Start(ctx context.Context) error {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
+
+	if cw, hasCSAM := r.workers["csamblocklist"]; hasCSAM && !cw.Enabled() {
+		for key, w := range r.workers {
+			if w.Enabled() && csamDependentWorkers[key] {
+				return fmt.Errorf("%w (required by %s)", ErrCSAMBlocklistRequired, key)
+			}
+		}
+	}
 
 	i := 0
 
@@ -248,6 +291,7 @@ func (r *registry) Stop(ctx context.Context) error {
 
 	keys := r.orderedWorkerKeys()
 	slices.Reverse(keys)
+	var stopErrs []error
 	for _, key := range keys {
 		w := r.workers[key]
 		if w.Started() {
@@ -255,6 +299,7 @@ func (r *registry) Stop(ctx context.Context) error {
 			if stopHook != nil {
 				if err := stopHook(ctx); err != nil {
 					r.logger.Errorw("error stopping worker", "key", w.Key(), "error", err)
+					stopErrs = append(stopErrs, fmt.Errorf("stop worker %s: %w", w.Key(), err))
 					continue
 				}
 			}
@@ -264,7 +309,7 @@ func (r *registry) Stop(ctx context.Context) error {
 		}
 	}
 
-	return nil
+	return errors.Join(stopErrs...)
 }
 
 func (r *registry) decorate(name string, fn DecorateFunction) error {

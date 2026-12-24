@@ -202,10 +202,22 @@ func (c processor) Process(ctx context.Context, params MessageParams) error {
 				return
 			}
 
-			d := c.namePolicy.Evaluate(torrent.InfoHash, torrent.Name)
-			if !d.Eligible {
-				c.namePolicy.Observe("processor", d)
-				return
+			if c.namePolicy.Enabled() {
+				if torrent.InfoHashV2 != nil && c.namePolicy.ExcludesHash(*torrent.InfoHashV2) {
+					return
+				}
+				kind := ""
+				for _, tc := range torrent.Contents {
+					if tc.ContentType.Valid && tc.ContentType.ContentType == model.ContentTypeXxx {
+						kind = "xxx"
+						break
+					}
+				}
+				d := c.namePolicy.EvaluateClassified(torrent.InfoHash, torrent.Name, kind)
+				if !d.Eligible {
+					c.namePolicy.Observe("processor", d)
+					return
+				}
 			}
 			sourceTorrent := torrent
 			thisDeleteIDs := make(map[string]struct{}, len(torrent.Contents))

@@ -251,7 +251,7 @@ func resolveStructNode(
 
 func isSensitiveConfigPath(path string) bool {
 	p := strings.ToLower(path)
-	for _, needle := range []string{"api_key", "api_keys", "password", "secret", "token", "passkey", "credential", "private_key"} {
+	for _, needle := range []string{"api_key", "api_keys", "password", "secret", "token", "passkey", "credential", "private_key", "auth_header", "authorization"} {
 		if strings.Contains(p, needle) {
 			return true
 		}

@@ -11,6 +11,7 @@ import (
 	mi "github.com/anacrolix/torrent/metainfo"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/database/filebundles"
 	"github.com/spencernorton/DH-Waypoint/internal/importer"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
@@ -40,6 +41,7 @@ type Store struct {
 	cfg      Config
 	pool     lazy.Lazy[*pgxpool.Pool]
 	importer lazy.Lazy[importer.Importer]
+	csam     csamblocklist.Manager
 	logger   *zap.SugaredLogger
 }
 
@@ -51,6 +53,8 @@ func NewStore(cfg Config, pool lazy.Lazy[*pgxpool.Pool], imp lazy.Lazy[importer.
 }
 
 func (s *Store) SetLogger(l *zap.SugaredLogger) { s.logger = l }
+
+func (s *Store) SetCSAMBlocklist(mgr csamblocklist.Manager) { s.csam = mgr }
 
 func (s *Store) log() *zap.SugaredLogger {
 	if s.logger != nil {
@@ -319,6 +323,50 @@ func (s *Store) Upload(ctx context.Context, torrentFile []byte) (UploadResult, e
 	if err != nil {
 		return UploadResult{}, fmt.Errorf("%w: %v", ErrInvalidTorrentFile, err)
 	}
+	validated, parseErr := metainfo.ParseTorrentBytes(torrentFile, nil)
+	if parseErr != nil {
+		return UploadResult{}, fmt.Errorf("%w: %v", ErrInvalidTorrentFile, parseErr)
+	}
+	item, itemErr := importer.ItemFromTorrentBytes(torrentFile, nil, UploadSource)
+	if itemErr != nil {
+		return UploadResult{}, fmt.Errorf("%w: %v", ErrInvalidTorrentFile, itemErr)
+	}
+	// Always check ALL validated v1/v2/wire identities (including hybrids where
+	// the canonical hash is v1) unconditionally against csamblocklist, and
+	// check full file inventory against built-in banned keywords on BOTH new
+	// uploads and re-uploads before writing any row or .torrent bytes.
+	expanded := csamblocklist.ExpandIdentities(validated.Identities, protocol.InfoHashV1(hash), item.InfoHash)
+	if s.csam != nil {
+		for _, candidate := range expanded {
+			if s.csam.IsBlocked(candidate) {
+				return UploadResult{}, ErrRejectedByPolicy
+			}
+		}
+	}
+	if len(info.Files) > 0 || info.BestName() != "" || len(validated.Files) > 0 {
+		tModel := model.Torrent{Name: validated.Info.BestName(), FilesStatus: model.FilesStatusSingle}
+		if tModel.Name == "" {
+			tModel.Name = info.BestName()
+		}
+		if len(validated.Files) > 0 {
+			tModel.FilesStatus = model.FilesStatusMulti
+			for _, f := range validated.Files {
+				tModel.Files = append(tModel.Files, model.TorrentFile{Path: f.DisplayPath(&validated.Info)})
+			}
+		} else if len(info.Files) > 0 {
+			tModel.FilesStatus = model.FilesStatusMulti
+			for _, f := range info.Files {
+				tModel.Files = append(tModel.Files, model.TorrentFile{Path: f.DisplayPath(&info)})
+			}
+		}
+		if csamblocklist.MatchesBannedKeyword(tModel) {
+			if s.csam != nil {
+				s.csam.Observe(ctx, "upload", expanded...)
+			}
+			return UploadResult{}, ErrRejectedByPolicy
+		}
+	}
+
 	existed, err := s.TorrentExists(ctx, hash)
 	if err != nil {
 		return UploadResult{}, err
@@ -335,13 +383,7 @@ func (s *Store) Upload(ctx context.Context, torrentFile []byte) (UploadResult, e
 			return UploadResult{}, err
 		}
 		ai := imp.New(ctx, importer.Info{ID: "private-upload"})
-		if err := ai.Import(importer.Item{
-			Source:   UploadSource,
-			InfoHash: protocol.InfoHashV1(hash),
-			Name:     info.BestName(),
-			Size:     uint(realInfoSize(info)),
-			Private:  private,
-		}); err != nil {
+		if err := ai.Import(item); err != nil {
 			_ = ai.Close()
 			return UploadResult{}, err
 		}

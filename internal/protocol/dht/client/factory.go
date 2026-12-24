@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/server"
@@ -14,10 +15,11 @@ import (
 
 type Params struct {
 	fx.In
-	Identity     lazy.Lazy[protocol.NodeIdentity]
-	Server       lazy.Lazy[server.Server]
-	ServerConfig server.Config
-	Logger       *zap.SugaredLogger
+	Identity      lazy.Lazy[protocol.NodeIdentity]
+	Server        lazy.Lazy[server.Server]
+	ServerConfig  server.Config
+	CSAMBlocklist csamblocklist.Manager `optional:"true"`
+	Logger        *zap.SugaredLogger
 }
 
 type Result struct {
@@ -54,10 +56,11 @@ func New(p Params) Result {
 			}
 
 			adapter := serverAdapter{
-				nodeID:     identity.ID,
-				nodeIDv6:   identity.EffectiveIDv6(),
-				enableIPv6: p.ServerConfig.EnableIPv6,
-				server:     s,
+				nodeID:        identity.ID,
+				nodeIDv6:      identity.EffectiveIDv6(),
+				enableIPv6:    p.ServerConfig.EnableIPv6,
+				server:        s,
+				csamBlocklist: p.CSAMBlocklist,
 			}
 
 			logged := clientLogger{

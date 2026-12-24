@@ -2,6 +2,7 @@ package processors
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"regexp"
@@ -14,8 +15,10 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/classification"
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/contentfilter"
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/parsers"
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/database/fts"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
+	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	v1 "github.com/spencernorton/DH-Waypoint/processorapi/v1"
 )
 
@@ -122,9 +125,20 @@ func (s *Store) candidates(ctx context.Context, tx pgx.Tx, in v1.Input, l Lease)
 // facts or eligibility grants. A match can attach only an offered, still-present
 // catalogue identity independently confirmed against the source title/year.
 func (s *Store) apply(ctx context.Context, tx pgx.Tx, l Lease, src source) error {
+	pendingCSAM, err := s.applyTx(ctx, tx, l, src)
+	if err != nil {
+		return err
+	}
+	if len(pendingCSAM) > 0 && s.csam != nil {
+		s.csam.Observe(ctx, "processor_exclusion", pendingCSAM...)
+	}
+	return nil
+}
+
+func (s *Store) applyTx(ctx context.Context, tx pgx.Tx, l Lease, src source) ([]protocol.InfoHash, error) {
 	var tc model.TorrentContent
 	if e := decodeRow(src.Contents[0], &tc); e != nil {
-		return e
+		return nil, e
 	}
 	tc.Torrent = src.torrent(hex.EncodeToString(l.Hash))
 	tc.InfoHash = tc.Torrent.InfoHash
@@ -133,6 +147,8 @@ func (s *Store) apply(ctx context.Context, tx pgx.Tx, l Lease, src source) error
 	canEnrich := true
 	stepOutcomes := map[int]string{}
 	finalExcluded := false
+	csamExcluded := false
+	var pendingCSAM []protocol.InfoHash
 	for i, r := range l.Results {
 		if i < len(l.Plan.Steps) && l.Plan.Steps[i].Entry.Mode == "apply" && (r.Result.Outcome == v1.Failed || r.Result.Outcome == v1.Deferred) {
 			canEnrich = false
@@ -147,9 +163,29 @@ func (s *Store) apply(ctx context.Context, tx pgx.Tx, l Lease, src source) error
 		}
 		p := r.Proposal
 		if r.Outcome == v1.Excluded && p.Exclusion != nil {
-			binding, _ := json.Marshal(r.Binding)
-			if _, e := tx.Exec(ctx, `INSERT INTO processor_exclusions(info_hash,job_id,processor_id,reason,binding) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, l.Hash, l.ID, entry.ID, p.Exclusion.Reason, string(binding)); e != nil {
-				return e
+			if csamblocklist.IsCanonicalExclusionReason(p.Exclusion.Reason) {
+				// Canonical CSAM exclusion from an external processor: hide via
+				// publication hold (using a generic reason rather than accumulating
+				// raw CSAM rows in processor_exclusions) and collect identities
+				// to observe AFTER tx.Commit so pool connections cannot deadlock.
+				reqID := sha256.Sum256(append([]byte("processor-csam-hold:"), l.Hash...))
+				if _, e := tx.Exec(ctx, `INSERT INTO processor_publication_holds(info_hash,held,reason,request_id) VALUES($1,true,'policy_exclusion',$2) ON CONFLICT(info_hash) DO UPDATE SET held=true,updated_at=clock_timestamp()`, l.Hash, hex.EncodeToString(reqID[:])); e != nil {
+					return nil, e
+				}
+				csamExcluded = true
+				var ids protocol.TorrentIdentities
+				if tc.Torrent.InfoHashV2 != nil {
+					v2 := *tc.Torrent.InfoHashV2
+					ids.V2 = &v2
+				}
+				if parsed, parseErr := protocol.NewInfoHash(l.Hash); parseErr == nil {
+					pendingCSAM = append(pendingCSAM, csamblocklist.ExpandIdentities(ids, parsed)...)
+				}
+			} else {
+				binding, _ := json.Marshal(r.Binding)
+				if _, e := tx.Exec(ctx, `INSERT INTO processor_exclusions(info_hash,job_id,processor_id,reason,binding) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, l.Hash, l.ID, entry.ID, p.Exclusion.Reason, string(binding)); e != nil {
+					return nil, e
+				}
 			}
 			finalExcluded = true
 			stepOutcomes[i] = "applied"
@@ -211,7 +247,7 @@ func (s *Store) apply(ctx context.Context, tx pgx.Tx, l Lease, src source) error
 					// Recheck local uniqueness under a short share lock so concurrent
 					// catalogue inserts cannot introduce an indistinguishable twin.
 					if _, lockErr := tx.Exec(ctx, `LOCK TABLE content,content_attributes IN SHARE MODE`); lockErr != nil {
-						return lockErr
+						return nil, lockErr
 					}
 					if recheck, recheckErr := classifier.EnrichTypeLocally(ctx, tc.Torrent, baseRes, txLocalSearch{tx: tx}, enrichOpts); recheckErr == nil {
 						cl = recheck
@@ -223,7 +259,7 @@ func (s *Store) apply(ctx context.Context, tx pgx.Tx, l Lease, src source) error
 				for tag := range cl.Tags {
 					if norm := normalizeDBTag(tag); norm != "" {
 						if _, tagErr := tx.Exec(ctx, `INSERT INTO torrent_tags(info_hash,name,created_at,updated_at) VALUES($1,$2,clock_timestamp(),clock_timestamp()) ON CONFLICT DO NOTHING`, l.Hash, norm); tagErr != nil {
-							return tagErr
+							return nil, tagErr
 						}
 					}
 				}
@@ -239,7 +275,7 @@ func (s *Store) apply(ctx context.Context, tx pgx.Tx, l Lease, src source) error
 			for _, rawTag := range p.AddTags {
 				if norm := normalizeDBTag(rawTag); norm != "" {
 					if _, e := tx.Exec(ctx, `INSERT INTO torrent_tags(info_hash,name,created_at,updated_at) VALUES($1,$2,clock_timestamp(),clock_timestamp()) ON CONFLICT DO NOTHING`, l.Hash, norm); e != nil {
-						return e
+						return nil, e
 					}
 					appliedAny = true
 				}
@@ -249,7 +285,7 @@ func (s *Store) apply(ctx context.Context, tx pgx.Tx, l Lease, src source) error
 			for _, rawTag := range p.RemoveTags {
 				if norm := normalizeDBTag(rawTag); norm != "" {
 					if _, e := tx.Exec(ctx, `DELETE FROM torrent_tags WHERE info_hash=$1 AND name=$2`, l.Hash, norm); e != nil {
-						return e
+						return nil, e
 					}
 					appliedAny = true
 				}
@@ -263,11 +299,11 @@ func (s *Store) apply(ctx context.Context, tx pgx.Tx, l Lease, src source) error
 			// a job runs. Recheck uniqueness under a short lock; ranking is never
 			// authority to choose between indistinguishable catalogue records.
 			if _, e := tx.Exec(ctx, `LOCK TABLE content,content_attributes IN SHARE MODE`); e != nil {
-				return e
+				return nil, e
 			}
 			current, e := s.candidates(ctx, tx, l.Input, l)
 			if e != nil {
-				return e
+				return nil, e
 			}
 			if len(current) == 32 || len(receipt.Candidates) == 32 {
 				stepOutcomes[i] = "rejected_ambiguous"
@@ -281,11 +317,11 @@ func (s *Store) apply(ctx context.Context, tx pgx.Tx, l Lease, src source) error
 				continue
 			}
 			if e != nil {
-				return e
+				return nil, e
 			}
 			var content model.Content
 			if e = decodeRow(raw, &content); e != nil {
-				return e
+				return nil, e
 			}
 			offered := false
 			for _, cand := range receipt.Candidates {
@@ -331,7 +367,7 @@ func (s *Store) apply(ctx context.Context, tx pgx.Tx, l Lease, src source) error
 			}
 			content.Tsv, e = fts.ParseTsvector(tsv)
 			if e != nil {
-				return e
+				return nil, e
 			}
 			tc.Content = content
 			tc.ContentSource = model.NewNullString(p.Match.Source)
@@ -355,18 +391,19 @@ func (s *Store) apply(ctx context.Context, tx pgx.Tx, l Lease, src source) error
 		// no English-audio claim, no replacement of an existing match or manual hint.
 		_, e := tx.Exec(ctx, `UPDATE torrent_contents SET content_type=$2,content_source=$3,content_id=$4,episodes=$5,video_resolution=$6,video_source=$7,video_codec=$8,video_3d=$9,video_modifier=$10,release_group=$11,release_attributes=$12,release_granularity=$13,tsv=$14,updated_at=clock_timestamp() WHERE id=$1`, originalID, tc.ContentType, tc.ContentSource, tc.ContentID, string(episodes), tc.VideoResolution, tc.VideoSource, tc.VideoCodec, tc.Video3D, tc.VideoModifier, tc.ReleaseGroup, attrs, tc.ReleaseGranularity, tc.Tsv.String())
 		if e != nil {
-			return e
+			return nil, e
 		}
 	}
 	afterSource, after, e := readSource(ctx, tx, l.Hash, false)
 	if e != nil {
-		return e
+		return nil, e
 	}
-	results, _ := json.Marshal(l.Results)
+	storedResults := sanitizeReceiptsForStorage(l.Results)
+	results, _ := json.Marshal(storedResults)
 	_, e = tx.Exec(ctx, `INSERT INTO processor_applications(info_hash,job_id,input_revision,applied_revision,pipeline_revision,results) VALUES($1,$2,$3,$4,$5,$6)
  ON CONFLICT(info_hash) DO UPDATE SET job_id=$2,input_revision=$3,applied_revision=$4,pipeline_revision=$5,results=$6,applied_at=clock_timestamp()`, l.Hash, l.ID, l.InputRevision, digest(after), l.PipelineRevision, string(results))
 	if e != nil {
-		return e
+		return nil, e
 	}
 	finalType := ""
 	if tc.ContentType.Valid {
@@ -377,12 +414,37 @@ func (s *Store) apply(ctx context.Context, tx pgx.Tx, l Lease, src source) error
 		finalMatch = &v1.MatchRef{Source: tc.ContentSource.String, ID: tc.ContentID.String}
 	}
 	if e = s.recordPublicationReviews(ctx, tx, l, afterSource, finalType, stepOutcomes, canEnrich && !finalExcluded); e != nil {
-		return e
+		return nil, e
 	}
 	if _, e = tx.Exec(ctx, `DELETE FROM processor_publication_pending WHERE info_hash=$1 AND source_revision<=$2`, l.Hash, afterSource.PublicationRevision); e != nil {
-		return e
+		return nil, e
 	}
-	return s.recordExecutionFeedback(ctx, tx, l, stepOutcomes, finalType, finalMatch, finalExcluded)
+	if !csamExcluded {
+		if e = s.recordExecutionFeedback(ctx, tx, l, stepOutcomes, finalType, finalMatch, finalExcluded); e != nil {
+			return nil, e
+		}
+	}
+	return pendingCSAM, nil
+}
+
+// sanitizeReceiptsForStorage replaces canonical CSAM exclusion reason strings
+// with a generic "policy_exclusion" label before persisting results JSON in
+// processor_applications or processor_jobs so PostgreSQL never accumulates a
+// plaintext CSAM-tagged catalog keyed by raw info_hash.
+func sanitizeReceiptsForStorage(receipts []Receipt) []Receipt {
+	out := make([]Receipt, len(receipts))
+	for i, rc := range receipts {
+		out[i] = rc
+		if rc.Result.Proposal != nil && rc.Result.Proposal.Exclusion != nil &&
+			csamblocklist.IsCanonicalExclusionReason(rc.Result.Proposal.Exclusion.Reason) {
+			propCopy := *rc.Result.Proposal
+			exclCopy := *rc.Result.Proposal.Exclusion
+			exclCopy.Reason = "policy_exclusion"
+			propCopy.Exclusion = &exclCopy
+			out[i].Result.Proposal = &propCopy
+		}
+	}
+	return out
 }
 
 // shouldRejectApplyContentType reports whether an optional processor's

@@ -83,7 +83,10 @@ type contentFact struct {
 func readSource(ctx context.Context, tx pgx.Tx, hash []byte, lock bool) (source, json.RawMessage, error) {
 	lockTimeout := ""
 	if lock {
-		lockTimeout = "2s"
+		// Exceeds the default 3s BEP-15 seeds scrape timeout so transient
+		// seeds SHARE locks do not cancel processor source snapshots, while
+		// staying strictly under the 5s bounded table-lock wait test ceiling.
+		lockTimeout = "4s"
 	}
 	return readSourceWait(ctx, tx, hash, lockTimeout)
 }

@@ -279,7 +279,13 @@ func (p *Pipeline) stage0(item *IngestItem) (protocol.InfoHash, Stage0Result) {
 	s := EvaluateStage0WithCuration(v, p.csam, p.banning, p.namePolicy, p.cfg.AllowedMediaFamilies, p.activeCuration())
 	if !s.Allowed {
 		p.metrics.ObserveStage("stage0", "drop", s.Detail)
-		p.negCache.Put(id, s.Reason, p.negCacheTTL(s.Reason), time.Now())
+		if s.Reason == negcache.ReasonCSAM {
+			if p.csam != nil && s.Detail == "banned_keyword" {
+				p.csam.Observe(context.Background(), "admission_stage0", csamblocklist.ExpandIdentities(v.Identities, id)...)
+			}
+		} else {
+			p.negCache.Put(id, s.Reason, p.negCacheTTL(s.Reason), time.Now())
+		}
 		if !s.PrivacyExcluded {
 			p.tap.Emit(TelemetryRecord{
 				Stage: "stage0", Outcome: "drop", Reason: s.Detail, InfoHash: id.String(),
@@ -696,10 +702,10 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 			suppressTap := rejReason == negcache.ReasonCSAM ||
 				(res.Proposal != nil && res.Proposal.Exclusion != nil && isCSAMTelemetrySensitive(res.Proposal.Exclusion.Reason))
 			if rejReason == negcache.ReasonCSAM {
-				ids := csamIdentities(c.item.Validated.Identities, c.identity)
-				for _, id := range ids {
-					p.negCache.Put(id, negcache.ReasonCSAM, ttl, now)
-				}
+				ids := csamblocklist.ExpandIdentities(c.item.Validated.Identities, c.identity)
+				// Never persist ReasonCSAM in negcache.bin (avoids storing any
+				// distinguishable CSAM entries alongside double-hashes); local
+				// csamblocklist observation blocks every identity and wire ID.
 				if p.csam != nil {
 					p.csam.Observe(ctx, "admission_processor", ids...)
 				}
@@ -1007,62 +1013,12 @@ func evaluateStage1Decision(res v1.Result, requireEnglishAudio, admitEnglishTrac
 	return ct, eng, reason, detail
 }
 
-// isCanonicalCSAMExclusionReason matches ONLY the documented canonical CSAM
-// exclusion codes permitted to trigger local CSAM blocklist persistence.
-// Operational/error/negated strings (such as "csam_check_unavailable" or
-// "csam_safe") intentionally do NOT match.
 func isCanonicalCSAMExclusionReason(reason string) bool {
-	switch strings.ToLower(strings.TrimSpace(reason)) {
-	case "csam", "csam_content", "csam_exploitation", "csam_violation", "csam_match", "csam_blocked",
-		"child_exploitation", "child_sexual_abuse", "child_sexual_exploitation",
-		"underage_sexual", "underage_sexual_content":
-		return true
-	default:
-		return false
-	}
+	return csamblocklist.IsCanonicalExclusionReason(reason)
 }
 
-// isCSAMTelemetrySensitive is a fail-safe privacy guard for the offline
-// telemetry tap: any exclusion reason mentioning CSAM/child-exploitation
-// terminology suppresses telemetry emission even when it is not one of the
-// strict canonical codes that write to csam_local_observations.
 func isCSAMTelemetrySensitive(reason string) bool {
-	r := strings.ToLower(strings.TrimSpace(reason))
-	if r == "" {
-		return false
-	}
-	if isCanonicalCSAMExclusionReason(r) {
-		return true
-	}
-	for _, needle := range []string{"csam", "csem", "csae", "child_exploitation", "child_sexual", "underage_sexual", "child exploitation", "child sexual", "underage sexual"} {
-		if strings.Contains(r, needle) {
-			return true
-		}
-	}
-	return false
-}
-
-func csamIdentities(ids protocol.TorrentIdentities, fallback protocol.InfoHash) []protocol.InfoHash {
-	out := make([]protocol.InfoHash, 0, 4)
-	add := func(h protocol.InfoHash) {
-		if !slices.Contains(out, h) {
-			out = append(out, h)
-		}
-		wire := protocol.InfoHashV1(h.WireID())
-		if !slices.Contains(out, wire) {
-			out = append(out, wire)
-		}
-	}
-	if ids.V1 != nil {
-		add(*ids.V1)
-	}
-	if ids.V2 != nil {
-		add(*ids.V2)
-	}
-	if len(out) == 0 {
-		add(fallback)
-	}
-	return out
+	return csamblocklist.IsTelemetrySensitiveExclusionReason(reason)
 }
 
 func evaluateStage1DecisionForPolicy(

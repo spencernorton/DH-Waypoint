@@ -2,11 +2,13 @@ package dhtcrawler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
+	dhtclient "github.com/spencernorton/DH-Waypoint/internal/protocol/dht/client"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/ktable"
 )
 
@@ -41,6 +43,10 @@ func (c *crawler) requestScrape(
 	}
 	res, err := c.client.GetPeersScrape(ctx, req.node, req.infoHash)
 	if err != nil {
+		if errors.Is(err, dhtclient.ErrCSAMBlocked) {
+			c.discovery.observe("scrape", "csam_blocked", 1)
+			return infoHashWithScrape{}, errCsamBlocklistBlocked
+		}
 		c.kTable.BatchCommand(ktable.DropAddr{
 			Addr:   req.node.Addr(),
 			Reason: fmt.Errorf("failed to get peers from p: %w", err),
