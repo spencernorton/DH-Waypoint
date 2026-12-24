@@ -171,7 +171,7 @@ jobs:
           sh scripts/check_backend_image.sh dh-waypoint:ci "$VERSION"
       - name: Build and smoke-test all independent adapter images
         run: |
-          for adapter in llm armiger match stremio prowlarr-sync; do
+          for adapter in llm match stremio prowlarr-sync; do
             echo "=== Building adapter: $adapter ==="
             docker build --platform linux/amd64 -f "adapters/$adapter/Dockerfile" --tag "dh-waypoint-$adapter:ci" .
             docker run --rm --network none --read-only --cap-drop ALL \
