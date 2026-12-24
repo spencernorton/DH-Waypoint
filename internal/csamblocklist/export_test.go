@@ -177,6 +177,9 @@ func TestExporter_UpstreamPOST(t *testing.T) {
 	defer exp.Close()
 
 	exp.Record(context.Background(), model.Torrent{InfoHash: protocol.InfoHash{1, 2, 3}, Name: csamblocklisttest.BannedName()})
+	if err := exp.Close(); err != nil {
+		t.Fatalf("Close error: %v", err)
+	}
 	if got := atomic.LoadInt32(&hits); got != 1 {
 		t.Errorf("upstream hits = %d, want 1", got)
 	}

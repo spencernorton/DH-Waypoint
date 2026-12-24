@@ -15,7 +15,6 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
 	"github.com/spencernorton/DH-Waypoint/internal/negcache"
 	"github.com/spencernorton/DH-Waypoint/internal/processors"
-	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo/banning"
 	v1 "github.com/spencernorton/DH-Waypoint/processorapi/v1"
@@ -148,29 +147,33 @@ func EvaluateStage0WithCuration(
 	}
 
 	identity := validated.Identities.Canonical()
+	expanded := csamblocklist.ExpandIdentities(validated.Identities, identity)
 	if csam != nil {
-		blocked := csam.IsBlocked(identity)
-		if !blocked && validated.Identities.V1 != nil && *validated.Identities.V1 != identity {
-			blocked = csam.IsBlocked(*validated.Identities.V1)
-		}
-		if !blocked && validated.Identities.V2 != nil && *validated.Identities.V2 != identity {
-			blocked = csam.IsBlocked(*validated.Identities.V2)
-		}
-		if blocked {
-			return Stage0Result{
-				Allowed:         false,
-				Reason:          negcache.ReasonCSAM,
-				Detail:          "csam_blocklist",
-				PrivacyExcluded: true,
+		for _, candidate := range expanded {
+			if csam.IsBlocked(candidate) {
+				return Stage0Result{
+					Allowed:         false,
+					Reason:          negcache.ReasonCSAM,
+					Detail:          "csam_blocklist",
+					PrivacyExcluded: true,
+				}
 			}
+		}
+	}
+	if csamblocklist.MatchesBannedKeyword(model.TorrentFromMetadata(validated, "dht", false, metainfo.MaxFilesCount)) {
+		return Stage0Result{
+			Allowed:         false,
+			Reason:          negcache.ReasonCSAM,
+			Detail:          "banned_keyword",
+			PrivacyExcluded: true,
 		}
 	}
 	if banningChecker != nil {
 		if err := banningChecker.Check(info); err != nil {
 			return Stage0Result{
 				Allowed:         false,
-				Reason:          negcache.ReasonCSAM,
-				Detail:          "banned_keyword",
+				Reason:          negcache.ReasonScopeExcluded,
+				Detail:          "ban_check_failed",
 				PrivacyExcluded: true,
 			}
 		}
@@ -653,8 +656,4 @@ func EvaluateStage0WithCuration(
 		MatchedFamilies:    matched,
 		FullFileSummary:    summary,
 	}
-}
-
-func isZeroHash(h protocol.InfoHash) bool {
-	return len(h.Bytes()) == 0
 }

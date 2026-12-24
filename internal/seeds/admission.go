@@ -8,6 +8,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/spencernorton/DH-Waypoint/internal/catalogueguard"
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
+	"github.com/spencernorton/DH-Waypoint/internal/model"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 )
@@ -110,18 +112,21 @@ func (s *Store) withAdmission(ctx context.Context, hashes [][]byte, use func(pgx
 	if err != nil {
 		return err
 	}
-	rows, err := tx.Query(ctx, `SELECT t.info_hash,t.name,`+catalogueguard.PublicSQL("t", "$2")+`,
- EXISTS(SELECT 1 FROM torrent_contents c WHERE c.info_hash=t.info_hash AND c.content_type='xxx')
+	rows, err := tx.Query(ctx, `SELECT t.info_hash,t.info_hash_v2,t.name,`+catalogueguard.PublicSQL("t", "$2")+`,
+ EXISTS(SELECT 1 FROM torrent_contents c WHERE c.info_hash=t.info_hash AND c.content_type='xxx'),
+ EXISTS(SELECT 1 FROM processor_publication_holds h WHERE h.info_hash=t.info_hash AND h.held),
+ EXISTS(SELECT 1 FROM processor_exclusions pe WHERE pe.info_hash=t.info_hash),
+ EXISTS(SELECT 1 FROM torrent_verdict_state vs WHERE vs.info_hash=t.info_hash AND vs.verdict IN ('quarantined','blacklisted','tombstoned'))
  FROM torrents t WHERE t.info_hash=ANY($1::bytea[]) ORDER BY t.info_hash FOR SHARE OF t`, hashes, catalogueguard.TagWhitespace)
 	if err != nil {
 		return err
 	}
 	allowedSet := map[string]bool{}
 	for rows.Next() {
-		var hash []byte
+		var hash, hashV2 []byte
 		var name string
-		var public, adult bool
-		if err = rows.Scan(&hash, &name, &public, &adult); err != nil {
+		var public, adult, held, excluded, verdictBlocked bool
+		if err = rows.Scan(&hash, &hashV2, &name, &public, &adult, &held, &excluded, &verdictBlocked); err != nil {
 			rows.Close()
 			return err
 		}
@@ -129,6 +134,30 @@ func (s *Store) withAdmission(ctx context.Context, hashes [][]byte, use func(pgx
 		if parseErr != nil {
 			rows.Close()
 			return parseErr
+		}
+		var v2Ptr *protocol.InfoHash
+		if len(hashV2) > 0 {
+			if parsedV2, v2Err := protocol.NewInfoHash(hashV2); v2Err == nil {
+				v2Ptr = &parsedV2
+			}
+		}
+		// Never dispatch public UDP tracker scrapes for CSAM-blocklisted,
+		// banned-keyword, held, processor-excluded, or verdict-blocked hashes.
+		if held || excluded || verdictBlocked || csamblocklist.MatchesBannedKeyword(model.Torrent{Name: name}) {
+			continue
+		}
+		if s.csam != nil {
+			ids := protocol.TorrentIdentities{V2: v2Ptr}
+			csamBlocked := false
+			for _, candidate := range csamblocklist.ExpandIdentities(ids, id) {
+				if csamblocklist.IsBlockedPrefetch(s.csam, candidate) {
+					csamBlocked = true
+					break
+				}
+			}
+			if csamBlocked {
+				continue
+			}
 		}
 		classification := ""
 		if adult {

@@ -3,6 +3,7 @@ package trackerfx
 import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/spencernorton/DH-Waypoint/internal/config/configfx"
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/httpserver"
 	"github.com/spencernorton/DH-Waypoint/internal/importer"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
@@ -15,10 +16,11 @@ import (
 type storeParams struct {
 	fx.In
 
-	Config   tracker.Config
-	Pool     lazy.Lazy[*pgxpool.Pool]
-	Importer lazy.Lazy[importer.Importer]
-	Logger   *zap.SugaredLogger
+	Config        tracker.Config
+	Pool          lazy.Lazy[*pgxpool.Pool]
+	Importer      lazy.Lazy[importer.Importer]
+	CSAMBlocklist csamblocklist.Manager `optional:"true"`
+	Logger        *zap.SugaredLogger
 }
 
 func New() fx.Option {
@@ -31,6 +33,7 @@ func New() fx.Option {
 					return nil, err
 				}
 				s.SetLogger(p.Logger)
+				s.SetCSAMBlocklist(p.CSAMBlocklist)
 				return s, nil
 			},
 			fx.Annotate(func(s *tracker.Store) worker.Worker { return s.Worker() }, fx.ResultTags(`group:"workers"`)),

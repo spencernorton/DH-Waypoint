@@ -5,6 +5,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spencernorton/DH-Waypoint/internal/concurrency"
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/ktable"
@@ -19,6 +20,7 @@ type Params struct {
 	KTable          lazy.Lazy[ktable.Table]
 	DiscoveredNodes concurrency.BatchingChannel[ktable.Node] `name:"dht_discovered_nodes"`
 	AnnouncedPeers  chan<- AnnouncedPeer                     `name:"dht_announced_peers" optional:"true"`
+	CSAMBlocklist   csamblocklist.Manager                    `optional:"true"`
 	Logger          *zap.SugaredLogger
 }
 
@@ -61,6 +63,7 @@ func New(p Params) Result {
 					tokenSecret:              protocol.RandomNodeID().Bytes(),
 					sampleInfoHashesInterval: 10,
 					announcedPeers:           p.AnnouncedPeers,
+					csamBlocklist:            p.CSAMBlocklist,
 				},
 				limiter: NewLimiter(rate.Every(time.Second/50), 20, rate.Every(time.Second), 10, 1000, time.Second*20),
 			}

@@ -158,9 +158,9 @@ func TestGateItemsDropsBannedKeywordMatches(t *testing.T) {
 	out, err := gate.gateItems(items)
 	require.NoError(t, err)
 	assert.Equal(t, []byte{1, 4}, firstBytes(out))
-	// Each identity is remembered with the wire key triage knows it by.
-	assert.Equal(t, []protocol.InfoHash{items[1].InfoHash, items[1].InfoHash,
-		items[2].InfoHash, items[2].InfoHash, v2, protocol.InfoHashV1(v2.WireID())}, observed)
+	// Each distinct identity is remembered with the wire key triage knows it by.
+	assert.Equal(t, []protocol.InfoHash{items[1].InfoHash,
+		items[2].InfoHash, v2, protocol.InfoHashV1(v2.WireID())}, observed)
 	assert.Equal(t, 2.0, testutil.ToFloat64(gate.metrics.gated.WithLabelValues("csam_keyword")))
 
 	out, err = newGate(nil, nil).gateItems(items)

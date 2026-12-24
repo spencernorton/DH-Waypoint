@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/queue/handler"
@@ -16,8 +17,9 @@ type Params struct {
 	fx.In
 	Query lazy.Lazy[*dao.Query]
 	// PgxPool  lazy.Lazy[*pgxpool.Pool]
-	Handlers []lazy.Lazy[handler.Handler] `group:"queue_handlers"`
-	Logger   *zap.SugaredLogger
+	Handlers      []lazy.Lazy[handler.Handler] `group:"queue_handlers"`
+	CSAMBlocklist csamblocklist.Manager        `optional:"true"`
+	Logger        *zap.SugaredLogger
 }
 
 type Result struct {
@@ -53,9 +55,10 @@ func New(p Params) Result {
 						stopped: stopped,
 						query:   query,
 						// pool:       pool,
-						handlers:   handlers,
-						gcInterval: time.Minute * 10,
-						logger:     p.Logger.Named("queue"),
+						handlers:      handlers,
+						csamBlocklist: p.CSAMBlocklist,
+						gcInterval:    time.Minute * 10,
+						logger:        p.Logger.Named("queue"),
 					}
 					// todo: Fix!
 					//nolint:contextcheck

@@ -1752,6 +1752,10 @@ func (s *Syncer) applyOutboxBatchLocked(
 			if _, dup := seenDocID[docID]; indexed && !dup {
 				seenDocID[docID] = struct{}{}
 				policy = append(policy, policyOps(docID, rec, false)...)
+				// Schedule a compaction rebuild so deleted/CSAM documents are
+				// physically scrubbed from dh-tmsd segments and L0 WAL promptly
+				// rather than waiting weeks for the 50k-doc compaction threshold.
+				markRebuild()
 			}
 			continue
 		}

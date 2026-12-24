@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -86,6 +90,60 @@ type service struct {
 	pendingN  atomic.Int64
 }
 
+// newSafeHTTPTransport builds a cloned http.Transport whose DialContext blocks
+// private/loopback/link-local SSRF targets (unless the exact host was
+// explicitly configured as a loopback test target) and tries IPv4 public
+// addresses ahead of IPv6 so dual-stack HTTPS hosts work reliably on IPv4-only
+// or IPv6-DROP VPN environments.
+func newSafeHTTPTransport(allowedLoopbackHosts map[string]bool) *http.Transport {
+	baseDialer := &net.Dialer{Timeout: 10 * time.Second}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		lowerHost := strings.ToLower(host)
+		if allowedLoopbackHosts[lowerHost] && isLoopbackHost(lowerHost) {
+			return baseDialer.DialContext(ctx, network, addr)
+		}
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+		var v4s, v6s []string
+		for _, ip := range ips {
+			clean := ip.Unmap()
+			if !protocol.IsPublicAddr(clean) {
+				return nil, fmt.Errorf("csamblocklist: refusing non-public address for host %q", host)
+			}
+			if clean.Is4() {
+				v4s = append(v4s, clean.String())
+			} else {
+				v6s = append(v6s, clean.String())
+			}
+		}
+		candidates := append(v4s, v6s...)
+		if len(candidates) == 0 {
+			return nil, fmt.Errorf("csamblocklist: no public addresses resolved for host %q", host)
+		}
+		var dialErrs []error
+		for _, ipStr := range candidates {
+			if ctx.Err() != nil {
+				dialErrs = append(dialErrs, ctx.Err())
+				break
+			}
+			conn, dialErr := baseDialer.DialContext(ctx, network, net.JoinHostPort(ipStr, port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			dialErrs = append(dialErrs, dialErr)
+		}
+		return nil, errors.Join(dialErrs...)
+	}
+	return transport
+}
+
 // NewService constructs the live Manager. The bloom filter starts
 // empty (every IsBlocked returns false until the first Refresh
 // completes); the worker triggers Refresh asynchronously on startup.
@@ -93,12 +151,36 @@ func NewService(cfg Config, logger *zap.SugaredLogger, metrics *Metrics) Manager
 	if logger == nil {
 		logger = zap.NewNop().Sugar()
 	}
+	cfg = sanitizeConfig(cfg)
+	allowedLoopback := make(map[string]bool)
+	for _, u := range cfg.FeedUrls {
+		if parsed, err := url.Parse(u); err == nil {
+			h := strings.ToLower(parsed.Hostname())
+			if isLoopbackHost(h) {
+				allowedLoopback[h] = true
+			}
+		}
+	}
+	transport := newSafeHTTPTransport(allowedLoopback)
 	s := &service{
 		cfg:     cfg,
 		metrics: metrics,
 		logger:  logger,
 		client: &http.Client{
-			Timeout: cfg.FeedFetchTimeout,
+			Timeout:   cfg.FeedFetchTimeout,
+			Transport: transport,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 3 {
+					return errors.New("csamblocklist: too many feed redirects")
+				}
+				if !isSafeUpstreamURL(req.URL.String()) {
+					return errors.New("csamblocklist: refusing insecure feed redirect")
+				}
+				if len(via) > 0 && via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+					return errors.New("csamblocklist: refusing https-to-http feed redirect downgrade")
+				}
+				return nil
+			},
 		},
 		perFeed:         make(map[string]FeedStatus, len(cfg.FeedUrls)),
 		lastGoodEntries: make(map[string][][DoubleHashLen]byte, len(cfg.FeedUrls)),
@@ -222,18 +304,33 @@ func (s *service) remember(ctx context.Context, source string, infoHashes []prot
 	}
 }
 
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
+}
+
 func exportPolicyForSource(source string) (reason string, allowUpstream bool) {
-	if source == "admission_processor" {
+	switch source {
+	case "admission_processor", "processor_exclusion":
 		// External processor CSAM exclusions are persisted locally only —
 		// never POSTed to community upstream feeds — so a plugin false
 		// positive cannot poison shared feeds or block admission on HTTP I/O.
 		return "processor_csam", false
+	case "admission_stage0":
+		return "banned_keyword", false
+	case "crawler_wire_alias":
+		// Wire-ID aliases learned locally from a v2 feed match are local-only.
+		return "wire_alias", false
+	default:
+		return "banned_keyword", true
 	}
-	return "banned_keyword", true
 }
 
 // admit puts the hashes in the pending set and in the table, and returns
-// those that were in neither.
+// those that were newly persisted (or newly added when running without a DB).
 func (s *service) admit(ctx context.Context, source string, infoHashes []protocol.InfoHash) []protocol.InfoHash {
 	s.observeMu.RLock()
 	defer s.observeMu.RUnlock()
@@ -249,9 +346,26 @@ func (s *service) admit(ctx context.Context, source string, infoHashes []protoco
 			fresh = append(fresh, h)
 		}
 	}
-	s.pendingN.Store(int64(len(s.pending)))
+	pendingLen := int64(len(s.pending))
+	s.pendingN.Store(pendingLen)
 	s.pendingMu.Unlock()
-	if len(fresh) == 0 || s.pool == nil {
+	if len(fresh) == 0 {
+		return nil
+	}
+	if s.metrics != nil {
+		// Reflect newly enforced pending entries immediately so operator
+		// dashboards do not lag behind live enforcement until the 6h refresh.
+		s.mu.Lock()
+		localTotal := int64(s.lastLocalCount) + pendingLen
+		feedTotal := int64(0)
+		for _, entries := range s.lastGoodEntries {
+			feedTotal += int64(len(entries))
+		}
+		s.mu.Unlock()
+		s.metrics.FeedEntriesGauge.WithLabelValues("local").Set(float64(localTotal))
+		s.metrics.EntriesGauge.Set(float64(feedTotal + localTotal))
+	}
+	if s.pool == nil {
 		return fresh
 	}
 	pool, err := s.pool.Get()
@@ -259,10 +373,40 @@ func (s *service) admit(ctx context.Context, source string, infoHashes []protoco
 		fresh, err = saveObservations(ctx, pool, source, fresh)
 	}
 	if err != nil {
-		// It stays in the pending set, and Refresh writes it again.
+		// Keep entries in the pending set so Refresh / shutdown Flush persists
+		// them, and skip exporting unverified duplicates on transient DB errors.
 		s.logger.Warnw("csam local observation not saved; retrying at the next refresh", "source", source, "err", err)
+		return nil
 	}
 	return fresh
+}
+
+// Flush synchronously persists any pending in-memory observations to
+// csam_local_observations (called during graceful shutdown so newly-observed
+// CSAM hashes survive restarts even if an earlier DB write transiently failed).
+func (s *service) Flush(ctx context.Context) error {
+	if s.pool == nil || s.pendingN.Load() == 0 {
+		return nil
+	}
+	pool, err := s.pool.Get()
+	if err != nil {
+		return err
+	}
+	s.observeMu.Lock()
+	defer s.observeMu.Unlock()
+	s.pendingMu.RLock()
+	hashes := make([][]byte, 0, len(s.pending))
+	sources := make([]string, 0, len(s.pending))
+	for dh, src := range s.pending {
+		hashes = append(hashes, dh[:])
+		sources = append(sources, src)
+	}
+	s.pendingMu.RUnlock()
+	if len(hashes) == 0 {
+		return nil
+	}
+	_, err = saveDoubleHashes(ctx, pool, hashes, sources)
+	return err
 }
 
 // syncLocal writes the pending observations that are not saved yet and
@@ -372,6 +516,11 @@ func (s *service) Refresh(ctx context.Context) error {
 		st := s.perFeed[r.url]
 		st.URL = r.url
 		now := time.Now()
+		// Guard against silent feed wipe on HTTP 200 empty/comment-only responses
+		// when a feed was previously populated.
+		if r.err == nil && len(r.entries) == 0 && len(s.lastGoodEntries[r.url]) > 0 {
+			r.err = fmt.Errorf("empty feed response refused (retaining %d cached entries)", len(s.lastGoodEntries[r.url]))
+		}
 		if r.err != nil {
 			st.LastError = r.err.Error()
 			st.LastErrorAt = now
@@ -509,20 +658,46 @@ func (s *service) Run(ctx context.Context) {
 	if tick <= 0 {
 		tick = 6 * time.Hour
 	}
-	t := time.NewTicker(tick)
-	defer t.Stop()
+	retryWait := 30 * time.Second
+	const maxRetryWait = 15 * time.Minute
 	for {
+		wait := tick
+		if s.hasUnhealthyFeed() {
+			wait = min(retryWait, tick)
+		} else {
+			retryWait = 30 * time.Second
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-t.C:
+		case <-timer.C:
 			if err := s.Refresh(ctx); err != nil {
 				if !errors.Is(err, context.Canceled) {
 					s.logger.Warnw("csam blocklist periodic refresh had errors", "err", err)
 				}
+				retryWait = min(retryWait*2, maxRetryWait)
+			} else {
+				retryWait = 30 * time.Second
 			}
 		}
 	}
+}
+
+func (s *service) hasUnhealthyFeed() bool {
+	if !s.cfg.Enabled || len(s.cfg.FeedUrls) == 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, u := range s.cfg.FeedUrls {
+		st, ok := s.perFeed[u]
+		if !ok || st.LastSuccessAt.IsZero() || st.ConsecutiveErrs > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func maxUint(a uint, b uint) uint {

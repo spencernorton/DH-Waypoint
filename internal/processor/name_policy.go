@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql/driver"
 	"github.com/spencernorton/DH-Waypoint/internal/catalogueguard"
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dao"
+	"github.com/spencernorton/DH-Waypoint/internal/database/filebundles"
 	llmwork "github.com/spencernorton/DH-Waypoint/internal/legacyresults"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
@@ -102,7 +104,7 @@ func GuardNameRows(ctx context.Context, tx *dao.Query, p *namepolicy.Policy, row
 // or running the classifier. Denial is a terminal no-op, never a delete/retry.
 func (c processor) admitNames(ctx context.Context, hashes []protocol.InfoHash) ([]protocol.InfoHash, error) {
 	values := infoHashValuers(hashes)
-	rows, err := c.dao.Torrent.WithContext(ctx).Select(c.dao.Torrent.InfoHash, c.dao.Torrent.InfoHashV2, c.dao.Torrent.Name).Where(c.dao.Torrent.InfoHash.In(values...)).Find()
+	rows, err := c.dao.Torrent.WithContext(ctx).Select(c.dao.Torrent.InfoHash, c.dao.Torrent.InfoHashV2, c.dao.Torrent.Name, c.dao.Torrent.FilesStatus).Where(c.dao.Torrent.InfoHash.In(values...)).Find()
 	if err != nil {
 		return nil, err
 	}
@@ -110,17 +112,67 @@ func (c processor) admitNames(ctx context.Context, hashes []protocol.InfoHash) (
 	for _, t := range rows {
 		byHash[t.InfoHash] = *t
 	}
+	// Check whether any denied multi-file torrent matches a banned keyword by
+	// file path before letting namePolicy discard it ahead of RemoveStored.
+	filePathBanned := func(denied []protocol.InfoHash) (map[protocol.InfoHash]bool, error) {
+		if c.csamBlocklist == nil || len(denied) == 0 {
+			return nil, nil
+		}
+		var ptrs []*model.Torrent
+		for _, h := range denied {
+			t, ok := byHash[h]
+			if !ok {
+				continue
+			}
+			if len(t.Files) == 0 && (t.FilesStatus == model.FilesStatusMulti || t.FilesStatus == model.FilesStatusOverThreshold) {
+				cp := t
+				ptrs = append(ptrs, &cp)
+			}
+		}
+		if len(ptrs) == 0 {
+			return nil, nil
+		}
+		if err := filebundles.FillTorrentFilesGORM(ctx, c.dao.Torrent.WithContext(ctx).UnderlyingDB(), ptrs); err != nil {
+			return nil, err
+		}
+		matched := make(map[protocol.InfoHash]bool)
+		for _, t := range ptrs {
+			byHash[t.InfoHash] = *t
+			if csamblocklist.MatchesBannedKeyword(*t) {
+				matched[t.InfoHash] = true
+			}
+		}
+		return matched, nil
+	}
 	kept := make([]protocol.InfoHash, 0, len(hashes))
+	var deniedName []protocol.InfoHash
 	for _, h := range hashes {
+		// Never let namePolicy short-circuit a stored banned-keyword match
+		// before RemoveStored runs in Process.
+		if csamblocklist.MatchesBannedKeyword(byHash[h]) {
+			kept = append(kept, h)
+			continue
+		}
 		if alias := byHash[h].InfoHashV2; alias != nil && c.namePolicy.ExcludesHash(*alias) {
+			deniedName = append(deniedName, h)
 			continue
 		}
 		d := c.namePolicy.Evaluate(h, byHash[h].Name)
 		if !d.Eligible {
 			c.namePolicy.Observe("processor", d)
+			deniedName = append(deniedName, h)
 			continue
 		}
 		kept = append(kept, h)
+	}
+	if rescued, err := filePathBanned(deniedName); err != nil {
+		return nil, err
+	} else {
+		for _, h := range deniedName {
+			if rescued[h] {
+				kept = append(kept, h)
+			}
+		}
 	}
 	if len(kept) == 0 {
 		return kept, nil
@@ -138,13 +190,28 @@ func (c processor) admitNames(ctx context.Context, hashes []protocol.InfoHash) (
 		adult[tc.InfoHash] = adult[tc.InfoHash] || tc.ContentType.Valid && tc.ContentType.ContentType == model.ContentTypeXxx
 	}
 	eligible := kept[:0]
+	var deniedAdult []protocol.InfoHash
 	for _, h := range kept {
+		if csamblocklist.MatchesBannedKeyword(byHash[h]) {
+			eligible = append(eligible, h)
+			continue
+		}
 		if adult[h] {
 			d := c.namePolicy.EvaluateClassified(h, byHash[h].Name, "xxx")
 			c.namePolicy.Observe("processor", d)
+			deniedAdult = append(deniedAdult, h)
 			continue
 		}
 		eligible = append(eligible, h)
+	}
+	if rescued, err := filePathBanned(deniedAdult); err != nil {
+		return nil, err
+	} else {
+		for _, h := range deniedAdult {
+			if rescued[h] {
+				eligible = append(eligible, h)
+			}
+		}
 	}
 	return eligible, nil
 }

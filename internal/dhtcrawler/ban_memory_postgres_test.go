@@ -80,12 +80,16 @@ func TestBanCheckRejectionIsRememberedWithoutRemoval(t *testing.T) {
 	_, err = c.doRequestMetaInfo(ctx, rejected, peers)
 	require.ErrorContains(t, err, "size too small")
 
-	// The ledger labels it as a ban-check rejection, never as a CSAM match.
-	var mechanism, source string
-	require.NoError(t, pool.QueryRow(ctx, `SELECT mechanism,evidence->>'source' FROM torrent_verdict_events WHERE info_hash=$1`,
-		protocol.InfoHashV1(rejected).Bytes()).Scan(&mechanism, &source))
-	require.Equal(t, verdicts.MechanismBlocking, mechanism)
-	require.Equal(t, "ban_check", source)
+	// Ban-check rejections must NOT write raw infohashes to PostgreSQL verdicts
+	// (prevents plaintext raw-hash accumulation for obfuscated/tiny/invalid CSAM
+	// torrents); blockingManager remembers the hash via one-way bloom/storage.
+	var verdictEvents, verdictState int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM torrent_verdict_events WHERE info_hash=$1`,
+		protocol.InfoHashV1(rejected).Bytes()).Scan(&verdictEvents))
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM torrent_verdict_state WHERE info_hash=$1`,
+		protocol.InfoHashV1(rejected).Bytes()).Scan(&verdictState))
+	require.Zero(t, verdictEvents)
+	require.Zero(t, verdictState)
 
 	// A five-byte title is a real title, not a rejection.
 	c.metainfoRequester = &policyRequester{info: metainfo.Info{Name: "Tenet", Length: 2 << 30}}

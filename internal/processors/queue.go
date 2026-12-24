@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/serving"
 	v1 "github.com/spencernorton/DH-Waypoint/processorapi/v1"
 )
@@ -1343,7 +1344,7 @@ func (s *Store) Finish(ctx context.Context, l Lease, j v1.Job, r v1.Result, disp
 		return tx.Commit(ctx)
 	}
 	l.Results = append(l.Results, Receipt{r, j.Input.Candidates})
-	raw, e := json.Marshal(l.Results)
+	raw, e := json.Marshal(sanitizeReceiptsForStorage(l.Results))
 	if e != nil {
 		return e
 	}
@@ -1351,6 +1352,7 @@ func (s *Store) Finish(ctx context.Context, l Lease, j v1.Job, r v1.Result, disp
 		return errors.New("pipeline_result_limit")
 	}
 	state, reason := "queued", ""
+	var pendingCSAM []protocol.InfoHash
 	if l.Step+1 == len(l.Plan.Steps) {
 		src, err := s.fresh(ctx, tx, l, true)
 		if err != nil {
@@ -1360,7 +1362,7 @@ func (s *Store) Finish(ctx context.Context, l Lease, j v1.Job, r v1.Result, disp
 				return err
 			}
 		} else {
-			if err = s.apply(ctx, tx, l, src); err != nil {
+			if pendingCSAM, err = s.applyTx(ctx, tx, l, src); err != nil {
 				return err
 			}
 			state = "completed"
@@ -1382,7 +1384,13 @@ func (s *Store) Finish(ctx context.Context, l Lease, j v1.Job, r v1.Result, disp
 			return e
 		}
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if len(pendingCSAM) > 0 && s.csam != nil {
+		s.csam.Observe(ctx, "processor_exclusion", pendingCSAM...)
+	}
+	return nil
 }
 
 // abandon marks a leased job stale and, in the same statement, puts its

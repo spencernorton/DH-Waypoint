@@ -267,6 +267,23 @@ where info_hash = $1 and status = 'dead'`
 	return nil
 }
 
+// Delete removes a torrent_liveness row by infohash (e.g., when a dead row
+// is CSAM-blocklisted so it neither retains raw infohashes nor starves
+// DueForRevalidation batches).
+func (s *Store) Delete(ctx context.Context, infoHash []byte) error {
+	if len(infoHash) == 0 {
+		return nil
+	}
+	pool, err := s.pool.Get()
+	if err != nil {
+		return fmt.Errorf("liveness: acquire pool: %w", err)
+	}
+	if _, err := pool.Exec(ctx, `delete from torrent_liveness where info_hash = $1`, infoHash); err != nil {
+		return fmt.Errorf("liveness: delete: %w", err)
+	}
+	return nil
+}
+
 // DueForRevalidation returns up to limit dead infohashes whose
 // next_revalidate_at has elapsed.
 func (s *Store) DueForRevalidation(ctx context.Context, limit int) ([][]byte, error) {
@@ -275,12 +292,13 @@ func (s *Store) DueForRevalidation(ctx context.Context, limit int) ([][]byte, er
 		return nil, fmt.Errorf("liveness: acquire pool: %w", err)
 	}
 	const q = `
-select info_hash
-from torrent_liveness
-where status = 'dead'
-  and next_revalidate_at is not null
-  and next_revalidate_at <= now()
-order by next_revalidate_at asc
+select l.info_hash
+from torrent_liveness l
+where l.status = 'dead'
+  and l.next_revalidate_at is not null
+  and l.next_revalidate_at <= now()
+  and exists (select 1 from torrents t where t.info_hash = l.info_hash)
+order by l.next_revalidate_at asc
 limit $1`
 	rows, err := pool.Query(ctx, q, limit)
 	if err != nil {

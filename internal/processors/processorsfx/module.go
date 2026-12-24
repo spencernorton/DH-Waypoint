@@ -6,6 +6,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/classifier"
 	"github.com/spencernorton/DH-Waypoint/internal/classifier/contentfilter"
 	"github.com/spencernorton/DH-Waypoint/internal/config/configfx"
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/evidence"
 	"github.com/spencernorton/DH-Waypoint/internal/httpserver"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
@@ -28,9 +29,10 @@ type storeParams struct {
 	Pool       lazy.Lazy[*pgxpool.Pool]
 	Classifier classifier.Config
 	Filter     contentfilter.Config
-	NamePolicy *namepolicy.Policy
-	Evidence   *evidence.Store `optional:"true"`
-	Logger     *zap.SugaredLogger
+	NamePolicy    *namepolicy.Policy
+	CSAMBlocklist csamblocklist.Manager `optional:"true"`
+	Evidence      *evidence.Store       `optional:"true"`
+	Logger        *zap.SugaredLogger
 }
 
 func New() fx.Option {
@@ -41,6 +43,7 @@ func New() fx.Option {
 				return nil, err
 			}
 			s.SetLogger(p.Logger)
+			s.SetCSAMBlocklist(p.CSAMBlocklist)
 			if err = s.SetPublicationConfig(p.Serving); err != nil {
 				return nil, err
 			}

@@ -27,6 +27,9 @@ import (
 // double-hash; non-conforming lines increment a parse-error count
 // but the rest of the feed is still ingested.
 func (s *service) fetchFeed(ctx context.Context, feedURL string) ([][DoubleHashLen]byte, error) {
+	if !isSafeUpstreamURL(feedURL) {
+		return nil, fmt.Errorf("refusing non-https non-loopback feed URL")
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, feedURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)
@@ -43,6 +46,9 @@ func (s *service) fetchFeed(ctx context.Context, feedURL string) ([][DoubleHashL
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
+	if ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type"))); strings.HasPrefix(ct, "text/html") || strings.HasPrefix(ct, "application/xhtml") {
+		return nil, fmt.Errorf("unexpected HTML content-type %q", ct)
+	}
 
 	limit := s.cfg.FeedMaxBytes
 	if limit <= 0 {
@@ -54,8 +60,11 @@ func (s *service) fetchFeed(ctx context.Context, feedURL string) ([][DoubleHashL
 	if err != nil {
 		return nil, err
 	}
+	if len(entries) == 0 && parseErrs > 0 {
+		return nil, fmt.Errorf("feed yielded 0 valid entries with %d parse errors", parseErrs)
+	}
 	if parseErrs > 0 {
-		// Log via service logger; non-fatal.
+		// Log via service logger; non-fatal when valid entries were parsed.
 		s.logger.Warnw("csam blocklist feed had parse errors",
 			"url", feedURL, "parse_errors", parseErrs, "valid_entries", len(entries))
 	}

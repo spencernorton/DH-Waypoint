@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"slices"
 
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/dht/ktable"
@@ -31,6 +32,7 @@ type responder struct {
 	tokenSecret              []byte
 	sampleInfoHashesInterval int64
 	announcedPeers           chan<- AnnouncedPeer
+	csamBlocklist            csamblocklist.Manager
 }
 
 // maxPeersPerReply bounds a get_peers reply. UDP does not prove where a query
@@ -121,6 +123,21 @@ func (r responder) Respond(_ context.Context, msg dht.RecvMsg) (ret dht.Return, 
 			return
 		}
 
+		// Never return peer lists for CSAM-blocklisted infohashes; answer with
+		// closest routing nodes only so this node never acts as a peer-discovery
+		// relay for known CSAM swarms.
+		if r.csamBlocklist != nil && r.csamBlocklist.IsBlocked(protocol.InfoHashV1(args.InfoHash)) {
+			if wantV4 {
+				ret.Nodes = nodeInfosFromNodesForFamily(false, r.kTable.GetClosestNodes(args.InfoHash)...)
+			}
+			if wantV6 {
+				ret.Nodes6 = nodeInfosFromNodesForFamily(true, r.closestNodes6(args.InfoHash)...)
+			}
+			token := r.announceToken(args.InfoHash, args.ID, msg.From.Addr())
+			ret.Token = &token
+			return
+		}
+
 		result := r.kTable.GetHashOrClosestNodes(args.InfoHash)
 		closestNodes := result.ClosestNodes
 
@@ -172,6 +189,10 @@ func (r responder) Respond(_ context.Context, msg dht.RecvMsg) (ret dht.Return, 
 			return
 		}
 
+		if r.csamBlocklist != nil && r.csamBlocklist.IsBlocked(protocol.InfoHashV1(args.InfoHash)) {
+			return
+		}
+
 		fromAddr := netip.AddrPortFrom(msg.From.Addr().Unmap(), msg.From.Port())
 		peerAddr := netip.AddrPortFrom(msg.From.Addr().Unmap(), msg.AnnouncePort())
 		r.kTable.BatchCommand(ktable.PutHash{ID: args.InfoHash, Peers: []ktable.HashPeer{{
@@ -188,6 +209,9 @@ func (r responder) Respond(_ context.Context, msg dht.RecvMsg) (ret dht.Return, 
 		samples := make(dht.CompactInfohashes, 0, len(result.Hashes))
 
 		for _, h := range result.Hashes {
+			if r.csamBlocklist != nil && r.csamBlocklist.IsBlocked(protocol.InfoHashV1(h.ID())) {
+				continue
+			}
 			samples = append(samples, h.ID())
 		}
 

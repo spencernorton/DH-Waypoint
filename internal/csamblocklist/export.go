@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -56,25 +57,48 @@ func NewExporter(cfg Config, logger *zap.SugaredLogger, metrics *Metrics) Export
 	if !cfg.ExportEnabled {
 		return noOpExporter{}
 	}
-	if cfg.ExportUpstreamURL != "" && cfg.ExportUpstreamAuthHeader != "" {
-		if !isSafeUpstreamURL(cfg.ExportUpstreamURL) {
-			logger.Warnw(
-				"refusing to attach Authorization header to non-https / non-loopback ExportUpstreamURL — disabling upstream POST",
-				"url", cfg.ExportUpstreamURL,
-			)
-			cfg.ExportUpstreamURL = ""
+	if cfg.ExportUpstreamURL != "" && !isSafeUpstreamURL(cfg.ExportUpstreamURL) {
+		logger.Warnw(
+			"refusing non-https / non-loopback ExportUpstreamURL — disabling upstream POST",
+			"url", cfg.ExportUpstreamURL,
+		)
+		cfg.ExportUpstreamURL = ""
+	}
+	allowedLoopback := make(map[string]bool)
+	if cfg.ExportUpstreamURL != "" {
+		if parsed, err := url.Parse(cfg.ExportUpstreamURL); err == nil {
+			h := strings.ToLower(parsed.Hostname())
+			if isLoopbackHost(h) {
+				allowedLoopback[h] = true
+			}
 		}
 	}
-	httpClient := &http.Client{Timeout: cfg.ExportUpstreamTimeout}
+	httpClient := &http.Client{
+		Timeout:   cfg.ExportUpstreamTimeout,
+		Transport: newSafeHTTPTransport(allowedLoopback),
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			// Refuse redirects on upstream POST so Authorization headers and
+			// POST bodies can never be downgraded from HTTPS to HTTP or
+			// forwarded to an unintended host.
+			return http.ErrUseLastResponse
+		},
+	}
 	if cfg.ExportUpstreamTimeout <= 0 {
 		httpClient.Timeout = 10 * time.Second
 	}
-	return &exporter{
+	exp := &exporter{
 		cfg:        cfg,
 		logger:     logger,
 		metrics:    metrics,
 		httpClient: httpClient,
 	}
+	if cfg.ExportUpstreamURL != "" {
+		exp.upstreamCtx, exp.upstreamCancel = context.WithCancel(context.Background())
+		exp.upstreamCh = make(chan observationRecord, 256)
+		exp.upstreamWG.Add(1)
+		go exp.runUpstream()
+	}
+	return exp
 }
 
 // isSafeUpstreamURL returns true iff the URL uses HTTPS, OR uses HTTP
@@ -110,7 +134,11 @@ type exporter struct {
 	// Close still acquires the mutex to coordinate with appendLocal.
 	closed atomic.Bool
 
-	httpClient *http.Client
+	httpClient     *http.Client
+	upstreamCtx    context.Context
+	upstreamCancel context.CancelFunc
+	upstreamCh     chan observationRecord
+	upstreamWG     sync.WaitGroup
 }
 
 // observationRecord is the JSONL line and POST body shape. The
@@ -169,9 +197,54 @@ func (e *exporter) export(ctx context.Context, infoHash protocol.InfoHash, reaso
 		}
 	}
 
-	// Optional upstream POST (core-verified banned-keyword matches only).
+	// Optional upstream POST (core-verified banned-keyword matches only),
+	// dispatched asynchronously so slow upstream collectors never stall
+	// crawler goroutines or hold PostgreSQL write transactions open.
 	if allowUpstream && e.cfg.ExportUpstreamURL != "" {
-		if err := e.postUpstream(ctx, rec); err != nil {
+		e.enqueueUpstream(rec)
+	}
+}
+
+func (e *exporter) enqueueUpstream(rec observationRecord) {
+	e.mu.Lock()
+	ch := e.upstreamCh
+	closed := e.closed.Load()
+	if ch == nil || closed {
+		e.mu.Unlock()
+		return
+	}
+	select {
+	case ch <- rec:
+	default:
+		if e.metrics != nil {
+			e.metrics.ExportTotal.WithLabelValues("upstream_dropped").Inc()
+		}
+		e.logger.Warnw("csam export upstream queue full; dropping record", "url", e.cfg.ExportUpstreamURL)
+	}
+	e.mu.Unlock()
+}
+
+func (e *exporter) runUpstream() {
+	defer e.upstreamWG.Done()
+	timeout := e.cfg.ExportUpstreamTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	for rec := range e.upstreamCh {
+		if e.upstreamCtx != nil && e.upstreamCtx.Err() != nil {
+			if e.metrics != nil {
+				e.metrics.ExportTotal.WithLabelValues("upstream_dropped").Inc()
+			}
+			continue
+		}
+		parent := e.upstreamCtx
+		if parent == nil {
+			parent = context.Background()
+		}
+		postCtx, cancel := context.WithTimeout(parent, timeout)
+		err := e.postUpstream(postCtx, rec)
+		cancel()
+		if err != nil {
 			if e.metrics != nil {
 				e.metrics.ExportTotal.WithLabelValues("upstream_err").Inc()
 			}
@@ -198,11 +271,11 @@ func (e *exporter) appendLocal(rec observationRecord) error {
 		}
 		dir := filepath.Dir(path)
 		if dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return fmt.Errorf("mkdir %s: %w", dir, err)
 			}
 		}
-		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 		if err != nil {
 			return fmt.Errorf("open %s: %w", path, err)
 		}
@@ -214,7 +287,14 @@ func (e *exporter) appendLocal(rec observationRecord) error {
 	}
 	line = append(line, '\n')
 	if _, err := e.file.Write(line); err != nil {
+		_ = e.file.Close()
+		e.file = nil
 		return fmt.Errorf("write: %w", err)
+	}
+	if err := e.file.Sync(); err != nil {
+		_ = e.file.Close()
+		e.file = nil
+		return fmt.Errorf("sync: %w", err)
 	}
 	return nil
 }
@@ -246,15 +326,53 @@ func (e *exporter) postUpstream(ctx context.Context, rec observationRecord) erro
 
 func (e *exporter) Close() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.closed.Load() || e.file == nil {
-		e.closed.Store(true)
-		return nil
-	}
-	err := e.file.Close()
+	alreadyClosed := e.closed.Swap(true)
+	f := e.file
 	e.file = nil
-	e.closed.Store(true)
-	return err
+	ch := e.upstreamCh
+	if !alreadyClosed && ch != nil {
+		close(ch)
+	}
+	e.mu.Unlock()
+
+	// Flush and close the local JSONL file BEFORE draining upstream POSTs so
+	// a slow upstream collector can never delay durable local persistence.
+	var fileErr error
+	if f != nil {
+		syncErr := f.Sync()
+		closeErr := f.Close()
+		if closeErr != nil {
+			fileErr = closeErr
+		} else {
+			fileErr = syncErr
+		}
+	}
+
+	if !alreadyClosed && ch != nil {
+		// Bound shutdown drain so a full queue against a dead upstream cannot
+		// exceed graceful-shutdown deadlines (e.g. 256 * 10s = 43 minutes).
+		drainBudget := 5 * time.Second
+		if e.cfg.ExportUpstreamTimeout > 0 && e.cfg.ExportUpstreamTimeout < drainBudget {
+			drainBudget = e.cfg.ExportUpstreamTimeout
+		}
+		done := make(chan struct{})
+		go func() {
+			e.upstreamWG.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(drainBudget):
+			if e.upstreamCancel != nil {
+				e.upstreamCancel()
+			}
+			<-done
+		}
+		if e.upstreamCancel != nil {
+			e.upstreamCancel()
+		}
+	}
+	return fileErr
 }
 
 type noOpExporter struct{}

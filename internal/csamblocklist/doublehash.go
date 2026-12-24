@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
@@ -63,4 +64,75 @@ func ParseDoubleHashHex(s string) ([DoubleHashLen]byte, error) {
 	}
 	copy(out[:], b)
 	return out, nil
+}
+
+// ExpandIdentities returns every deduplicated complete and 160-bit wire
+// identity for a torrent (V1, V2, V2[:20] wire ID, plus any extra hashes and
+// their wire IDs). Centralizing expansion prevents v2/hybrid mismatches between
+// pre-fetch wire-only gates, post-fetch validation, /import, Stage 0, and local
+// observation persistence.
+func ExpandIdentities(ids protocol.TorrentIdentities, extra ...protocol.InfoHash) []protocol.InfoHash {
+	out := make([]protocol.InfoHash, 0, 4+len(extra))
+	add := func(h protocol.InfoHash) {
+		if h == (protocol.InfoHash{}) {
+			return
+		}
+		if !slices.Contains(out, h) {
+			out = append(out, h)
+		}
+		wire := protocol.InfoHashV1(h.WireID())
+		if !slices.Contains(out, wire) {
+			out = append(out, wire)
+		}
+	}
+	if ids.V1 != nil {
+		add(*ids.V1)
+	}
+	if ids.V2 != nil {
+		add(*ids.V2)
+	}
+	for _, h := range extra {
+		add(h)
+	}
+	return out
+}
+
+// IsCanonicalExclusionReason matches ONLY the documented canonical CSAM
+// exclusion codes permitted to trigger local CSAM blocklist persistence.
+// Operational, error, or negated strings (such as "csam_check_unavailable" or
+// "csam_safe") intentionally do NOT match.
+func IsCanonicalExclusionReason(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "csam", "csam_content", "csam_exploitation", "csam_violation", "csam_match", "csam_blocked",
+		"csam_detected", "csem", "csae",
+		"child_abuse", "child_exploitation", "child_sexual_abuse", "child_sexual_exploitation",
+		"underage_sexual", "underage_sexual_content":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsTelemetrySensitiveExclusionReason is a fail-safe privacy guard for offline
+// telemetry taps and audit logs: any exclusion reason mentioning CSAM or
+// child-exploitation terminology suppresses emission even when it is not one
+// of the strict canonical codes that write to csam_local_observations.
+func IsTelemetrySensitiveExclusionReason(reason string) bool {
+	r := strings.ToLower(strings.TrimSpace(reason))
+	if r == "" {
+		return false
+	}
+	if IsCanonicalExclusionReason(r) {
+		return true
+	}
+	for _, needle := range []string{
+		"csam", "csem", "csae",
+		"child_abuse", "child_exploitation", "child_sexual", "underage_sexual",
+		"child abuse", "child exploitation", "child sexual", "underage sexual",
+	} {
+		if strings.Contains(r, needle) {
+			return true
+		}
+	}
+	return false
 }

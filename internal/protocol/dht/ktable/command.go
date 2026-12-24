@@ -93,3 +93,18 @@ func (c PutHash) execReturn(t *table) btree.PutResult {
 func (c PutHash) exec(t *table) {
 	c.execReturn(t)
 }
+
+var _ CommandReturn[bool] = DropHash{}
+
+type DropHash struct {
+	ID     ID
+	Reason error
+}
+
+func (c DropHash) execReturn(t *table) bool {
+	return t.hashes.drop(c.ID, c.Reason)
+}
+
+func (c DropHash) exec(t *table) {
+	c.execReturn(t)
+}

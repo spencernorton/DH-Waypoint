@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/spencernorton/DH-Waypoint/internal/catalogueguard"
 	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
+	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/verdicts"
 )
 
@@ -62,7 +63,10 @@ func (c Config) Validate() error {
 type Store struct {
 	pool *pgxpool.Pool
 	cfg  Config
+	csam csamblocklist.Manager
 }
+
+func (s *Store) SetCSAMBlocklist(mgr csamblocklist.Manager) { s.csam = mgr }
 
 func NewStore(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 	if err := cfg.Validate(); err != nil {
@@ -71,7 +75,7 @@ func NewStore(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 	if cfg.Enabled && pool == nil {
 		return nil, fmt.Errorf("catalogue recovery: enabled store requires pool")
 	}
-	return &Store{pool, cfg}, nil
+	return &Store{pool: pool, cfg: cfg}, nil
 }
 func (s *Store) Enabled() bool { return s.cfg.Enabled }
 
@@ -557,8 +561,10 @@ func (s *Store) Restore(ctx context.Context, id int64, now time.Time) (bool, err
 		}
 		return false, ErrConflict
 	}
-	// The built-in banned-keyword list applies before a torrent row is
-	// written, here as in the crawler, the import gate and the legacy restore.
+	// The built-in banned-keyword and CSAM blocklist checks apply before a
+	// torrent row is written, here as in the crawler, the import gate and the
+	// legacy restore. Inspect both the primary info_hash and any hybrid
+	// info_hash_v2 recorded in the snapshot.
 	var torrentRows []json.RawMessage
 	if err = json.Unmarshal(p["torrents"], &torrentRows); err != nil {
 		return false, err
@@ -567,12 +573,64 @@ func (s *Store) Restore(ctx context.Context, id int64, now time.Time) (bool, err
 	if err != nil {
 		return false, err
 	}
+	var snapshotIDs protocol.TorrentIdentities
+	for _, row := range torrentRows {
+		var rowMeta struct {
+			InfoHashV2 string `json:"info_hash_v2"`
+		}
+		if json.Unmarshal(row, &rowMeta) == nil && rowMeta.InfoHashV2 != "" {
+			rawHex := strings.TrimPrefix(rowMeta.InfoHashV2, `\x`)
+			if v2, v2Err := protocol.ParseInfoHash(rawHex); v2Err == nil && v2.IsV2() {
+				snapshotIDs.V2 = &v2
+			}
+		}
+	}
+	var expanded []protocol.InfoHash
+	if parsedHash, parseErr := protocol.NewInfoHash(hash); parseErr == nil {
+		expanded = csamblocklist.ExpandIdentities(snapshotIDs, parsedHash)
+	}
+	scrubSnapshot := func() error {
+		if _, execErr := tx.Exec(ctx, `delete from catalogue_recovery_events where snapshot_id=$1`, id); execErr != nil {
+			return fmt.Errorf("catalogue recovery: scrub snapshot events: %w", execErr)
+		}
+		if _, execErr := tx.Exec(ctx, `delete from catalogue_recovery_snapshots where id=$1`, id); execErr != nil {
+			return fmt.Errorf("catalogue recovery: scrub snapshot: %w", execErr)
+		}
+		if commitErr := tx.Commit(ctx); commitErr != nil {
+			return fmt.Errorf("catalogue recovery: commit snapshot scrub: %w", commitErr)
+		}
+		return nil
+	}
+	if s.csam != nil {
+		for _, candidate := range expanded {
+			if s.csam.IsBlocked(candidate) {
+				if scrubErr := scrubSnapshot(); scrubErr != nil {
+					return false, scrubErr
+				}
+				return false, ErrBannedKeyword
+			}
+		}
+	}
 	for _, row := range torrentRows {
 		banned, err := csamblocklist.SnapshotMatchesBannedKeyword(row, fileRows)
 		if err != nil {
 			return false, err
 		}
 		if banned {
+			// Delete offending recovery snapshot & events and commit BEFORE
+			// observing double-hashes so pool connections cannot deadlock.
+			if scrubErr := scrubSnapshot(); scrubErr != nil {
+				return false, scrubErr
+			}
+			if len(expanded) > 0 {
+				if s.csam != nil {
+					s.csam.Observe(ctx, "restore", expanded...)
+				} else if s.pool != nil {
+					if obsErr := csamblocklist.SaveObservations(ctx, s.pool, "restore", expanded...); obsErr != nil {
+						return false, obsErr
+					}
+				}
+			}
 			return false, ErrBannedKeyword
 		}
 	}

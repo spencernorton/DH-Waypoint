@@ -199,7 +199,12 @@ func TestPostgresRestoreRefusesBannedKeyword(t *testing.T) {
 			require.False(t, ok)
 			require.Zero(t, count(t, pool, "torrents"))
 			require.Zero(t, count(t, pool, "torrent_files"))
-			assertRetained(t, pool, snap.ID, "removed")
+			// Refusing a banned-keyword restore deletes the offending snapshot
+			// and its recovery events outright so no raw CSAM name/path/hash
+			// lingers, and records only the one-way double-hash observation.
+			require.Zero(t, count(t, pool, "catalogue_recovery_snapshots"))
+			require.Zero(t, count(t, pool, "catalogue_recovery_events"))
+			require.Equal(t, 1, count(t, pool, "csam_local_observations"))
 		})
 	}
 }

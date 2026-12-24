@@ -2,6 +2,8 @@ package negcache
 
 import (
 	"bufio"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -98,8 +100,10 @@ func ParseReason(s string) (Reason, error) {
 
 const (
 	fileMagic       = "DHWNEG01"
-	fileVersion     = uint32(1)
+	fileVersion     = uint32(2)
 	headerSize      = 64
+	saltOffset      = 32
+	saltSize        = 32
 	slotSize        = 24
 	slotsPerBucket  = 8
 	bucketSize      = slotSize * slotsPerBucket // 192 bytes
@@ -133,9 +137,10 @@ type Stats struct {
 // infohash table backed by mmap (or an in-memory slice when Path is empty).
 //
 // Each 24-byte slot holds:
-//   - bytes [0:16]:  128-bit prefix of the canonical infohash (v1 or v2)
+//   - bytes [0:16]:  128-bit keyed digest of the infohash (SHA-256(salt || len || raw)[:16])
 //   - bytes [16:20]: little-endian uint32 Unix expiry timestamp (0 = empty)
-//   - byte  [20]:    Reason enum
+//   - byte  [20]:    Reason enum (ReasonCSAM is never stored in negcache; CSAM
+//                    blocks live exclusively in csamblocklist double-hash storage)
 //   - byte  [21]:    flags (reserved)
 //   - bytes [22:24]: reserved (zero)
 type Store struct {
@@ -145,6 +150,7 @@ type Store struct {
 	data       []byte
 	mmapped    bool
 	numBuckets uint64
+	salt       [saltSize]byte
 	stripes    [lockStripes]sync.RWMutex
 	mmapMu     sync.RWMutex
 	closed     atomic.Bool
@@ -188,6 +194,9 @@ func Open(cfg Config, metrics *Metrics) (*Store, error) {
 	}
 
 	if cfg.Path == "" {
+		if _, err := rand.Read(s.salt[:]); err != nil {
+			return nil, fmt.Errorf("negcache: generate salt: %w", err)
+		}
 		s.data = make([]byte, totalBytes)
 		s.writeHeader()
 		if metrics != nil {
@@ -221,7 +230,8 @@ func Open(cfg Config, metrics *Metrics) (*Store, error) {
 		} else if string(hdr[0:8]) != fileMagic ||
 			binary.LittleEndian.Uint32(hdr[8:12]) != fileVersion ||
 			binary.LittleEndian.Uint32(hdr[12:16]) != slotSize ||
-			binary.LittleEndian.Uint32(hdr[16:20]) != slotsPerBucket {
+			binary.LittleEndian.Uint32(hdr[16:20]) != slotsPerBucket ||
+			isAllZeroBytes(hdr[saltOffset:saltOffset+saltSize]) {
 			reinit = true
 		} else {
 			existingBuckets := binary.LittleEndian.Uint64(hdr[24:32])
@@ -229,14 +239,19 @@ func Open(cfg Config, metrics *Metrics) (*Store, error) {
 			if existingBuckets < minBuckets || existingBuckets > maxBucketsLimit || info.Size() != expectedSize {
 				reinit = true
 			} else {
-				// Preserve existing valid file geometry on reopen so seeded entries survive restarts.
+				// Preserve existing valid v2 file geometry and secret salt on reopen.
 				s.numBuckets = existingBuckets
 				totalBytes = expectedSize
+				copy(s.salt[:], hdr[saltOffset:saltOffset+saltSize])
 			}
 		}
 	}
 
 	if reinit {
+		if _, err := rand.Read(s.salt[:]); err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("negcache: generate salt: %w", err)
+		}
 		if err := f.Truncate(0); err != nil {
 			_ = f.Close()
 			return nil, fmt.Errorf("negcache: truncate reset: %w", err)
@@ -272,6 +287,16 @@ func (s *Store) writeHeader() {
 	binary.LittleEndian.PutUint32(s.data[12:16], slotSize)
 	binary.LittleEndian.PutUint32(s.data[16:20], slotsPerBucket)
 	binary.LittleEndian.PutUint64(s.data[24:32], s.numBuckets)
+	copy(s.data[saltOffset:saltOffset+saltSize], s.salt[:])
+}
+
+func isAllZeroBytes(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // DefaultTTL returns the configured TTL for reason (0 if reason must not be cached).
@@ -280,7 +305,7 @@ func (s *Store) DefaultTTL(reason Reason) time.Duration {
 		return 0
 	}
 	switch reason {
-	case ReasonNone:
+	case ReasonNone, ReasonCSAM:
 		return 0
 	case ReasonUnmapped:
 		return s.cfg.UnmappedTTL
@@ -289,13 +314,17 @@ func (s *Store) DefaultTTL(reason Reason) time.Duration {
 	}
 }
 
-func hashToKeyAndBucket(h protocol.InfoHash, numBuckets uint64) ([16]byte, uint64) {
-	var key [16]byte
+func (s *Store) keyAndBucket(h protocol.InfoHash) ([16]byte, uint64) {
 	raw := h.Bytes()
-	copy(key[:], raw)
-	// First 8 bytes of SHA-1 / SHA-256 infohash are already uniformly distributed.
-	h64 := binary.LittleEndian.Uint64(key[0:8])
-	return key, h64 % numBuckets
+	var buf [saltSize + 1 + 32]byte
+	copy(buf[0:saltSize], s.salt[:])
+	buf[saltSize] = byte(len(raw))
+	n := copy(buf[saltSize+1:], raw)
+	sum := sha256.Sum256(buf[:saltSize+1+n])
+	var key [16]byte
+	copy(key[:], sum[0:16])
+	h64 := binary.LittleEndian.Uint64(sum[16:24])
+	return key, h64 % s.numBuckets
 }
 
 func unixSec(t time.Time) uint32 {
@@ -314,7 +343,7 @@ func (s *Store) Contains(h protocol.InfoHash, now time.Time) (Reason, bool) {
 	if s == nil || s.closed.Load() {
 		return ReasonNone, false
 	}
-	key, bucket := hashToKeyAndBucket(h, s.numBuckets)
+	key, bucket := s.keyAndBucket(h)
 	nowSec := unixSec(now)
 	stripe := &s.stripes[bucket%lockStripes]
 	stripe.RLock()
@@ -360,7 +389,7 @@ func (s *Store) Filter(hashes []protocol.InfoHash, now time.Time) ([]protocol.In
 	expired := 0
 
 	for _, h := range hashes {
-		key, bucket := hashToKeyAndBucket(h, s.numBuckets)
+		key, bucket := s.keyAndBucket(h)
 		stripe := &s.stripes[bucket%lockStripes]
 		stripe.RLock()
 		if s.closed.Load() {
@@ -414,9 +443,12 @@ func (s *Store) Filter(hashes []protocol.InfoHash, now time.Time) ([]protocol.In
 }
 
 // Put inserts or updates a negative cache entry with explicit reason and TTL.
-// If ttl <= 0, the store's default TTL for reason is applied; if still <= 0, Put is a no-op.
+// ReasonCSAM is never stored in negcache (CSAM hashes live solely in the
+// one-way double-hash csamblocklist store so negcache never accumulates
+// distinguishable CSAM slots). If ttl <= 0, the store's default TTL for reason
+// is applied; if still <= 0, Put is a no-op.
 func (s *Store) Put(h protocol.InfoHash, reason Reason, ttl time.Duration, now time.Time) {
-	if s == nil || s.closed.Load() || reason == ReasonNone {
+	if s == nil || s.closed.Load() || reason == ReasonNone || reason == ReasonCSAM {
 		return
 	}
 	if ttl <= 0 {
@@ -425,7 +457,7 @@ func (s *Store) Put(h protocol.InfoHash, reason Reason, ttl time.Duration, now t
 	if ttl <= 0 {
 		return
 	}
-	key, bucket := hashToKeyAndBucket(h, s.numBuckets)
+	key, bucket := s.keyAndBucket(h)
 	nowSec := unixSec(now)
 	expSec := unixSec(now.Add(ttl))
 	if expSec <= nowSec {
@@ -442,8 +474,10 @@ func (s *Store) Put(h protocol.InfoHash, reason Reason, ttl time.Duration, now t
 	base := int64(headerSize) + int64(bucket)*int64(bucketSize)
 	targetSlot := -1
 	evicted := false
-	earliestSlot := 0
-	earliestExp := ^uint32(0)
+	earliestNonProtSlot := -1
+	earliestNonProtExp := ^uint32(0)
+	earliestAnySlot := 0
+	earliestAnyExp := ^uint32(0)
 
 	for i := 0; i < slotsPerBucket; i++ {
 		off := base + int64(i)*slotSize
@@ -464,14 +498,29 @@ func (s *Store) Put(h protocol.InfoHash, reason Reason, ttl time.Duration, now t
 			}
 			continue
 		}
-		if exp < earliestExp {
-			earliestExp = exp
-			earliestSlot = i
+		slotReason := Reason(s.data[off+20])
+		if !IsProtectedReason(slotReason) && exp < earliestNonProtExp {
+			earliestNonProtExp = exp
+			earliestNonProtSlot = i
+		}
+		if exp < earliestAnyExp {
+			earliestAnyExp = exp
+			earliestAnySlot = i
 		}
 	}
 
 	if targetSlot == -1 {
-		targetSlot = earliestSlot
+		// Prefer evicting non-protected reasons ahead of protected safety/privacy reasons.
+		// Never allow a non-protected write to evict a protected safety/privacy slot.
+		if earliestNonProtSlot != -1 {
+			targetSlot = earliestNonProtSlot
+		} else if IsProtectedReason(reason) {
+			targetSlot = earliestAnySlot
+		} else {
+			s.evictions.Add(1)
+			s.metrics.ObserveEviction(1)
+			return
+		}
 		evicted = true
 	}
 
@@ -507,7 +556,7 @@ func (s *Store) Delete(h protocol.InfoHash) bool {
 	if s == nil || s.closed.Load() {
 		return false
 	}
-	key, bucket := hashToKeyAndBucket(h, s.numBuckets)
+	key, bucket := s.keyAndBucket(h)
 	stripe := &s.stripes[bucket%lockStripes]
 	stripe.Lock()
 	defer stripe.Unlock()
@@ -535,6 +584,9 @@ func (s *Store) Delete(h protocol.InfoHash) bool {
 func (s *Store) SeedFromReader(r io.Reader, reason Reason, ttl time.Duration, now time.Time) (int64, error) {
 	if s == nil {
 		return 0, errors.New("negcache: store is nil")
+	}
+	if reason == ReasonCSAM {
+		return 0, errors.New("negcache: ReasonCSAM must not be persisted in negcache; use csam_local_observations")
 	}
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
@@ -668,6 +720,9 @@ func (s *Store) PurgeReason(reason Reason, minExpiry time.Time) (int64, error) {
 	}
 	if reason == ReasonNone {
 		return 0, errors.New("negcache: reason must not be none")
+	}
+	if IsProtectedReason(reason) {
+		return 0, fmt.Errorf("negcache: refusing to purge protected reason %q", reason.String())
 	}
 	var minExpSec uint32
 	if !minExpiry.IsZero() {

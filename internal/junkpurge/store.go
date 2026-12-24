@@ -3,7 +3,9 @@ package junkpurge
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -105,7 +107,11 @@ var ErrBannedKeyword = fmt.Errorf("%w: quarantine entry matches the built-in ban
 // retains the snapshot and rolls back the restored rows and queued work.
 // 'extension' is a generated column on both tables, so it is excluded from the
 // explicit column lists.
-func RestoreQuarantined(ctx context.Context, pool *pgxpool.Pool, vstore *verdicts.Store, recoveryStore *cataloguerecovery.Store, logger *zap.SugaredLogger, infoHashHex string) error {
+func RestoreQuarantined(ctx context.Context, pool *pgxpool.Pool, vstore *verdicts.Store, recoveryStore *cataloguerecovery.Store, logger *zap.SugaredLogger, infoHashHex string, csam ...csamblocklist.Manager) error {
+	var csamMgr csamblocklist.Manager
+	if len(csam) > 0 {
+		csamMgr = csam[0]
+	}
 	ih, err := protocol.ParseInfoHash(infoHashHex)
 	if err != nil {
 		return fmt.Errorf("invalid info_hash %q: %w", infoHashHex, err)
@@ -165,6 +171,62 @@ AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(coalesce($4::jsonb,'[]'::jsonb
 	if !bound {
 		return cataloguerecovery.ErrConflict
 	}
+	var snapMeta struct {
+		InfoHashV2 string `json:"info_hash_v2"`
+		Private    bool   `json:"private"`
+	}
+	var snapIDs protocol.TorrentIdentities
+	if json.Unmarshal(torrentSnap, &snapMeta) == nil && snapMeta.InfoHashV2 != "" {
+		rawHex := strings.TrimPrefix(snapMeta.InfoHashV2, `\x`)
+		if v2, v2Err := protocol.ParseInfoHash(rawHex); v2Err == nil && v2.IsV2() {
+			snapIDs.V2 = &v2
+		}
+	}
+	expanded := csamblocklist.ExpandIdentities(snapIDs, ih)
+	checkProtected := func() (bool, error) {
+		if snapMeta.Private {
+			return true, nil
+		}
+		hashes := [][]byte{ihBytes}
+		for _, candidate := range expanded {
+			b := candidate.Bytes()
+			if !bytes.Equal(b, ihBytes) {
+				hashes = append(hashes, b)
+			}
+		}
+		var isProtected bool
+		err := tx.QueryRow(ctx, `SELECT
+EXISTS(SELECT 1 FROM torrent_canonical_labels WHERE info_hash=ANY($1))
+OR EXISTS(SELECT 1 FROM label_evidence WHERE info_hash=ANY($1))
+OR EXISTS(SELECT 1 FROM torrent_grab_attempts WHERE info_hash=ANY($1))`, hashes).Scan(&isProtected)
+		return isProtected, err
+	}
+	scrubQuarantine := func() error {
+		if _, execErr := tx.Exec(ctx, `DELETE FROM junkpurge_quarantine WHERE info_hash = $1`, ihBytes); execErr != nil {
+			return fmt.Errorf("scrub blocked quarantine row: %w", execErr)
+		}
+		if commitErr := tx.Commit(ctx); commitErr != nil {
+			return fmt.Errorf("commit blocked quarantine scrub: %w", commitErr)
+		}
+		return nil
+	}
+	if csamMgr != nil {
+		for _, candidate := range expanded {
+			if csamMgr.IsBlocked(candidate) {
+				isProtected, protErr := checkProtected()
+				if protErr != nil {
+					return protErr
+				}
+				if isProtected {
+					return cataloguerecovery.ErrProtected
+				}
+				if scrubErr := scrubQuarantine(); scrubErr != nil {
+					return scrubErr
+				}
+				return ErrBannedKeyword
+			}
+		}
+	}
 	// The built-in banned-keyword list applies before a torrent row is
 	// written, here as in the crawler and the import gate. The snapshot is
 	// compared again under lock below, so this answer holds for what is
@@ -172,9 +234,22 @@ AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(coalesce($4::jsonb,'[]'::jsonb
 	if matched, err := csamblocklist.SnapshotMatchesBannedKeyword(torrentSnap, filesSnap); err != nil {
 		return err
 	} else if matched {
-		// Release the table locks before the write takes another connection.
-		_ = tx.Rollback(ctx)
-		if err := csamblocklist.SaveObservations(ctx, pool, "restore", ih); err != nil {
+		isProtected, protErr := checkProtected()
+		if protErr != nil {
+			return protErr
+		}
+		if isProtected {
+			return cataloguerecovery.ErrProtected
+		}
+		// Remove the offending quarantine row and commit before observing
+		// double-hashes so banned-keyword snapshots do not linger on disk
+		// and pool connections cannot deadlock.
+		if scrubErr := scrubQuarantine(); scrubErr != nil {
+			return scrubErr
+		}
+		if csamMgr != nil {
+			csamMgr.Observe(ctx, "restore", expanded...)
+		} else if err := csamblocklist.SaveObservations(ctx, pool, "restore", expanded...); err != nil {
 			return err
 		}
 		return ErrBannedKeyword

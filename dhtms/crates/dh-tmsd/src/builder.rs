@@ -1182,13 +1182,39 @@ where
     Ok(manifest)
 }
 
-fn prune_old_generations(out_root: &Path, current_gen: u64) {
+pub(crate) fn prune_old_generations(out_root: &Path, current_gen: u64) {
+    let _ = prune_old_generations_with_keep(out_root, current_gen, MAX_GENERATIONS_TO_KEEP);
+}
+
+pub(crate) fn prune_old_generations_with_keep(
+    out_root: &Path,
+    current_gen: u64,
+    keep: usize,
+) -> Result<(), std::io::Error> {
     let gens_dir = out_root.join("generations");
-    let Ok(entries) = std::fs::read_dir(&gens_dir) else {
-        return;
+    let entries = match std::fs::read_dir(&gens_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            eprintln!(
+                "dh-tmsd: failed to read generations directory {} during prune: {}",
+                gens_dir.display(),
+                e
+            );
+            return Err(e);
+        }
     };
     let mut dirs: Vec<(u64, std::path::PathBuf)> = Vec::new();
-    for ent in entries.flatten() {
+    let mut last_err: Option<std::io::Error> = None;
+    for ent in entries {
+        let ent = match ent {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("dh-tmsd: error enumerating generations directory: {}", e);
+                last_err = Some(e);
+                continue;
+            }
+        };
         let name = ent.file_name();
         let Some(s) = name.to_str() else { continue };
         if let Some(hex_id) = s.strip_prefix("gen-") {
@@ -1198,14 +1224,25 @@ fn prune_old_generations(out_root: &Path, current_gen: u64) {
         }
     }
     dirs.sort_by_key(|(gid, _)| *gid);
-    if dirs.len() <= MAX_GENERATIONS_TO_KEEP {
-        return;
-    }
-    let to_remove = dirs.len() - MAX_GENERATIONS_TO_KEEP;
-    for (gid, path) in dirs.into_iter().take(to_remove) {
-        if gid != current_gen {
-            let _ = std::fs::remove_dir_all(path);
+    let keep = keep.max(1);
+    if dirs.len() > keep {
+        let to_remove = dirs.len() - keep;
+        for (gid, path) in dirs.into_iter().take(to_remove) {
+            if gid != current_gen {
+                if let Err(e) = std::fs::remove_dir_all(&path) {
+                    eprintln!(
+                        "dh-tmsd: failed to prune retired generation directory {}: {}",
+                        path.display(),
+                        e
+                    );
+                    last_err = Some(e);
+                }
+            }
         }
+    }
+    match last_err {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 

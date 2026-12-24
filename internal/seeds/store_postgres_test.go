@@ -51,7 +51,10 @@ create table torrent_liveness(info_hash bytea primary key,status text,last_qb_st
 create table label_evidence(info_hash bytea,source text,category text);
 create table torrent_canonical_labels(info_hash bytea,category text);
 create table torrent_tags(info_hash bytea references torrents(info_hash),name text);
-create table torrent_contents(id text primary key,info_hash bytea references torrents(info_hash),content_type text,seeders int,leechers int);`)
+create table torrent_contents(id text primary key,info_hash bytea references torrents(info_hash),content_type text,seeders int,leechers int);
+create table processor_publication_holds(info_hash bytea primary key,held boolean not null default true,reason text not null default '',request_id text not null default '');
+create table processor_exclusions(info_hash bytea,job_id text,processor_id text,reason text,binding jsonb);
+create table torrent_verdict_state(info_hash bytea primary key,verdict text not null,mechanism text not null default '');`)
 	require.NoError(t, err)
 	return pool
 }

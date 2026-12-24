@@ -15,6 +15,7 @@ import (
 	"github.com/anacrolix/torrent/bencode"
 	"github.com/anacrolix/torrent/mse"
 	"github.com/anacrolix/torrent/peer_protocol"
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo"
 	"github.com/spencernorton/DH-Waypoint/internal/telemetry/dualemit"
@@ -23,6 +24,10 @@ import (
 type Requester interface {
 	Request(context.Context, protocol.ID, netip.AddrPort) (Response, error)
 }
+
+// ErrCSAMBlocked is returned when a BEP-9 metadata fetch is refused at the
+// protocol boundary because the target infohash is on the CSAM blocklist.
+var ErrCSAMBlocked = errors.New("metainforequester: infohash blocked by CSAM blocklist")
 
 type requester struct {
 	clientID          protocol.ID
@@ -34,6 +39,7 @@ type requester struct {
 	enableUTP         bool
 	disableUTPMSE     bool
 	transportTotal    *dualemit.CounterVec
+	csamBlocklist     csamblocklist.Manager
 }
 
 type ExtensionBit uint
@@ -94,6 +100,14 @@ type Response struct {
 
 type expectedIdentityKey struct{}
 
+// WithExpectedIdentity binds a known complete identity (such as a 32-byte
+// BitTorrent v2 hash) to ctx so Request enforces pre-dial CSAM checks and
+// post-fetch identity verification against the full hash rather than only its
+// 20-byte DHT wire ID.
+func WithExpectedIdentity(ctx context.Context, hash protocol.InfoHash) context.Context {
+	return context.WithValue(ctx, expectedIdentityKey{}, hash)
+}
+
 // RequestInfoHash fetches metadata for a complete identity through the same
 // reputation, rate-limit, timeout and metrics chain as discovery requests.
 // The full digest is checked before decoding; wire truncation is local here.
@@ -121,7 +135,7 @@ func shouldFallbackToMSE(ctx context.Context, err error) bool {
 	if err == nil || ctx.Err() != nil {
 		return false
 	}
-	if errors.Is(err, metainfo.ErrWrongInfoHash) || errors.Is(err, errNonPublicAddress) {
+	if errors.Is(err, metainfo.ErrWrongInfoHash) || errors.Is(err, errNonPublicAddress) || errors.Is(err, ErrCSAMBlocked) {
 		return false
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
@@ -145,7 +159,7 @@ func shouldFallbackToUTP(ctx context.Context, err error) bool {
 	if err == nil || ctx.Err() != nil {
 		return false
 	}
-	if errors.Is(err, metainfo.ErrWrongInfoHash) || errors.Is(err, errNonPublicAddress) {
+	if errors.Is(err, metainfo.ErrWrongInfoHash) || errors.Is(err, errNonPublicAddress) || errors.Is(err, ErrCSAMBlocked) {
 		return false
 	}
 	if errors.Is(err, context.Canceled) {
@@ -221,6 +235,14 @@ func (r requester) tryUTP(timeoutCtx context.Context, infoHash protocol.ID, addr
 }
 
 func (r requester) Request(ctx context.Context, infoHash protocol.ID, addr netip.AddrPort) (Response, error) {
+	if csamblocklist.IsBlockedPrefetch(r.csamBlocklist, protocol.InfoHashV1(infoHash)) {
+		return Response{}, ErrCSAMBlocked
+	}
+	if expected, ok := ctx.Value(expectedIdentityKey{}).(protocol.InfoHash); ok && expected != (protocol.InfoHash{}) {
+		if expected != protocol.InfoHashV1(infoHash) && csamblocklist.IsBlockedPrefetch(r.csamBlocklist, expected) {
+			return Response{}, ErrCSAMBlocked
+		}
+	}
 	timeoutCtx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 

@@ -3,6 +3,7 @@ package csamblocklistfx
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -12,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
+	"github.com/spencernorton/DH-Waypoint/internal/model"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"go.uber.org/zap"
 )
@@ -134,5 +136,40 @@ func TestRunStartupRefresh_FailsClosedOnLocalStoreError(t *testing.T) {
 	err := runStartupRefresh(context.Background(), mgr, logger, 2*time.Second)
 	if !errors.Is(err, csamblocklist.ErrLocalObservationsLoad) {
 		t.Fatalf("expected ErrLocalObservationsLoad fail-closed error, got: %v", err)
+	}
+}
+
+type stubStartupManager struct {
+	enabled  bool
+	hasLocal bool
+	err      error
+}
+
+func (s *stubStartupManager) IsBlocked(protocol.InfoHash) bool { return false }
+func (s *stubStartupManager) Filter(hs []protocol.InfoHash) []protocol.InfoHash {
+	return hs
+}
+func (s *stubStartupManager) Observe(context.Context, string, ...protocol.InfoHash) {}
+func (s *stubStartupManager) RemoveStored(context.Context, string, model.Torrent) (csamblocklist.Outcome, error) {
+	return "", nil
+}
+func (s *stubStartupManager) Refresh(context.Context) error { return s.err }
+func (s *stubStartupManager) Snapshot() csamblocklist.Snapshot {
+	return csamblocklist.Snapshot{}
+}
+func (s *stubStartupManager) Enabled() bool       { return s.enabled }
+func (s *stubStartupManager) HasLocalStore() bool { return s.hasLocal }
+
+// runStartupRefresh — when a local DB store exists and succeeds, an external
+// feed timeout MUST remain fail-open rather than crash-looping startup.
+func TestRunStartupRefresh_ExternalFeedTimeoutRemainsFailOpenWithLocalStore(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+	err := runStartupRefresh(context.Background(), &stubStartupManager{
+		enabled:  true,
+		hasLocal: true,
+		err:      fmt.Errorf("feed timeout: %w", context.DeadlineExceeded),
+	}, logger, time.Second)
+	if err != nil {
+		t.Fatalf("external feed timeout must not fail-closed when local store loaded, got: %v", err)
 	}
 }

@@ -172,7 +172,6 @@ func TestPostgresLegacyRestoreRefusesBannedKeyword(t *testing.T) {
 			seedExpirySnapshot(t, ctx, pool, vs, h)
 			_, err := pool.Exec(ctx, update, h, csamblocklisttest.BannedName())
 			require.NoError(t, err)
-			before := expirySnapshot(t, ctx, pool, h)
 
 			err = RestoreQuarantined(ctx, pool, vs, nil, zap.NewNop().Sugar(), hex.EncodeToString(h))
 			require.ErrorIs(t, err, ErrBannedKeyword)
@@ -181,7 +180,10 @@ func TestPostgresLegacyRestoreRefusesBannedKeyword(t *testing.T) {
 			var stored bool
 			require.NoError(t, pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM torrents) OR EXISTS(SELECT 1 FROM queue_jobs)`).Scan(&stored))
 			require.False(t, stored)
-			require.Equal(t, before, expirySnapshot(t, ctx, pool, h))
+			// Refusing a banned-keyword restore scrubs the offending quarantine row.
+			var quarantineRows int
+			require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM junkpurge_quarantine WHERE info_hash=$1`, h).Scan(&quarantineRows))
+			require.Zero(t, quarantineRows)
 
 			ih, err := protocol.ParseInfoHash(hex.EncodeToString(h))
 			require.NoError(t, err)

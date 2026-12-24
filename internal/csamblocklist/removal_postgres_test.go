@@ -98,6 +98,9 @@ func TestRemovalClassifiesEveryHashTable(t *testing.T) {
 	for _, step := range removalSteps {
 		groups["cleaned"] = append(groups["cleaned"], step.table)
 	}
+	for _, step := range rawHashCleanupSteps {
+		groups["cleaned"] = append(groups["cleaned"], step.table)
+	}
 	all := strings1(t, pool, `select tablename::text from pg_tables where schemaname=current_schema()`)
 	group := map[string]string{}
 	for name, tables := range groups {
@@ -145,7 +148,7 @@ func TestRemoveStoredLeavesNoNameOrPath(t *testing.T) {
 	// nothing about that step.
 	holdingName, holdingPath := tablesHolding(t, pool, name), tablesHolding(t, pool, path)
 	for _, step := range removalSteps {
-		if !slices.Contains([]string{"llm_work_events", "llm_evaluation_capture_admissions"}, step.table) { // rows without a text column
+		if !slices.Contains([]string{"llm_work_events", "llm_evaluation_capture_admissions", "processor_publication_reviews"}, step.table) { // rows without a text column
 			require.Positive(t, holdingName[step.table]+holdingPath[step.table], "the seed puts no name or path in %s", step.table)
 		}
 	}
@@ -163,18 +166,16 @@ func TestRemoveStoredLeavesNoNameOrPath(t *testing.T) {
 	require.Zero(t, count(t, pool, `select count(*) from junkpurge_judgments where info_hash=$1`, v2), "rows under the v2 hash")
 	require.Zero(t, count(t, pool, `select count(*) from torrent_verdict_events where info_hash=$1 and (reason<>'' or evidence is not null)`, v2))
 
-	// Rows keyed by the hash are gone, except the blanked ledgers and the
-	// tables that hold no name.
-	blanked := []string{"catalogue_recovery_snapshots", "torrent_verdict_events"}
+	// Rows keyed by the hash are gone from every table except the two
+	// architectural nameless tables (dhtms_outbox, processor_publication_sources).
 	for table, n := range hashRows(t, pool, banned.Bytes()) {
-		if !slices.Contains(blanked, table) && !slices.Contains(namelessTables, table) {
+		if !slices.Contains(namelessTables, table) {
 			require.Zero(t, n, "rows left in %s", table)
 		}
 	}
 	require.Equal(t, 1, count(t, pool, `select count(*) from llm_evaluation_captures`), "only the other torrent's capture is left")
-	require.Equal(t, 1, count(t, pool, `select count(*) from torrent_verdict_state where info_hash=$1 and verdict='tombstoned' and mechanism='csam'`, banned.Bytes()))
-	require.Zero(t, count(t, pool, `select count(*) from torrent_verdict_events where info_hash=$1 and (reason<>'' or evidence is not null)`, banned.Bytes()))
-	require.Equal(t, 1, count(t, pool, `select count(*) from torrent_verdict_events where info_hash=$1 and verdict='tombstoned' and mechanism='csam'`, banned.Bytes()))
+	require.Zero(t, count(t, pool, `select count(*) from torrent_verdict_state where info_hash=$1`, banned.Bytes()), "no raw CSAM infohash should remain in torrent_verdict_state")
+	require.Zero(t, count(t, pool, `select count(*) from torrent_verdict_events where info_hash=$1`, banned.Bytes()), "no raw CSAM infohash should remain in torrent_verdict_events")
 
 	// Remembered as a double hash only, in this process and in the table.
 	require.True(t, svc.IsBlocked(banned))
@@ -183,11 +184,11 @@ func TestRemoveStoredLeavesNoNameOrPath(t *testing.T) {
 	require.Equal(t, 1, count(t, pool, `select count(*) from csam_local_observations where double_hash=$1 and source='processor'`, dh[:]))
 	require.Empty(t, tablesHolding(t, pool, hex.EncodeToString(banned.Bytes())+"00"), "sanity: the scan finds nothing for text that is nowhere")
 
-	// Running it again, with the torrent row gone, is not an error.
+	// Running it again, with the torrent row gone, is not an error and still writes no verdict rows.
 	outcome, err = svc.RemoveStored(ctx, "processor", stored)
 	require.NoError(t, err)
 	require.Equal(t, OutcomeRemoved, outcome)
-	require.Equal(t, 2, count(t, pool, `select count(*) from torrent_verdict_events where info_hash=$1 and mechanism='csam'`, banned.Bytes()))
+	require.Zero(t, count(t, pool, `select count(*) from torrent_verdict_events where info_hash=$1`, banned.Bytes()))
 
 	// Nothing but a banned-keyword match can be removed this way.
 	_, err = svc.RemoveStored(ctx, "processor", model.Torrent{InfoHash: other, Name: otherName, FilesStatus: model.FilesStatusMulti, Files: []model.TorrentFile{{Path: otherPath}}})

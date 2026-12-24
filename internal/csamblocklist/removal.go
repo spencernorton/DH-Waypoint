@@ -14,7 +14,6 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/catalogueguard"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
-	"github.com/spencernorton/DH-Waypoint/internal/verdicts"
 )
 
 // Outcome says what RemoveStored did with a stored match.
@@ -59,38 +58,24 @@ var protectingTables = []string{
 }
 
 // namelessTables were read column by column and hold no name, path or text
-// copied from them: ids, digests, counters, states and fixed reason codes.
+// copied from them, and must outlive the torrent row for architectural reasons.
+// All other raw-hash tables are deleted in rawHashCleanupSteps so zero raw
+// CSAM infohashes survive RemoveStored.
 var namelessTables = []string{
 	// Outbox records only fixed op codes and info_hash so dh-tmsd revokes deleted hashes.
 	"dhtms_outbox",
-	"junkpurge_student_releases",
-	"lean_tombstones",
-	"lean_winners",
-	"processor_core_receipts",
-	"processor_exclusion_events",
-	"processor_payload_pending",
-	"processor_payload_reviews",
-	"processor_payload_work",
-	"processor_publication_hold_events",
-	"processor_publication_holds",
-	"processor_publication_pending",
-	"processor_publication_reviews",
 	// The revision is a fence that has to outlive the torrent row.
 	"processor_publication_sources",
-	"torrent_liveness",
-	// The verdict that records the removal lives here.
-	"torrent_verdict_state",
-	"tracker_peers",
-	"tracker_swarms",
 }
 
-// removalSteps delete or blank everything else, in an order the foreign keys
-// allow. $1 is the torrent's identities: its key and, for a hybrid, its v2
-// hash, because side tables may be keyed by either.
+// removalSteps delete or blank every table that can hold a torrent's name or
+// file paths, in an order the foreign keys allow. $1 is the torrent's
+// identities: its key and, for a hybrid, its v2 hash, because side tables may
+// be keyed by either.
 var removalSteps = []struct{ table, sql string }{
 	// First, so the publication triggers on the tables below find no torrent
 	// to queue work for. The nine cascading tables go with it.
-	{"torrents", `delete from torrents where info_hash=any($1)`},
+	{"torrents", `delete from torrents where info_hash=any($1) or info_hash_v2=any($1)`},
 	// Retired LLM queue: events and applications point at the task, and
 	// migration 61 kept a copy of unfinished tasks.
 	{"processor_legacy_freeze", `delete from processor_legacy_freeze f using unnest($1::bytea[]) h where f.snapshot->>'info_hash'='\x'||encode(h,'hex')`},
@@ -121,13 +106,72 @@ delete from processor_jobs where job_id in (select job_id from doomed)`},
 	{"catalogue_policy_shadow", `delete from catalogue_policy_shadow where info_hash=any($1)`},
 	{"eval_frozen", `delete from eval_frozen where info_hash=any($1)`},
 	{"origin_pin_holds", `delete from origin_pin_holds where info_hash=any($1)`},
+	// processor_publication_reviews.origin_pin_id references origin_pins(id)
+	// with ON DELETE NO ACTION, so reviews must be deleted before origin_pins.
+	{"processor_publication_reviews", `delete from processor_publication_reviews where info_hash=any($1) or origin_pin_id in (select id from origin_pins where info_hash_v1=any($1) or info_hash_v2=any($1))`},
+	{"origin_pins", `delete from origin_pins where info_hash_v1=any($1) or info_hash_v2=any($1)`},
 	{"private_torrent_files", `delete from private_torrent_files where info_hash=any($1)`},
-	// A recovery snapshot is a full copy. Blanking it leaves the ledger and
-	// its budget as they are, and a restore of it then fails as a conflict.
-	{"catalogue_recovery_events", `update catalogue_recovery_events set reason='' where snapshot_id in (select id from catalogue_recovery_snapshots where info_hash=any($1))`},
-	{"catalogue_recovery_snapshots", `update catalogue_recovery_snapshots set snapshot='{}',reason='' where info_hash=any($1)`},
-	// A sampled classifier delete may have written the name as its reason.
-	{"torrent_verdict_events", `update torrent_verdict_events set reason='',evidence=null where info_hash=any($1)`},
+	// Delete recovery snapshots and verdict events outright so zero raw CSAM
+	// infohashes remain in PostgreSQL; csam_local_observations holds the sole
+	// durable one-way double-hash record.
+	{"catalogue_recovery_events", `delete from catalogue_recovery_events where snapshot_id in (select id from catalogue_recovery_snapshots where info_hash=any($1))`},
+	{"catalogue_recovery_snapshots", `delete from catalogue_recovery_snapshots where info_hash=any($1)`},
+	{"torrent_verdict_events", `delete from torrent_verdict_events where info_hash=any($1)`},
+}
+
+// rawHashCleanupSteps delete remaining raw-infohash rows from auxiliary tables
+// that hold no torrent name/path text, ensuring no plaintext CSAM infohash
+// survives removal (including torrent_verdict_state, torrent_liveness,
+// origin_pins, and queue_jobs).
+var rawHashCleanupSteps = []struct{ table, sql string }{
+	{"torrent_verdict_state", `delete from torrent_verdict_state where info_hash=any($1)`},
+	{"torrent_liveness", `delete from torrent_liveness where info_hash=any($1)`},
+	// Use FOR UPDATE SKIP LOCKED so RemoveStored called inside queue/server
+	// handleJob never self-deadlocks on the active process_torrent row (which
+	// handleJob scrubs in-transaction before commit), and strip only matching
+	// hex hashes from multi-hash batch payloads without dropping clean siblings.
+	{"queue_jobs", `with targets as (
+  select j.id, j.payload from queue_jobs j
+  where exists (select 1 from unnest($1::bytea[]) h where position(encode(h,'hex') in lower(j.payload::text)) > 0)
+  for update of j skip locked
+),
+scrub_batches as (
+  update queue_jobs j
+  set payload = jsonb_set(
+    j.payload,
+    '{InfoHashes}',
+    coalesce(
+      (select jsonb_agg(elem) from jsonb_array_elements_text(j.payload->'InfoHashes') elem
+       where lower(elem) <> all(select encode(h,'hex') from unnest($1::bytea[]) h)),
+      '[]'::jsonb
+    )
+  )
+  from targets t
+  where j.id = t.id
+    and jsonb_typeof(t.payload) = 'object'
+    and jsonb_typeof(t.payload->'InfoHashes') = 'array'
+    and exists (
+      select 1 from jsonb_array_elements_text(t.payload->'InfoHashes') elem
+      where lower(elem) <> all(select encode(h,'hex') from unnest($1::bytea[]) h)
+    )
+  returning j.id
+)
+delete from queue_jobs j
+where j.id in (select id from targets)
+  and j.id not in (select id from scrub_batches)`},
+	{"junkpurge_student_releases", `delete from junkpurge_student_releases where info_hash=any($1)`},
+	{"lean_tombstones", `delete from lean_tombstones where info_hash=any($1)`},
+	{"lean_winners", `delete from lean_winners where info_hash=any($1)`},
+	{"processor_core_receipts", `delete from processor_core_receipts where info_hash=any($1)`},
+	{"processor_exclusion_events", `delete from processor_exclusion_events where info_hash=any($1)`},
+	{"processor_payload_pending", `delete from processor_payload_pending where info_hash=any($1)`},
+	{"processor_payload_reviews", `delete from processor_payload_reviews where info_hash=any($1)`},
+	{"processor_payload_work", `delete from processor_payload_work where info_hash=any($1)`},
+	{"processor_publication_hold_events", `delete from processor_publication_hold_events where info_hash=any($1)`},
+	{"processor_publication_holds", `delete from processor_publication_holds where info_hash=any($1)`},
+	{"processor_publication_pending", `delete from processor_publication_pending where info_hash=any($1)`},
+	{"tracker_peers", `delete from tracker_peers where info_hash=any($1)`},
+	{"tracker_swarms", `delete from tracker_swarms where info_hash=any($1)`},
 }
 
 // protectedSQL is true for a torrent tied to the operator's own tools: the
@@ -216,15 +260,15 @@ func removeStored(ctx context.Context, pool *pgxpool.Pool, hashes [][]byte) (Out
 	}
 	// The row lock keeps new child rows out until this ends. The row may be
 	// gone already when only side tables still hold the name.
-	rows, err := tx.Query(ctx, `select t.info_hash_v2,jsonb_build_object('name',t.name,'files_status',t.files_status),
+	rows, err := tx.Query(ctx, `select t.info_hash,t.info_hash_v2,jsonb_build_object('name',t.name,'files_status',t.files_status),
  coalesce((select jsonb_agg(jsonb_build_object('path',f.path)) from torrent_files_for_hash(t.info_hash) f),'[]')
- from torrents t where t.info_hash=any($1) for update of t`, hashes)
+ from torrents t where t.info_hash=any($1) or t.info_hash_v2=any($1) for update of t`, hashes)
 	if err != nil {
 		return "", nil, err
 	}
-	type storedRow struct{ v2, torrent, files []byte }
+	type storedRow struct{ v1, v2, torrent, files []byte }
 	stored, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (r storedRow, err error) {
-		return r, row.Scan(&r.v2, &r.torrent, &r.files)
+		return r, row.Scan(&r.v1, &r.v2, &r.torrent, &r.files)
 	})
 	if err != nil {
 		return "", nil, err
@@ -235,8 +279,19 @@ func removeStored(ctx context.Context, pool *pgxpool.Pool, hashes [][]byte) (Out
 		if banned, err := SnapshotMatchesBannedKeyword(r.torrent, r.files); err != nil || !banned {
 			return "", nil, errors.Join(ErrNotBannedKeyword, err)
 		}
+		if r.v1 != nil && !slices.ContainsFunc(hashes, func(h []byte) bool { return bytes.Equal(h, r.v1) }) {
+			hashes = append(hashes, r.v1)
+		}
 		if r.v2 != nil && !slices.ContainsFunc(hashes, func(h []byte) bool { return bytes.Equal(h, r.v2) }) {
 			hashes = append(hashes, r.v2)
+		}
+		if len(r.v2) == 32 && !slices.ContainsFunc(hashes, func(h []byte) bool { return bytes.Equal(h, r.v2[:20]) }) {
+			hashes = append(hashes, r.v2[:20])
+		}
+	}
+	for _, h := range slices.Clone(hashes) {
+		if len(h) == 32 && !slices.ContainsFunc(hashes, func(x []byte) bool { return bytes.Equal(x, h[:20]) }) {
+			hashes = append(hashes, h[:20])
 		}
 	}
 	protected, err := protectedTx(ctx, tx, hashes)
@@ -255,10 +310,14 @@ func removeStored(ctx context.Context, pool *pgxpool.Pool, hashes [][]byte) (Out
 			return "", nil, fmt.Errorf("%s: %w", step.table, err)
 		}
 	}
-	// Hash and mechanism only: no reason, no evidence.
-	if err = verdicts.RecordTx(ctx, tx, verdicts.Event{InfoHash: hashes[0], Verdict: verdicts.VerdictTombstoned, Mechanism: verdicts.MechanismCsam}); err != nil {
-		return "", nil, err
+	for _, step := range rawHashCleanupSteps {
+		if _, err = tx.Exec(ctx, step.sql, hashes); err != nil {
+			return "", nil, fmt.Errorf("%s: %w", step.table, err)
+		}
 	}
+	// Do NOT write raw plaintext CSAM infohashes to torrent_verdict_state or
+	// torrent_verdict_events; csam_local_observations (double-hash) is the
+	// sole durable block record.
 	return OutcomeRemoved, hashes, tx.Commit(ctx)
 }
 

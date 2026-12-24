@@ -93,43 +93,67 @@ community-known infohashes via a layered defense:
 
 1. **Pre-fetch infohash blocklist** (`internal/csamblocklist`) — an
    in-memory bloom filter of `SHA-256` double-hashes loaded
-   synchronously (fail-closed for local observations) from
-   `csam_local_observations` and any configured external feed URLs
-   before DHT crawling starts. Every discovered infohash is checked at
-   discovery (`acceptDiscoveredHash`) and triage **before** any
-   `get_peers`, DHT `scrape`, or `BEP-9` metadata request is initiated.
-   Pre-fetch rejects never write raw infohashes to PostgreSQL verdicts.
-2. **Defense-in-depth egress re-checks** at `get_peers`, DHT `scrape`,
-   and `BEP-9` metainfo fetch, in case a feed refresh or local
-   observation added the hash while it was buffered in a channel.
+   synchronously (fail-closed for `csam_local_observations`, bounded
+   fail-open for external HTTPS feeds) before DHT crawling starts. The
+   worker registry automatically starts `csamblocklist` whenever any
+   dependent worker (`dht_crawler`, `http_server`, `seeds`,
+   `evidence_liveness_revalidator`, `processors`, or `queue_server`) is
+   enabled, and refuses startup if `csamblocklist` is explicitly
+   disabled alongside them. Every discovered infohash is checked at
+   discovery (`acceptDiscoveredHash`), inbound DHT routing
+   (`announce_peer`, `get_peers`, `sample_infohashes`), and triage
+   **before** any `get_peers`, DHT `scrape`, or `BEP-9` metadata
+   request is initiated. Pre-fetch rejects never write raw infohashes
+   to PostgreSQL verdicts or `negcache.bin`.
+2. **Protocol-boundary egress guards** at `dht/client` (`GetPeers`,
+   `GetPeersScrape`), `metainforequester` (prior to any TCP/MSE/uTP
+   dial), `seeds` (`refresh-seeds` UDP tracker scraping), and
+   `evidence/liveness` revalidation, in case a feed refresh or local
+   observation added the hash while it was buffered in a channel or
+   queued in PostgreSQL.
 3. **Unconditional built-in banned-keyword check & stored-row cleanup**
-   (active in **every** `PROCESSING_MODE`, with no disable switch) —
-   fetches, `/import` items, and quarantine restores matching the
-   built-in `keywords.banned` list in
-   `internal/classifier/classifier.core.yml` are dropped before storage;
-   stored matches are removed atomically by the processor and one-time
-   background sweep (`CSAM_SWEEP_MODE=apply` by default; operator-owned
-   protected false positives are held rather than deleted). Every
-   dropped or removed match has its double-hash persisted to
-   `csam_local_observations` so future discoveries are blocked at step 1
-   across restarts.
-4. **Stage-1 processor CSAM exclusions** (`ADMISSION_MODE=mapped_only`)
-   — when an external Stage-1 processor excludes a never-stored
-   candidate with one of the documented canonical CSAM exclusion codes,
-   DH-Waypoint caches it under `ReasonCSAM`, records its double-hash
-   locally in `csam_local_observations` and the local JSONL log
-   (`reason: "processor_csam"`, never POSTed to upstream community
-   feeds), and withholds it from offline telemetry.
+   (active in **every** `PROCESSING_MODE`, with no disable switch, and
+   evaluated **before** `namePolicy` on crawl, `/import`, processor,
+   private tracker uploads, and quarantine/catalogue-recovery restores)
+   — matches against the built-in `keywords.banned` list in
+   `internal/classifier/classifier.core.yml` are dropped before storage
+   and evicted from the DHT routing table (`kTable`); stored matches
+   are deleted atomically across `torrents`, side tables, verdicts,
+   recovery snapshots, `origin_pins`, and `queue_jobs` by the processor
+   and one-time background sweep (`CSAM_SWEEP_MODE=apply` by default;
+   operator-owned protected false positives are held rather than
+   deleted), triggering a physical DH-TMS index rebuild and retired-
+   generation scrub. Zero raw CSAM infohashes are left in PostgreSQL
+   verdict tables or `negcache.bin` (which uses v2 keyed-salt hashes
+   and rejects `ReasonCSAM` persistence). Every dropped or removed
+   match has its full and wire double-hashes persisted to
+   `csam_local_observations` so future discoveries are blocked at step
+   1 across restarts.
+4. **Stage-1 processor CSAM exclusions** (`ADMISSION_MODE=mapped_only`
+   and optional processor application) — when an external processor
+   excludes a candidate with a canonical CSAM reason code, DH-Waypoint
+   records its double-hashes locally in `csam_local_observations` and
+   the local JSONL log (`reason: "processor_csam"`, never POSTed to
+   upstream community feeds), never persists `ReasonCSAM` in
+   `negcache.bin` or raw CSAM rows in `processor_exclusions`, and
+   withholds it from offline telemetry.
 5. **Self-export** (`csamblocklist.Exporter`) appends only the
-   double-hash (never the raw infohash, title, or file paths) to a local
-   JSONL log. An optional outbound POST to a community collection
-   endpoint contributes core-verified `banned_keyword` observations back
-   into feeds other operators consume at step 1.
+   double-hash (never the raw infohash, title, or file paths) to a
+   `0600` local JSONL log in a `0700` directory with explicit `fsync`.
+   An optional non-blocking outbound POST (with redirects disabled so
+   auth headers never leak cross-origin) to a community collection
+   endpoint contributes core-verified `banned_keyword` observations
+   back into feeds other operators consume at step 1.
 
 The double-hash function (`internal/csamblocklist/doublehash.go`) is
 **SHA-256 of the raw complete torrent identity bytes** (20-byte SHA-1
-for v1 or 32-byte SHA-256 for v2). The 64-char lowercase hex form is the
-only on-the-wire encoding for both feeds and the local log.
+for v1 or 32-byte SHA-256 for v2). For pure BitTorrent v2 torrents,
+community feeds that want immediate pre-fetch blocking should include
+the double-hash of both the full 32-byte v2 infohash and its 20-byte
+DHT wire ID (`v2[:20]`); if a feed only carries the 32-byte form, the
+post-fetch verifier permanently records the 20-byte wire alias locally
+so subsequent discoveries block pre-fetch. The 64-char lowercase hex
+form is the only on-the-wire encoding for both feeds and the local log.
 
 The defense **converges, it does not eliminate**: the first time a
 network observes a new CSAM infohash that is not yet in any configured
@@ -138,10 +162,14 @@ That observation persists locally and can propagate into community feeds
 via opt-in self-export so subsequent observations are rejected
 pre-fetch.
 
-The raw infohash is **never** written to disk by the export pipeline or
-by pre-fetch verdict recording. The local JSONL log and
-`csam_local_observations` only contain double-hashes — their leak does
-not re-expose underlying CSAM infohashes.
+The raw infohash is **never** written to disk by the export pipeline,
+by pre-fetch or ban-check verdict recording, by `RemoveStored`, or by
+`negcache.bin` (which stores keyed-salt hashes and never accepts
+`ReasonCSAM`). The local JSONL log and `csam_local_observations` only
+contain double-hashes — their leak does not re-expose underlying CSAM
+infohashes. GORM SQL error/slow-query logs also strip bind parameter
+values so raw infohashes and torrent titles are never interpolated into
+database logs.
 
 See [`docs/csam-defense.md`](docs/csam-defense.md) for the full
 architecture, wire format, operator config, and metric surface.

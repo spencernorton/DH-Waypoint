@@ -125,7 +125,7 @@ func runStartupRefresh(ctx context.Context, mgr csamblocklist.Manager, log *zap.
 		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if hasLocal && (errors.Is(err, csamblocklist.ErrLocalObservationsLoad) || errors.Is(err, context.DeadlineExceeded)) {
+		if hasLocal && errors.Is(err, csamblocklist.ErrLocalObservationsLoad) {
 			log.Errorw(
 				"initial CSAM local observations load failed; aborting startup fail-closed",
 				"budget", budget.String(),
@@ -180,9 +180,16 @@ func provideRefreshWorker(mgr csamblocklist.Manager, sweep csamblocklist.SweepCo
 				}
 				return nil
 			},
-			OnStop: func(_ context.Context) error {
+			OnStop: func(stopCtx context.Context) error {
 				if runCancel != nil {
 					runCancel()
+				}
+				if flusher, ok := mgr.(interface{ Flush(context.Context) error }); ok {
+					flushCtx, cancel := context.WithTimeout(stopCtx, 5*time.Second)
+					defer cancel()
+					if err := flusher.Flush(flushCtx); err != nil {
+						log.Warnw("failed to flush pending CSAM local observations on stop", "err", err)
+					}
 				}
 				return nil
 			},

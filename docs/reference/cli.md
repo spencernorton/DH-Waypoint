@@ -60,7 +60,7 @@ dh-waypoint worker run --keys dht_crawler
 dh-waypoint worker run --keys dht_crawler,queue_server,evidence_arr_poller
 ```
 
-The command blocks. SIGINT/SIGTERM stops all workers cleanly.
+The command blocks. SIGINT/SIGTERM stops all workers cleanly. Selecting any dependent worker with `--keys` (`dht_crawler`, `http_server`, `seeds`, `evidence_liveness_revalidator`, `processors`, or `queue_server`) automatically enables and starts `csamblocklist` first so local CSAM observations are loaded before any network or catalogue work begins; explicitly disabling `csamblocklist` while one of those workers is enabled aborts startup fail-closed.
 
 ### `worker list`
 

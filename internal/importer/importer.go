@@ -214,43 +214,57 @@ func (i *activeImport) gateItems(items []Item) ([]Item, error) {
 	}
 	clean := items[:0:0]
 	for _, it := range items {
-		if !csamblocklist.MatchesBannedKeyword(createTorrentModel(i.info, it)) {
+		tModel := createTorrentModel(i.info, it)
+		banned := csamblocklist.MatchesBannedKeyword(tModel)
+		if !banned && it.Title.Valid && it.Title.String != "" {
+			banned = csamblocklist.MatchesBannedKeyword(model.Torrent{Name: it.Title.String})
+		}
+		if !banned {
 			clean = append(clean, it)
 			continue
 		}
 		i.metrics.Gated("csam_keyword", 1)
 		if i.csamBlocklist != nil {
-			// The crawler's triage knows a torrent by its 160-bit wire
-			// key, so that is remembered next to each full identity.
-			matched := []protocol.InfoHash{it.InfoHash, protocol.InfoHashV1(it.InfoHash.WireID())}
-			if it.metadata != nil && it.metadata.Identities.V2 != nil {
-				v2 := *it.metadata.Identities.V2
-				matched = append(matched, v2, protocol.InfoHashV1(v2.WireID()))
+			var ids protocol.TorrentIdentities
+			if it.metadata != nil {
+				ids = it.metadata.Identities
 			}
-			i.csamBlocklist.Observe(i.ctx, "import", matched...)
+			i.csamBlocklist.Observe(i.ctx, "import", csamblocklist.ExpandIdentities(ids, it.InfoHash)...)
 		}
 	}
 	items = clean
+	if i.csamBlocklist != nil && len(items) > 0 {
+		keptItems := items[:0:len(items)]
+		dropped := 0
+		for _, it := range items {
+			var ids protocol.TorrentIdentities
+			if it.metadata != nil {
+				ids = it.metadata.Identities
+			}
+			blocked := false
+			for _, candidate := range csamblocklist.ExpandIdentities(ids, it.InfoHash) {
+				if i.csamBlocklist.IsBlocked(candidate) {
+					blocked = true
+					break
+				}
+			}
+			if blocked {
+				dropped++
+				continue
+			}
+			keptItems = append(keptItems, it)
+		}
+		if dropped > 0 {
+			i.metrics.Gated("csam", dropped)
+		}
+		items = keptItems
+	}
 	hashes := make([]protocol.InfoHash, 0, 2*len(items))
 	for _, it := range items {
 		hashes = append(hashes, it.InfoHash)
 		if it.metadata != nil && it.metadata.Identities.V2 != nil && *it.metadata.Identities.V2 != it.InfoHash {
 			hashes = append(hashes, *it.metadata.Identities.V2)
 		}
-	}
-
-	before := len(hashes)
-	if i.csamBlocklist != nil {
-		kept := hashes[:0:len(hashes)]
-		for _, h := range hashes {
-			if !i.csamBlocklist.IsBlocked(h) {
-				kept = append(kept, h)
-			}
-		}
-		if dropped := before - len(kept); dropped > 0 {
-			i.metrics.Gated("csam", dropped)
-		}
-		hashes = kept
 	}
 
 	if i.blockingManager != nil {
@@ -317,12 +331,14 @@ func (i *activeImport) persistItems(items ...Item) error {
 			return errors.New("metadata identity mismatch")
 		}
 	}
-	if !i.namePolicy.Enabled() {
-		var err error
-		items, err = i.gateItems(items)
-		if err != nil || len(items) == 0 {
-			return err
-		}
+	// Always run CSAM keyword/blocklist/blocking gates BEFORE namePolicy and
+	// before opening a PostgreSQL write transaction, so CSAM torrents that also
+	// fail namePolicy are still observed into csam_local_observations and no
+	// gate I/O holds DB row locks.
+	var gateErr error
+	items, gateErr = i.gateItems(items)
+	if gateErr != nil || len(items) == 0 {
+		return gateErr
 	}
 	var committedSources []string
 	err := i.dao.Transaction(func(tx *dao.Query) error {
@@ -403,14 +419,6 @@ func (i *activeImport) persistItemsTx(tx *dao.Query, items []Item, committedSour
 	items, err = i.admitNamesTx(tx, items)
 	if err != nil || len(items) == 0 {
 		return err
-	}
-
-	if i.namePolicy.Enabled() {
-		var gateErr error
-		items, gateErr = i.gateItems(items)
-		if gateErr != nil || len(items) == 0 {
-			return gateErr
-		}
 	}
 
 	var sources []*model.TorrentSource

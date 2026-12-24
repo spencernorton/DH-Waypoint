@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
 )
@@ -22,6 +23,7 @@ import (
 type Store struct {
 	pool  lazy.Lazy[*pgxpool.Pool]
 	names *namepolicy.Policy
+	csam  csamblocklist.Manager
 
 	// Each lane walks its table in info_hash order and resumes here on the next
 	// cycle, so permanently excluded rows (private/adult/name-policy) never

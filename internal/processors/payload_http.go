@@ -14,6 +14,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
+	"github.com/spencernorton/DH-Waypoint/internal/model"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/serving"
 )
@@ -176,8 +178,8 @@ func (s *Store) leasePayloadWith(ctx context.Context, artifact string, contract 
 		}
 		hash := c.hash
 		out.SourceRevision = c.revision
-		if src.PublicationRevision != out.SourceRevision || !src.admitted() || !src.admittedByNames(s.names, hash) {
-			// A changed name policy or protected source cannot permanently block
+		if src.PublicationRevision != out.SourceRevision || !src.admitted() || !src.admittedByNames(s.names, hash) || s.isPayloadCSAMBlocked(hash, src) {
+			// A changed name policy, CSAM block/match, or protected source cannot permanently block
 			// the head of this outbox. A future source/review change enrolls it again.
 			if _, err = tx.Exec(ctx, `DELETE FROM processor_payload_pending WHERE info_hash=$1 AND source_revision=$2`, hash, out.SourceRevision); err != nil {
 				return out, err
@@ -454,10 +456,42 @@ func payloadDeferredBackoff(reason string, attempts int) string {
 
 var publicationReason = regexp.MustCompile(`^[a-z][a-z0-9_]{0,127}$`)
 
+func (s *Store) isPayloadCSAMBlocked(hash []byte, src source) bool {
+	if s.csam != nil {
+		if id, err := protocol.NewInfoHash(hash); err == nil {
+			var ids protocol.TorrentIdentities
+			if src.InfoHashV2 != nil && *src.InfoHashV2 != "" {
+				if v2, v2Err := protocol.ParseInfoHash(*src.InfoHashV2); v2Err == nil && v2.IsV2() {
+					ids.V2 = &v2
+				}
+			}
+			for _, candidate := range csamblocklist.ExpandIdentities(ids, id) {
+				if s.csam.IsBlocked(candidate) {
+					return true
+				}
+			}
+		}
+	}
+	t := model.Torrent{Name: src.Name, FilesStatus: model.FilesStatus(src.FilesStatus)}
+	for _, f := range src.Files {
+		t.Files = append(t.Files, model.TorrentFile{Path: f.Path})
+	}
+	return csamblocklist.MatchesBannedKeyword(t)
+}
+
 func (s *Store) finishPayload(ctx context.Context, w payloadWrite) error {
 	hash, err := hex.DecodeString(w.InfoHash)
 	if err != nil || (len(hash) != 20 && len(hash) != 32) || !jobIdentity.MatchString(w.LeaseID) || w.SourceRevision < 1 || !publicationReason.MatchString(w.Reason) {
 		return ErrControl
+	}
+	if s.csam != nil {
+		if id, parseErr := protocol.NewInfoHash(hash); parseErr == nil {
+			for _, candidate := range csamblocklist.ExpandIdentities(protocol.TorrentIdentities{}, id) {
+				if s.csam.IsBlocked(candidate) {
+					return ErrControl
+				}
+			}
+		}
 	}
 	if w.Outcome != "approved" && w.Outcome != "rejected" && w.Outcome != "deferred" {
 		return ErrControl
@@ -475,6 +509,9 @@ func (s *Store) finishPayload(ctx context.Context, w payloadWrite) error {
 	src, _, err := readSource(ctx, tx, hash, true)
 	if err != nil {
 		return err
+	}
+	if s.isPayloadCSAMBlocked(hash, src) {
+		return ErrControl
 	}
 	if src.PublicationRevision != w.SourceRevision || !src.admitted() || !src.admittedByNames(s.names, hash) {
 		return ErrStale

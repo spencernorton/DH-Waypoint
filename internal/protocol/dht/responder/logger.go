@@ -36,7 +36,6 @@ func (r responderLogger) Respond(ctx context.Context, msg dht.RecvMsg) (dht.Retu
 			log("nodes", len(ret.Nodes))
 			log("token", ret.Token)
 		case dht.QAnnouncePeer:
-			log("infoHash", msg.Msg.A.InfoHash)
 			log("port", msg.AnnouncePort())
 			log("token", msg.Msg.A.Token)
 		case dht.QSampleInfohashes:

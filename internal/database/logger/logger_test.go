@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
+	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 )
 
@@ -96,4 +97,19 @@ func TestLogModeReturnsCopyWithUpdatedLevel(t *testing.T) {
 	orig.Trace(context.Background(), time.Now(), fc, errors.New("boom"))
 	require.Equal(t, 1, calls, "original logger must remain unchanged")
 	require.Equal(t, 1, logs.Len())
+}
+
+func TestCustomLoggerImplementsParamsFilterAndStripsBindValues(t *testing.T) {
+	l, _ := newObservedLogger(zapcore.InfoLevel, gormlogger.Error, 10*time.Millisecond)
+	pf, ok := l.(gorm.ParamsFilter)
+	require.True(t, ok, "customLogger must implement gorm.io/gorm.ParamsFilter")
+
+	sql, params := pf.ParamsFilter(
+		context.Background(),
+		`SELECT * FROM torrents WHERE info_hash = $1 AND name = $2`,
+		[]byte{0xde, 0xad, 0xbe, 0xef},
+		"sensitive-release-title",
+	)
+	require.Equal(t, `SELECT * FROM torrents WHERE info_hash = $1 AND name = $2`, sql)
+	require.Nil(t, params, "bind values must never be interpolated into GORM logs")
 }

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/evidence"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
@@ -62,13 +63,14 @@ const (
 // dhtfx.
 type RevalidatorParams struct {
 	fx.In
-	Config   evidence.Config
-	Resolver *Resolver
-	Store    *Store
-	KTable   lazy.Lazy[ktable.Table]
-	Client   lazy.Lazy[client.Client]
-	Metrics  *Metrics
-	Logger   *zap.SugaredLogger
+	Config        evidence.Config
+	Resolver      *Resolver
+	Store         *Store
+	KTable        lazy.Lazy[ktable.Table]
+	Client        lazy.Lazy[client.Client]
+	CSAMBlocklist csamblocklist.Manager `optional:"true"`
+	Metrics       *Metrics
+	Logger        *zap.SugaredLogger
 }
 
 // RevalidatorResult exports the worker into the workers group.
@@ -82,13 +84,14 @@ type RevalidatorResult struct {
 // start, so registration is cheap.
 func NewRevalidator(p RevalidatorParams) RevalidatorResult {
 	r := &revalidator{
-		cfg:      p.Config.Liveness,
-		resolver: p.Resolver,
-		store:    p.Store,
-		lazyKT:   p.KTable,
-		client:   p.Client,
-		metrics:  p.Metrics,
-		logger:   p.Logger.Named("liveness-revalidator"),
+		cfg:           p.Config.Liveness,
+		resolver:      p.Resolver,
+		store:         p.Store,
+		lazyKT:        p.KTable,
+		client:        p.Client,
+		csamBlocklist: p.CSAMBlocklist,
+		metrics:       p.Metrics,
+		logger:        p.Logger.Named("liveness-revalidator"),
 	}
 	return RevalidatorResult{Worker: worker.NewWorker(revalidatorWorkerKey, fx.Hook{
 		OnStart: r.start,
@@ -97,14 +100,15 @@ func NewRevalidator(p RevalidatorParams) RevalidatorResult {
 }
 
 type revalidator struct {
-	cfg      evidence.LivenessConfig
-	resolver *Resolver
-	store    *Store
-	lazyKT   lazy.Lazy[ktable.Table]
-	kTable   ktable.Table
-	client   lazy.Lazy[client.Client]
-	metrics  *Metrics
-	logger   *zap.SugaredLogger
+	cfg           evidence.LivenessConfig
+	resolver      *Resolver
+	store         *Store
+	lazyKT        lazy.Lazy[ktable.Table]
+	kTable        ktable.Table
+	client        lazy.Lazy[client.Client]
+	csamBlocklist csamblocklist.Manager
+	metrics       *Metrics
+	logger        *zap.SugaredLogger
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -242,6 +246,20 @@ dispatch:
 // the count meets or exceeds the configured floor the row is
 // flipped back to alive; otherwise next_revalidate_at is rearmed.
 func (r *revalidator) revalidateOne(parentCtx context.Context, infoHash []byte) {
+	if r.csamBlocklist != nil {
+		if id, err := protocol.NewInfoHash(infoHash); err == nil {
+			for _, h := range csamblocklist.ExpandIdentities(protocol.TorrentIdentities{}, id) {
+				if csamblocklist.IsBlockedPrefetch(r.csamBlocklist, h) {
+					// Retire the blocked liveness row so it cannot occupy the
+					// head of DueForRevalidation and starve legitimate torrents.
+					if r.store != nil {
+						_ = r.store.Delete(parentCtx, infoHash)
+					}
+					return
+				}
+			}
+		}
+	}
 	dhtClient, err := r.client.Get()
 	if err != nil {
 		r.metrics.Revalidation("error")

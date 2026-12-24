@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/spencernorton/DH-Waypoint/internal/csamblocklist"
 	"github.com/spencernorton/DH-Waypoint/internal/database/dhtms"
 	"github.com/spencernorton/DH-Waypoint/internal/evidence/liveness"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
@@ -23,13 +24,14 @@ const (
 
 type Params struct {
 	fx.In
-	Config    Config
-	Pool      lazy.Lazy[*pgxpool.Pool]
-	Metrics   *Metrics
-	Liveness  *liveness.Store    `optional:"true"`
-	Names     *namepolicy.Policy `optional:"true"`
-	SyncWaker *dhtms.SyncWaker   `optional:"true"`
-	Logger    *zap.SugaredLogger
+	Config        Config
+	Pool          lazy.Lazy[*pgxpool.Pool]
+	Metrics       *Metrics
+	Liveness      *liveness.Store       `optional:"true"`
+	Names         *namepolicy.Policy    `optional:"true"`
+	CSAMBlocklist csamblocklist.Manager `optional:"true"`
+	SyncWaker     *dhtms.SyncWaker      `optional:"true"`
+	Logger        *zap.SugaredLogger
 }
 
 type Result struct {
@@ -46,7 +48,8 @@ func New(p Params) Result {
 		livenessRec = p.Liveness
 	}
 	runner := NewRunner(p.Config, p.Pool, p.Metrics, livenessRec, p.Logger.Named("seeds"), p.Names).
-		WithSyncWaker(p.SyncWaker)
+		WithSyncWaker(p.SyncWaker).
+		WithCSAMBlocklist(p.CSAMBlocklist)
 	w := &seedsWorker{
 		cfg:     p.Config,
 		runner:  runner,
