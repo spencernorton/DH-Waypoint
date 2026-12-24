@@ -7,7 +7,7 @@
 // operators who run dh-waypoint on a private network).
 //
 // On match, the resolved key name (e.g. "default", "friend-bob",
-// "spencer-prowlarr") is stored on the gin context so the handler can
+// "alice-prowlarr") is stored on the gin context so the handler can
 // surface it in metrics for per-consumer audit and rate-limit work.
 //
 // The Torznab spec defines a small error-code vocabulary; we use 100

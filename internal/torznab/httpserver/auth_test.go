@@ -29,7 +29,7 @@ func authTestHandler(apiKey string) handler {
 
 // authTestHandlerMultiKey builds a handler with the multi-key form
 // for the new TORZNAB_API_KEYS path. apiKeys is the raw env value
-// (e.g. "friend-bob:abc,spencer-prowlarr:xyz"). Pass "" for
+// (e.g. "friend-bob:abc,alice-prowlarr:xyz"). Pass "" for
 // legacy-only configs.
 func authTestHandlerMultiKey(legacyKey, apiKeys string) handler {
 	gin.SetMode(gin.TestMode)
@@ -155,7 +155,7 @@ func TestRequireAPIKey_ConstantTimeCompare_LengthDoesntLeak(t *testing.T) {
 // --- Multi-key (TORZNAB_API_KEYS) tests ---------------------------------
 
 func TestRequireAPIKey_MultiKey_AcceptsNamedKeyByQuery(t *testing.T) {
-	h := authTestHandlerMultiKey("", "friend-bob:friend-secret,spencer-prowlarr:prowlarr-secret")
+	h := authTestHandlerMultiKey("", "friend-bob:friend-secret,alice-prowlarr:prowlarr-secret")
 	w, ctx := doRequest(h, "/torznab/api?t=caps&apikey=friend-secret", nil)
 	assert.True(t, h.requireAPIKey(ctx))
 	assert.Equal(t, http.StatusOK, w.Code)
@@ -164,11 +164,11 @@ func TestRequireAPIKey_MultiKey_AcceptsNamedKeyByQuery(t *testing.T) {
 }
 
 func TestRequireAPIKey_MultiKey_AcceptsAlternateNamedKey(t *testing.T) {
-	h := authTestHandlerMultiKey("", "friend-bob:friend-secret,spencer-prowlarr:prowlarr-secret")
+	h := authTestHandlerMultiKey("", "friend-bob:friend-secret,alice-prowlarr:prowlarr-secret")
 	w, ctx := doRequest(h, "/torznab/api?t=caps&apikey=prowlarr-secret", nil)
 	assert.True(t, h.requireAPIKey(ctx))
 	assert.Equal(t, http.StatusOK, w.Code)
-	assert.Equal(t, "spencer-prowlarr", resolvedAPIKeyName(ctx))
+	assert.Equal(t, "alice-prowlarr", resolvedAPIKeyName(ctx))
 }
 
 func TestRequireAPIKey_MultiKey_RejectsUnknownKey(t *testing.T) {
