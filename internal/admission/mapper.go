@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -573,6 +574,24 @@ func (m *VideoCatalogMapper) Map(ctx context.Context, cand MapCandidate) (Mapped
 			} else if !errors.Is(err, classification.ErrUnmatched) {
 				return MappedResult{}, err
 			}
+
+			// "F1 2026 Round 22 Race": the championship's series has its full name.
+			if series := championshipSeries(cand.ContentType, attrs.BaseTitle.String); series != "" && !attrs.Date.Year.IsNil() {
+				content, strategy, err := m.resolveCatalog(
+					ctx,
+					cand.ContentType,
+					parsers.Reading{Title: series, Year: attrs.Date.Year, Episodes: attrs.Episodes},
+					cand.Torrent.Name,
+					cand.EnglishConfirmed,
+					false,
+					"alt",
+				)
+				if err == nil {
+					return MappedResult{Content: content, Attributes: attrs, Strategy: strategy}, nil
+				} else if !errors.Is(err, classification.ErrUnmatched) {
+					return MappedResult{}, err
+				}
+			}
 		}
 
 		// Pass 2: Processor extraction fallback (only if distinct from Pass 1).
@@ -737,25 +756,48 @@ func hasStrongTVStructure(tor model.Torrent, attrs classification.ContentAttribu
 	return substantialVideos >= 2
 }
 
-func exactCrossTypeTitleMatch(query string, c model.Content) bool {
+// championshipSeries returns the catalogue title of a championship that releases
+// of its broadcasts abbreviate, or "" for any other title.
+func championshipSeries(ct model.ContentType, title string) string {
+	if ct != model.ContentTypeTvShow {
+		return ""
+	}
+	switch titlenorm.FamilyKey(title) {
+	case "f1", "f 1":
+		return "Formula 1"
+	case "champions league":
+		return "UEFA Champions League"
+	}
+	return ""
+}
+
+// exactCrossTypeTitleMatch reports whether query is a title of c. The catalogue
+// title of a yearly event ("Lantern Night 2018") may end with the year, which a
+// release names only once.
+func exactCrossTypeTitleMatch(query string, year model.Year, c model.Content) bool {
 	qNorm := titlenorm.FamilyKey(query)
 	if qNorm == "" {
 		return false
 	}
-	if titlenorm.FamilyKey(c.Title) == qNorm {
-		return true
+	event := qNorm
+	if !year.IsNil() {
+		event += " " + strconv.Itoa(int(year))
 	}
-	if c.OriginalTitle.Valid && titlenorm.FamilyKey(c.OriginalTitle.String) == qNorm {
-		return true
+	titles := []string{c.Title}
+	if c.OriginalTitle.Valid {
+		titles = append(titles, c.OriginalTitle.String)
 	}
-	return false
+	return slices.ContainsFunc(titles, func(title string) bool {
+		key := titlenorm.FamilyKey(title)
+		return key == qNorm || key == event
+	})
 }
 
 func exactCrossTypeMatchValid(oppCT model.ContentType, query string, year model.Year, episodes model.Episodes, c model.Content) bool {
 	if !isSafeMappedContent(c) || c.Type != oppCT {
 		return false
 	}
-	if !exactCrossTypeTitleMatch(query, c) {
+	if !exactCrossTypeTitleMatch(query, year, c) {
 		return false
 	}
 	if oppCT == model.ContentTypeMovie {

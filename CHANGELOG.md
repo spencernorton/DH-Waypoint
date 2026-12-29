@@ -1,5 +1,12 @@
 # Changelog
 
+## 7.8.2 — 2026-12-29
+
+- Match yearly events to their own catalogue entry. A processor usually calls the recording of a show or a fight night a series. The check that then looks for a film of exactly that name did not allow for the year at the end of the catalogue title (`Lantern Night 2026`), so with `ADMISSION_MODE=mapped_only` such releases were left out.
+- Find the series of a championship when the release uses its short name: `F1 2026 Round 22 …` belongs to "Formula 1" and `Champions League 2025-26 …` to "UEFA Champions League". The name must give a year. The film "F1" is not affected.
+
+To correct stored titles, run `dh-waypoint rematch` on them after the upgrade.
+
 ## 7.8.1 — 2026-12-29
 
 - Send processors the file of a stored torrent that has only one. It went out with an empty file list and no count, although `files_complete` was true; new torrents were already sent with it. A processor that looks at file names could therefore judge the same torrent differently once it was stored, and rules with `target: files` never matched such a torrent. Existing approvals stay valid. To have a refused single-file torrent judged again, queue it again.

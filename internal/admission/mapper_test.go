@@ -755,6 +755,48 @@ func TestMapperWeakEvidenceCrossTypeAVFallback(t *testing.T) {
 	require.ErrorIs(t, err, classification.ErrUnmatched)
 }
 
+func TestMapperYearlyEventsAndChampionships(t *testing.T) {
+	film := func(id, title string, year model.Year) model.Content {
+		return model.Content{Type: model.ContentTypeMovie, Source: "tmdb", ID: id, Title: title, ReleaseYear: year}
+	}
+	mapper := &VideoCatalogMapper{Local: &countingLocalSearch{byTitle: map[string]model.Content{
+		"Lantern Night":         film("9301", "Lantern Night 2026", 2026),
+		"Lantern Finals":        film("9302", "Lantern Finals (2025)", 2025),
+		"F1":                    film("9303", "F1", 2025),
+		"Formula 1":             {Type: model.ContentTypeTvShow, Source: "tmdb", ID: "9304", Title: "Formula 1"},
+		"UEFA Champions League": {Type: model.ContentTypeTvShow, Source: "tmdb", ID: "9305", Title: "UEFA Champions League"},
+	}}}
+	for _, tc := range []struct {
+		name string
+		ct   model.ContentType
+		want string
+	}{
+		// The catalogue title ends with the year of the event.
+		{"Lantern.Night.2026.1080p.WEB.h264-GRP.mp4", model.ContentTypeTvShow, "9301"},
+		{"Lantern.Finals.2025.PPV.720p.WEB.h264-GRP.mp4", model.ContentTypeTvShow, "9302"},
+		// Another year is another event.
+		{"Lantern.Night.2025.1080p.WEB.h264-GRP.mp4", model.ContentTypeTvShow, ""},
+		{"Lantern.Night.1080p.WEB.h264-GRP.mp4", model.ContentTypeTvShow, ""},
+		// Broadcasts abbreviate the championship.
+		{"F1.2026.22.Harbour.Race.WEB-DL.1080p-GRP.mkv", model.ContentTypeTvShow, "9304"},
+		{"F-1.2018.06GPHarbour.1stPractice.1080i.ts", model.ContentTypeTvShow, "9304"},
+		{"Champions League 2020-21. Matchday 4. Day 2. Highlights.ts", model.ContentTypeTvShow, "9305"},
+		// The film of that name stays a film, and a race never becomes it.
+		{"F1.2025.1080p.BluRay.x264-GRP.mkv", model.ContentTypeMovie, "9303"},
+		{"F1.2025.Round.18.Harbour.Race.1080p.mkv", model.ContentTypeMovie, ""},
+		// Without a year the name proves too little.
+		{"F1.1080p.WEB-DL.mkv", model.ContentTypeTvShow, ""},
+	} {
+		res, err := mapper.Map(context.Background(), MapCandidate{Torrent: model.Torrent{Name: tc.name}, ContentType: tc.ct})
+		if tc.want == "" {
+			require.ErrorIs(t, err, classification.ErrUnmatched, tc.name)
+			continue
+		}
+		require.NoError(t, err, tc.name)
+		require.Equal(t, tc.want, res.Content.ID, tc.name)
+	}
+}
+
 type primaryTieLocalSearch struct {
 	tieType   model.ContentType
 	tieTitle  string
