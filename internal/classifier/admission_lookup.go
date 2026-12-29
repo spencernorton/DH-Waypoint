@@ -207,8 +207,7 @@ const maxTieProbes = 8
 // then applies the same tie rule as the local search.
 func (q tmdbTitleQuery) matchSeries(ctx context.Context, client tmdb.Client, episodes model.Episodes, ranked []tmdbCandidate, scored []scoredMatchCandidate, checkTies bool) (model.Content, error) {
 	const tv = model.ContentTypeTvShow
-	var kept []scoredMatchCandidate
-	var deleted []model.Content
+	var kept, deleted []scoredMatchCandidate
 	ran := false // whether any of kept was on air, at the time if that is known
 	contents := make([]model.Content, len(ranked))
 	probes := 0
@@ -230,7 +229,9 @@ func (q tmdbTitleQuery) matchSeries(ctx context.Context, client tmdb.Client, epi
 			// A guess needs the season, and a year that fits.
 			misfit := seasonMisfit(*candidate.stored, episodes)
 			if misfit == 0 && c.penalty < distantYearPenalty || !q.exactOnly && misfit < seasonsMissing {
-				deleted = append(deleted, *candidate.stored)
+				c.penalty += misfit
+				contents[i], deleted = *candidate.stored, append(deleted, c)
+				sort.Slice(deleted, func(i, j int) bool { return betterScoredCandidate(deleted[i], deleted[j]) })
 			}
 			continue
 		}
@@ -263,10 +264,12 @@ func (q tmdbTitleQuery) matchSeries(ctx context.Context, client tmdb.Client, epi
 	// stored with them, still refer to. A namesake that is only planned, or was
 	// not on air at the time, does not take their place.
 	if len(kept) == 0 || len(deleted) > 0 && !ran {
-		if len(deleted) == 1 {
-			return deleted[0], nil
+		if len(deleted) == 0 || slices.ContainsFunc(deleted[1:], func(rival scoredMatchCandidate) bool {
+			return tooClose(tv, deleted[0], rival, q.yearKnown()) && !sameShow(contents[deleted[0].idx], contents[rival.idx])
+		}) {
+			return model.Content{}, classification.ErrUnmatched
 		}
-		return model.Content{}, classification.ErrUnmatched
+		return contents[deleted[0].idx], nil
 	}
 	if checkTies && ambiguousTop(tv, kept, q.yearKnown()) {
 		tie := &AmbiguousTitleError{}
@@ -276,6 +279,17 @@ func (q tmdbTitleQuery) matchSeries(ctx context.Context, client tmdb.Client, epi
 		return model.Content{}, tie
 	}
 	return contents[kept[0].idx], nil
+}
+
+// sameShow reports whether two entries have the same IMDb or TVDB ID. A deleted
+// show is often added to TMDB again, and deleted again.
+func sameShow(a, b model.Content) bool {
+	return slices.ContainsFunc(a.Attributes, func(x model.ContentAttribute) bool {
+		return x.Key == "id" && (x.Source == model.SourceImdb || x.Source == model.SourceTvdb) &&
+			slices.ContainsFunc(b.Attributes, func(y model.ContentAttribute) bool {
+				return x.Source == y.Source && x.Key == y.Key && x.Value == y.Value
+			})
+	})
 }
 
 // onAir reports whether a show ran in the given year. Zero means unknown. A
