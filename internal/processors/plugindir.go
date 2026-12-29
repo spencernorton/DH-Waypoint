@@ -3,6 +3,8 @@ package processors
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	v1 "github.com/spencernorton/DH-Waypoint/processorapi/v1"
 	"gopkg.in/yaml.v3"
@@ -34,14 +37,21 @@ import (
 // call. Registrations created through the operator API are never
 // modified or removed by directory sync; if a file claims an ID the
 // API already owns with different settings, the file is skipped and
-// the conflict is logged. File ownership is tracked in process
-// memory, so a file deleted while the core is stopped leaves its
-// registration in place until it is removed via the API or a sync
-// run that still remembers owning it.
+// the conflict is logged. Ownership is the registration's own source
+// ("file" or "api"), so it survives a restart.
+//
+// Two things never deregister a plugin: a directory that is missing or
+// unreadable, and the processor that the serving policy requires, whose
+// approvals would be lost. The latter is removed through the API only.
 
 const defaultPluginPriority = 100
+const maxPluginFiles = 64
+const pluginSyncInterval = 30 * time.Second
 
 var pluginIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,95}$`)
+
+// declaredID finds the ID of a file that does not parse.
+var declaredID = regexp.MustCompile(`(?m)^["']?id["']?[ \t]*:[ \t]+["']?([a-zA-Z0-9][a-zA-Z0-9._+-]{0,95})`)
 
 // PluginFile is one parsed `<id>.plugin.yml` declaration.
 type PluginFile struct {
@@ -81,14 +91,22 @@ func pluginIDFromPath(path string) string {
 // keys are an error: a misspelled setting must fail loudly here rather
 // than be silently ignored at runtime.
 func ParsePluginFile(path string) (PluginFile, error) {
-	data, err := os.ReadFile(path)
+	data, err := readPluginFile(path)
 	if err != nil {
 		return PluginFile{}, err
 	}
-	if len(data) > 64*1024 {
-		return PluginFile{}, fmt.Errorf("%s: plugin file exceeds 64 KiB", path)
-	}
 	return parsePluginFile(path, data)
+}
+
+func readPluginFile(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > 64*1024 {
+		return nil, fmt.Errorf("%s: plugin file exceeds 64 KiB", path)
+	}
+	return data, nil
 }
 
 func parsePluginFile(path string, data []byte) (PluginFile, error) {
@@ -134,6 +152,10 @@ func parsePluginFile(path string, data []byte) (PluginFile, error) {
 	configJSON, err := json.Marshal(config)
 	if err != nil {
 		return PluginFile{}, fmt.Errorf("%s: configuration: %w", path, err)
+	}
+	var plainConfig any
+	if err := json.Unmarshal(configJSON, &plainConfig); err != nil || containsCredentials(plainConfig) {
+		return PluginFile{}, fmt.Errorf("%s: configuration must not contain credentials; name a variable in auth_env", path)
 	}
 
 	var selector *v1.Selector
@@ -197,41 +219,42 @@ func normalizedDriver(driver string) string {
 // Matches reports whether the registry entry already carries exactly
 // the deployment settings this file declares.
 func (f PluginFile) Matches(e Entry) bool {
-	if e.Source != "file" || e.LastError == "service_identity_mismatch" {
-		return false
+	return e.Source == "file" && e.LastError != "service_identity_mismatch" && f.sameSettings(e)
+}
+
+func (f PluginFile) sameSettings(e Entry) bool {
+	return f.sameDeployment(e) &&
+		e.Mode == f.write.Mode &&
+		e.State == f.write.State &&
+		e.Priority == f.write.Priority &&
+		sameSelector(e.Selector, f.selector) &&
+		sameLearning(e.Learning, f.learning)
+}
+
+// sameDeployment ignores the settings that Control can change without
+// registering the plugin again.
+func (f PluginFile) sameDeployment(e Entry) bool {
+	return e.ID == f.ID &&
+		normalizedDriver(e.Driver) == normalizedDriver(f.write.Driver) &&
+		e.Endpoint == f.write.Endpoint &&
+		e.AuthEnv == f.write.AuthEnv &&
+		bytes.Equal(canonical(e.Configuration), canonical(f.write.Configuration))
+}
+
+func sameSelector(a, b *v1.Selector) bool {
+	if a.IsEmpty() || b.IsEmpty() {
+		return a.IsEmpty() && b.IsEmpty()
 	}
-	if e.ID != f.ID ||
-		normalizedDriver(e.Driver) != normalizedDriver(f.write.Driver) ||
-		e.Endpoint != f.write.Endpoint ||
-		e.AuthEnv != f.write.AuthEnv ||
-		e.Mode != f.write.Mode ||
-		e.State != f.write.State ||
-		e.Priority != f.write.Priority {
-		return false
+	return digest(a) == digest(b)
+}
+
+// The registry keeps no settings of a switched-off learning section.
+func sameLearning(a, b *v1.LearningConfig) bool {
+	aOn, bOn := a != nil && a.Enabled, b != nil && b.Enabled
+	if !aOn || !bOn {
+		return aOn == bOn
 	}
-	if !bytes.Equal(canonical(e.Configuration), canonical(f.write.Configuration)) {
-		return false
-	}
-	entryLearnEmpty := e.Learning == nil || (!e.Learning.Enabled && e.Learning.Mode == "" && len(e.Learning.AcceptedTiers) == 0 && !e.Learning.PushEnabled)
-	fileLearnEmpty := f.learning == nil || (!f.learning.Enabled && f.learning.Mode == "" && len(f.learning.AcceptedTiers) == 0 && !f.learning.PushEnabled)
-	if entryLearnEmpty != fileLearnEmpty {
-		return false
-	}
-	if !entryLearnEmpty {
-		entryLearn, _ := json.Marshal(e.Learning)
-		fileLearn, _ := json.Marshal(f.learning)
-		if !bytes.Equal(entryLearn, fileLearn) {
-			return false
-		}
-	}
-	entrySel, _ := json.Marshal(e.Selector)
-	fileSel, _ := json.Marshal(f.selector)
-	entryEmpty := e.Selector.IsEmpty()
-	fileEmpty := f.selector.IsEmpty()
-	if entryEmpty && fileEmpty {
-		return true
-	}
-	return bytes.Equal(entrySel, fileSel)
+	return digest(a) == digest(b)
 }
 
 // LoadPluginDir parses every `*.plugin.yml`/`*.plugin.yaml` in dir. A
@@ -239,59 +262,99 @@ func (f PluginFile) Matches(e Entry) bool {
 // to parse are skipped and reported in the returned error; valid
 // files are still returned.
 func LoadPluginDir(dir string) ([]PluginFile, error) {
-	specs, _, err := loadPluginDir(dir)
-	return specs, err
+	if dir == "" {
+		return nil, nil
+	}
+	files, err := scanPluginDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var specs []PluginFile
+	var errs []error
+	for _, f := range files {
+		if f.err != nil {
+			errs = append(errs, f.err)
+			continue
+		}
+		specs = append(specs, f.spec)
+	}
+	return specs, errors.Join(errs...)
 }
 
-func loadPluginDir(dir string) ([]PluginFile, map[string]bool, error) {
-	present := map[string]bool{}
-	if dir == "" {
-		return nil, present, nil
-	}
+// scannedPlugin is one plugin file as found on disk. When the file does not
+// parse, id is what it seems to declare, or its name if guessed is set.
+type scannedPlugin struct {
+	id, name string
+	data     []byte
+	spec     PluginFile
+	err      error
+	guessed  bool
+}
+
+func (f scannedPlugin) revision() string {
+	sum := sha256.Sum256(f.data)
+	return hex.EncodeToString(sum[:])
+}
+
+func scanPluginDir(dir string) ([]scannedPlugin, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, present, nil
-		}
-		return nil, present, err
+		return nil, err
 	}
 	names := []string{}
 	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		name := e.Name()
-		if strings.HasSuffix(name, ".plugin.yml") || strings.HasSuffix(name, ".plugin.yaml") {
+		if name := e.Name(); !e.IsDir() && (strings.HasSuffix(name, ".plugin.yml") || strings.HasSuffix(name, ".plugin.yaml")) {
 			names = append(names, name)
 		}
 	}
 	sort.Strings(names)
-	if len(names) > 64 {
-		names = names[:64]
-	}
-
-	var specs []PluginFile
-	var errs []error
-	seen := map[string]string{}
-	for _, name := range names {
+	files := make([]scannedPlugin, 0, len(names))
+	first := map[string]int{}
+	for i, name := range names {
 		path := filepath.Join(dir, name)
-		// The would-be ID counts as present even when the file fails
-		// to parse, so a typo mid-edit never deregisters a plugin.
-		present[pluginIDFromPath(path)] = true
-		spec, err := ParsePluginFile(path)
-		if err != nil {
-			errs = append(errs, err)
+		f := scannedPlugin{name: name, id: pluginIDFromPath(path)}
+		if i >= maxPluginFiles {
+			f.err = fmt.Errorf("%s: more than %d plugin files", path, maxPluginFiles)
+			f.guessed = true
+			files = append(files, f)
 			continue
 		}
-		present[spec.ID] = true
-		if other, dup := seen[spec.ID]; dup {
-			errs = append(errs, fmt.Errorf("%s: duplicate plugin id %q also declared in %s", path, spec.ID, other))
-			continue
+		if f.data, f.err = readPluginFile(path); f.err == nil {
+			f.spec, f.err = parsePluginFile(path, f.data)
 		}
-		seen[spec.ID] = path
-		specs = append(specs, spec)
+		if f.err != nil {
+			f.guessed = true
+			if m := declaredID.FindSubmatch(f.data); m != nil {
+				f.id, f.guessed = string(m[1]), false
+			}
+		} else {
+			f.id = f.spec.ID
+			if at, dup := first[f.id]; dup {
+				// Neither file wins: which one is meant is not for the name to say.
+				f.err = fmt.Errorf("%s: duplicate plugin id %q also declared in %s", path, f.id, files[at].name)
+				if files[at].err == nil {
+					files[at].err = fmt.Errorf("%s: duplicate plugin id %q also declared in %s", filepath.Join(dir, files[at].name), f.id, name)
+				}
+			} else {
+				first[f.id] = len(files)
+			}
+		}
+		files = append(files, f)
 	}
-	return specs, present, errors.Join(errs...)
+	return files, nil
+}
+
+// lockPlugins lets one folder sync or operator change work on the files at a time.
+func (s *Store) lockPlugins(ctx context.Context) (func(), error) {
+	select {
+	case s.plugins.gate <- struct{}{}:
+		return func() { <-s.plugins.gate }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // SyncPluginDir reconciles the plugins directory into the registry.
@@ -302,14 +365,18 @@ func (s *Store) SyncPluginDir(ctx context.Context) error {
 	if dir == "" {
 		return nil
 	}
-	specs, present, loadErr := loadPluginDir(dir)
-
-	s.pluginMu.Lock()
-	if s.pluginOwned == nil {
-		s.pluginOwned = map[string]bool{}
+	unlock, err := s.lockPlugins(ctx)
+	if err != nil {
+		return err
 	}
-	s.pluginMu.Unlock()
-
+	defer unlock()
+	files, err := scanPluginDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	current, err := s.Entries(ctx)
 	if err != nil {
 		return err
@@ -320,91 +387,114 @@ func (s *Store) SyncPluginDir(ctx context.Context) error {
 	}
 
 	var errs []error
-	if loadErr != nil {
-		errs = append(errs, loadErr)
+	failures := map[string]pluginFailure{}
+	// An unreadable file keeps its plugin: a typo while editing must not
+	// deregister it. If it does not even show its ID, as while an editor is
+	// writing it, nothing is deregistered for lack of a file.
+	keep := map[string]bool{}
+	unclear := false
+	for _, f := range files {
+		if f.err != nil {
+			errs = append(errs, f.err)
+			keep[f.id] = true
+			unclear = unclear || f.guessed
+			continue
+		}
+		var entry *Entry
+		if e, exists := byID[f.id]; exists {
+			entry = &e
+			if e.Source != "file" {
+				if f.spec.Enabled && !f.spec.sameSettings(e) {
+					s.log().Warnw("plugin file conflicts with API-managed registration; file skipped",
+						"plugin", f.id, "file", f.spec.Path)
+				}
+				continue
+			}
+		}
+		keep[f.id] = true
+		if err := s.applyPluginFile(ctx, f.spec, entry); err != nil {
+			errs = append(errs, fmt.Errorf("plugin %s (%s): %w", f.id, f.spec.Path, err))
+			failures[f.id] = pluginFailure{revision: f.revision(), reason: rejection(err)}
+		}
 	}
-
-	desired := map[string]bool{}
-	for _, spec := range specs {
-		if !spec.Enabled {
-			continue
-		}
-		desired[spec.ID] = true
-		entry, exists := byID[spec.ID]
-		if exists && spec.Matches(entry) {
-			s.markPluginOwned(spec.ID)
-			continue
-		}
-		if exists && entry.Source != "file" && !s.isPluginOwned(spec.ID) {
-			s.log().Warnw("plugin file conflicts with API-managed registration; file skipped",
-				"plugin", spec.ID, "file", spec.Path)
-			continue
-		}
-		write := spec.Write()
-		if exists {
-			write.ExpectedGeneration = entry.Generation
-		}
-		if _, err := s.RegisterSource(ctx, spec.ID, write, "file"); err != nil {
-			errs = append(errs, fmt.Errorf("plugin %s (%s): %w", spec.ID, spec.Path, err))
-			continue
-		}
-		s.markPluginOwned(spec.ID)
-	}
-
-	// Deregister file-managed plugins whose file was removed or
-	// disabled. IDs still present on disk (even unparsable) are kept.
-	// Ownership unions the persisted registry source (survives
-	// restarts) with this process's marks.
-	s.pluginMu.Lock()
-	ownedSet := make(map[string]bool, len(s.pluginOwned))
-	for id := range s.pluginOwned {
-		ownedSet[id] = true
-	}
-	s.pluginMu.Unlock()
 	for _, e := range current {
-		if e.Source == "file" {
-			ownedSet[e.ID] = true
-		}
-	}
-	owned := make([]string, 0, len(ownedSet))
-	for id := range ownedSet {
-		owned = append(owned, id)
-	}
-	for _, id := range owned {
-		if desired[id] || present[id] {
+		if e.Source != "file" || keep[e.ID] || unclear {
 			continue
 		}
-		entry, exists := byID[id]
-		if !exists {
-			s.unmarkPluginOwned(id)
-			continue
+		if err := s.removeFilePlugin(ctx, e); err != nil {
+			errs = append(errs, fmt.Errorf("plugin %s deregister: %w", e.ID, err))
 		}
-		if err := s.Remove(ctx, id, entry.Generation); err != nil {
-			errs = append(errs, fmt.Errorf("plugin %s deregister: %w", id, err))
-			continue
-		}
-		s.unmarkPluginOwned(id)
 	}
+	s.plugins.setFailures(failures)
 	return errors.Join(errs...)
 }
 
-func (s *Store) markPluginOwned(id string) {
-	s.pluginMu.Lock()
-	defer s.pluginMu.Unlock()
-	if s.pluginOwned == nil {
-		s.pluginOwned = map[string]bool{}
+// applyPluginFile makes the registration carry the file's settings. entry is
+// the file-managed registration of the same ID, or nil.
+func (s *Store) applyPluginFile(ctx context.Context, f PluginFile, entry *Entry) error {
+	if !f.Enabled {
+		if entry == nil {
+			return nil
+		}
+		return s.removeFilePlugin(ctx, *entry)
 	}
-	s.pluginOwned[id] = true
+	if entry == nil {
+		_, err := s.RegisterSource(ctx, f.ID, f.Write(), "file")
+		return err
+	}
+	if f.Matches(*entry) {
+		return nil
+	}
+	if s.serviceReplaced(ctx, *entry) || !f.sameDeployment(*entry) {
+		write := f.Write()
+		write.ExpectedGeneration = entry.Generation
+		_, err := s.RegisterSource(ctx, f.ID, write, "file")
+		return err
+	}
+	// Control keeps the execution generation, and with it every accepted
+	// result, where the change allows that.
+	c := v1.RegistryControl{ExpectedGeneration: entry.Generation}
+	if entry.State != f.write.State {
+		c.State = &f.write.State
+	}
+	if entry.Mode != f.write.Mode {
+		c.Mode = &f.write.Mode
+	}
+	if entry.Priority != f.write.Priority {
+		c.Priority = &f.write.Priority
+	}
+	if !sameSelector(entry.Selector, f.selector) {
+		if c.Selector = f.selector; c.Selector == nil {
+			c.Selector = &v1.Selector{}
+		}
+	}
+	if !sameLearning(entry.Learning, f.learning) {
+		if c.Learning = f.learning; c.Learning == nil {
+			c.Learning = &v1.LearningConfig{}
+		}
+	}
+	return s.control(ctx, f.ID, c, "file")
 }
 
-func (s *Store) unmarkPluginOwned(id string) {
-	s.pluginMu.Lock()
-	defer s.pluginMu.Unlock()
-	delete(s.pluginOwned, id)
+// serviceReplaced confirms a mismatch that the last health check recorded,
+// because registering an unchanged service again would discard its results.
+func (s *Store) serviceReplaced(ctx context.Context, e Entry) bool {
+	if e.LastError != "service_identity_mismatch" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.cfg.RequestTimeout)
+	defer cancel()
+	now, err := s.transport.Status(ctx, e.Endpoint, e.AuthEnv)
+	return err != nil || now.Processor != e.Manifest.Processor || now.Contract != e.Manifest.Contract
 }
 
-func (s *Store) isPluginOwned(id string) bool {
-	s.pluginMu.Lock()
-	defer s.pluginMu.Unlock()
-	return s.pluginOwned[id]
+func (s *Store) removeFilePlugin(ctx context.Context, e Entry) error {
+	if s.publicationRequired(e.ID) {
+		return ErrPublicationRequired
+	}
+	return s.Remove(ctx, e.ID, e.Generation)
+}
+
+func (s *Store) publicationRequired(id string) bool {
+	return s.publication.RequiredProcessor != "" && s.publication.RequiredProcessor == id
 }

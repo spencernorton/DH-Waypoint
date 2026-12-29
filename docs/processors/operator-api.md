@@ -21,11 +21,27 @@ Model credentials never enter this API or the core configuration.
   `mode` shadow records proposed results without catalogue writes; apply permits
   only core-supported, validated applications. Default to shadow in clients.
 - `PATCH /registry/:id` accepts `RegistryControl`: expected_generation plus
-  only the supplied state/mode/priority/selector/learning fields. All
-  deployment settings are preserved. Priority (0–1000) reorders future job
-  plans only; frozen plans keep their order.
+  only the supplied state/mode/priority/selector/learning/configuration fields.
+  All other settings are preserved. Priority (0–1000) reorders future job
+  plans only; frozen plans keep their order. `configuration` is a complete
+  replacement and is checked like a registration, against the same service
+  version. A plugin defined by a [plugin file](plugin-files.md) answers 409
+  `managed_by_file`; change it through `/plugins/:id`.
 - `DELETE /registry/:id?expected_generation=N` removes registration and cancels
   obsolete work. Receipts and already-applied facts are retained.
+- `PUT /order` accepts `OrderWrite`: every registered ID once, first to last, and
+  the current generation of each. It permutes the priorities already in use
+  (or numbers them 10, 20, … when two are equal), so nothing but the order
+  changes: execution generations and accepted results stay. Answers `Order`.
+- `GET /plugins` returns `PluginFolder`: the [plugins directory](plugin-files.md),
+  whether it is writable, and each file with its settings, `revision` and
+  `sync` (`in_sync`, `pending`, `disabled`, `invalid`, `failed`, `conflict`).
+- `POST /plugins/sync` reads the directory now and returns the same.
+- `PATCH /plugins/:id` accepts `PluginControl`: expected_revision plus only the
+  supplied enabled/state/mode/priority/selector/learning/configuration fields.
+  It edits the file, keeps its comments, applies it at once and returns the
+  new `PluginFile`. If the plugin cannot be registered with the new settings,
+  the file is put back. Pausing a plugin that is not registered always works.
 - `GET /jobs?limit=50&cursor=<opaque>` returns `{items: [...], next_cursor: ...}`.
   Limit is at most 100. Optional processor_id filters pipelines containing that
   participant before pagination. Summaries identify the current step (last step
@@ -52,7 +68,10 @@ Model credentials never enter this API or the core configuration.
 Registry operations are synchronous and bounded, so there is no asynchronous
 operation queue to poll. 400 denotes invalid input, 401 unauthorized, 404 absent,
 409 revision conflict, 422 incompatible/unready service, 503 unavailable storage
-or disabled administration. Responses never include transport credentials.
+or disabled administration. The body is `{"error": code, "detail": code}`; for a
+rejected registration, `detail` is the reason, such as `service_unavailable`,
+`configuration_schema_mismatch` or `invalid_regex`. Responses never include
+transport credentials.
 
 ## Status and measurement semantics
 
@@ -62,6 +81,15 @@ nullable and requires a matching live version observation. Desired `mode` and
 `state` are distinct from observed `operating_mode`, `health` and `readiness`.
 Configuration and auth_env are returned as persisted settings for exact
 acknowledgement reconciliation. auth_env is only a dedicated credential reference.
+`configuration_schema` is the JSON Schema of `configuration`, from the service's
+manifest or for the built-in driver. `source` is `file` for a plugin that a plugin
+file defines and `api` otherwise. `publication_required` marks the processor named
+by `SERVING_REQUIRED_PROCESSOR`: releases are listed only while it is active in
+apply mode, so pausing it, switching it to shadow or changing its selector,
+learning or configuration hides them until it has reviewed them again. Draining it
+hides them only until it is active again; draining any plugin stops new work for
+the whole pipeline. New releases may add status fields: ignore the ones you do
+not know.
 Core readiness is database/core availability; optional failures never make it
 unready. A removed plugin does not remain installed just because history exists.
 

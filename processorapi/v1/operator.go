@@ -34,7 +34,13 @@ type Measurement struct {
 	UnavailableReason string   `json:"unavailable_reason"`
 }
 type ProcessorStatus struct {
+	// Source is "api", or "file" for a plugin defined in the plugins directory.
+	Source string `json:"source"`
+	// PublicationRequired marks the processor whose approval the serving
+	// policy requires before a release is shown.
+	PublicationRequired bool                   `json:"publication_required"`
 	Configuration       json.RawMessage        `json:"configuration"`
+	ConfigurationSchema json.RawMessage        `json:"configuration_schema"`
 	AuthEnv             string                 `json:"auth_env"`
 	Driver              string                 `json:"driver,omitempty"`
 	Selector            *Selector              `json:"selector,omitempty"`
@@ -80,7 +86,8 @@ type Status struct {
 // RegistryControl changes only supplied lifecycle fields; all deployment fields
 // are retained. It uses the same generation CAS as registration. A priority
 // change reorders future job plans only; frozen plans keep their order and no
-// execution generation is invalidated.
+// execution generation is invalidated. Configuration is a complete replacement:
+// it is checked like a registration and starts a new execution generation.
 type RegistryControl struct {
 	ExpectedGeneration int64           `json:"expected_generation"`
 	State              *string         `json:"state,omitempty"`
@@ -88,6 +95,7 @@ type RegistryControl struct {
 	Priority           *int            `json:"priority,omitempty"`
 	Selector           *Selector       `json:"selector,omitempty"`
 	Learning           *LearningConfig `json:"learning,omitempty"`
+	Configuration      json.RawMessage `json:"configuration,omitempty"`
 }
 
 // JobSummary describes the current step (last step for terminal jobs). Results
