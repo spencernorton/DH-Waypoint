@@ -1,5 +1,11 @@
 # Changelog
 
+## 7.8.4 — 2026-12-29
+
+- Choose between several stored shows of the same name that TMDB has deleted. A second one was enough for a release to get no match, so `ADMISSION_MODE=mapped_only` left it out. In 7.8.3 this also applied when TMDB lists a planned show of that name. The show that fits better is now used, by the same rule as for shows that TMDB still lists. Entries with the same IMDb or TVDB ID count as one show, because a deleted show is often added to TMDB again and deleted again.
+
+To correct stored titles, run `dh-waypoint rematch` on them after the upgrade.
+
 ## 7.8.3 — 2026-12-29
 
 - Keep releases with their show when TMDB has deleted its entry and lists another show of the same name that is only planned, or was not on air at the time. Such a show took over new releases that name a season, for example `Lantern Cup 2026x19 …`. The entry that DH-Waypoint has stored now stays in use.
