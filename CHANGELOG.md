@@ -1,5 +1,11 @@
 # Changelog
 
+## 7.8.3 — 2026-12-29
+
+- Keep releases with their show when TMDB has deleted its entry and lists another show of the same name that is only planned, or was not on air at the time. Such a show took over new releases that name a season, for example `Lantern Cup 2026x19 …`. The entry that DH-Waypoint has stored now stays in use.
+
+To correct stored titles, run `dh-waypoint rematch` on them after the upgrade.
+
 ## 7.8.2 — 2026-12-29
 
 - Match yearly events to their own catalogue entry. A processor usually calls the recording of a show or a fight night a series. The check that then looks for a film of exactly that name did not allow for the year at the end of the catalogue title (`Lantern Night 2026`), so with `ADMISSION_MODE=mapped_only` such releases were left out.
