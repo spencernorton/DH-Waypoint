@@ -995,3 +995,163 @@ func TestMapperLiveTMDBAmbiguousMovieTieBlocksCrossTypeFallback(t *testing.T) {
 	})
 	require.ErrorIs(t, err, classification.ErrUnmatched, "live-TMDB ambiguous movie tie must block Pass 4 TV fallback")
 }
+
+func TestMapperSeriesToFilmFallbackGuards(t *testing.T) {
+	t.Parallel()
+	local := &countingLocalSearch{
+		byTitle: map[string]model.Content{
+			"Harbor Racing":    {Type: model.ContentTypeMovie, Source: "tmdb", ID: "5010", Title: "Harbor Racing", ReleaseYear: 2025},
+			"Northport Lights": {Type: model.ContentTypeMovie, Source: "tmdb", ID: "5011", Title: "Northport Lights", ReleaseYear: 2019},
+			"Northport":        {Type: model.ContentTypeMovie, Source: "tmdb", ID: "5012", Title: "Northport", ReleaseYear: 1976},
+			"Silver Bay":       {Type: model.ContentTypeMovie, Source: "tmdb", ID: "5013", Title: "Silver Bay", ReleaseYear: 2015},
+			"Lantern Road":     {Type: model.ContentTypeMovie, Source: "tmdb", ID: "5014", Title: "Lantern Road", ReleaseYear: 2011},
+			"Quiet Harbor":     {Type: model.ContentTypeMovie, Source: "tmdb", ID: "5015", Title: "Quiet Harbor", ReleaseYear: 2018},
+			"Complete Signal":  {Type: model.ContentTypeMovie, Source: "tmdb", ID: "5016", Title: "Complete Signal", ReleaseYear: 2024},
+			"Four Seasons":     {Type: model.ContentTypeMovie, Source: "tmdb", ID: "5017", Title: "Four Seasons", ReleaseYear: 2016},
+		},
+	}
+	mapper := &VideoCatalogMapper{Local: local}
+
+	cases := []struct {
+		label      string
+		name       string
+		wantMovie  string // empty means must refuse (ErrUnmatched)
+		wantPassed bool
+	}{
+		// Blocked by (a): series markers strongTVMarkerRe misses.
+		{"complete_after_year", "Northport Lights 2019 Complete 1080p WEB-DL", "", false},
+		{"complete_after_year_dots", "Northport.Lights.2019.COMPLETE.720p.BluRay", "", false},
+		{"complete_series", "Northport Lights 2019 Complete Series 1080p", "", false},
+		{"tv_series", "Northport Lights (2019) TV Series 1080p", "", false},
+		{"mini_series_hyphen", "Northport Lights 2019 Mini-Series 1080p", "", false},
+		{"miniseries_joined", "Northport Lights 2019 Miniseries 1080p", "", false},
+		{"seasons_word", "Northport Lights 2019 Seasons 1080p", "", false},
+		{"seasons_before_year", "Northport Lights Seasons 1-3 2019 1080p", "", false},
+		{"seasons_numbered", "Northport Lights (2019) 4 Seasons 720p", "", false},
+		{"year_range_parens", "Northport (1976-1978) 1080p BluRay", "", false},
+		{"year_range_spaced", "Northport 1976 - 1978 720p", "", false},
+		{"open_year_range_space", "Silver Bay (2015 -) 1080p WEB-DL", "", false},
+		{"open_year_range_tight", "Silver Bay (2015-) 720p", "", false},
+		{"open_year_range_present", "Silver Bay (2015-present) 1080p", "", false},
+
+		// Blocked by (b): the name of a part after the year.
+		{"race_broadcast", "Harbor Racing 2025 R17 Northport Grand Prix 1080p", "", false},
+		{"race_qualifying_no_tech", "Harbor Racing 2025 Round 04 Qualifying", "", false},
+		{"race_tight_marker", "Harbor Racing 2025 1080p 17GP Northport", "", false},
+		{"tennis_match", "Harbor Racing 2025 Women's Singles 720p", "", false},
+		{"subtitle_episode_name", "Northport Lights 2019 The Long Return Home 1080p WEB-DL", "", false},
+		{"sports_final_match", "Harbor Racing 2025 Final Race 720p", "", false},
+
+		// Allowed real-film shapes that must still pass series-to-film fallback.
+		{"film_extended_cut", "Northport Lights 2019 Extended Cut 1080p BluRay", "5011", true},
+		{"film_paren_year_brackets", "Northport Lights (2019) [720p] [WEBRip]", "5011", true},
+		{"film_ppv_576p", "Lantern.Road.2011.PPV.576p.x264-GRP", "5014", true},
+		{"film_bare_year", "Quiet Harbor 2018", "5015", true},
+		{"film_docu_tag", "Northport.Lights.2019.DOCU.1080p.WEB-DL.x264-GRP", "5011", true},
+		{"film_broadcaster_bbc", "Northport.Lights.2019.BBC.1080p.HDTV.x264-GRP", "5011", true},
+		{"film_broadcaster_amzn", "Northport.Lights.2019.AMZN.1080p.WEB-DL", "5011", true},
+		{"film_directors_cut", "Northport Lights 2019 Director's Cut 1080p BluRay", "5011", true},
+		{"film_complete_before_year", "Complete Signal 2024 1080p BluRay", "5016", true},
+		{"film_complete_disc", "Northport.Lights.2019.COMPLETE.UHD.BLURAY-GRP", "5011", true},
+		{"film_complete_disc_dvd", "Northport.Lights.2019.Complete.DVD9.PAL", "5011", true},
+		{"film_serial", "Northport.Lights.2019.(Serial-Complete).720p.x264-GRP", "5011", true},
+		{"film_seasons_in_title", "Four Seasons 2016 1080p WEB-DL", "5017", true},
+		{"film_channel", "Northport Lights 2019 Lifetime 720p", "5011", true},
+		{"film_actor", "Northport Lights 2019 Mira Vance Drama 720p", "5011", true},
+		{"film_iptv_voiceover", "Northport Lights 2019 IPTVRip 2xMVO AVO", "5011", true},
+		{"film_dvd_region", "Northport.Lights.2019.R5.XviD-GRP", "5011", true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.label, func(t *testing.T) {
+			res, err := mapper.Map(context.Background(), MapCandidate{
+				Torrent:     model.Torrent{Name: tc.name},
+				ContentType: model.ContentTypeTvShow,
+			})
+			if !tc.wantPassed {
+				require.ErrorIs(t, err, classification.ErrUnmatched)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, model.ContentTypeMovie, res.Content.Type)
+			require.Equal(t, tc.wantMovie, res.Content.ID)
+		})
+	}
+}
+
+func TestMapperEventBroadcastGuards(t *testing.T) {
+	t.Parallel()
+	local := &countingLocalSearch{
+		byTitle: map[string]model.Content{
+			"Ready Player One": {Type: model.ContentTypeMovie, Source: "tmdb", ID: "6001", Title: "Ready Player One", ReleaseYear: 2018},
+			"Evil Dead Rise":   {Type: model.ContentTypeMovie, Source: "tmdb", ID: "6002", Title: "Evil Dead Rise", ReleaseYear: 2023},
+			"Being There":      {Type: model.ContentTypeMovie, Source: "tmdb", ID: "6003", Title: "Being There", ReleaseYear: 1979},
+			"Grand Prix":       {Type: model.ContentTypeMovie, Source: "tmdb", ID: "6004", Title: "Grand Prix", ReleaseYear: 1966},
+			"Another Round":    {Type: model.ContentTypeMovie, Source: "tmdb", ID: "6005", Title: "Another Round", ReleaseYear: 2020},
+			"Harbor Racing":    {Type: model.ContentTypeMovie, Source: "tmdb", ID: "6006", Title: "Harbor Racing", ReleaseYear: 2025},
+			"Harbor Tour":      {Type: model.ContentTypeMovie, Source: "tmdb", ID: "6007", Title: "Harbor Tour", ReleaseYear: 2026},
+		},
+		byID: map[string]model.Content{
+			"imdb:tt6006006": {Type: model.ContentTypeMovie, Source: "tmdb", ID: "6006", Title: "Harbor Racing", ReleaseYear: 2025},
+		},
+	}
+	mapper := &VideoCatalogMapper{Local: local}
+
+	// Must keep matching as films.
+	for _, tc := range []struct {
+		name   string
+		wantID string
+	}{
+		{"Ready.Player.One.2018.RACE.PROPER.2160p.UHD.BluRay.x265-GRP", "6001"},
+		{"Evil Dead Rise (2023) English 1080p HQ SPrint x264", "6002"},
+		{"Being.There.1979.720p.BluRay.x264-GP", "6003"},
+		{"Grand Prix 1966 1080p", "6004"},
+		{"Another Round 2020 1080p", "6005"},
+	} {
+		res, err := mapper.Map(context.Background(), MapCandidate{
+			Torrent:     model.Torrent{Name: tc.name},
+			ContentType: model.ContentTypeMovie,
+		})
+		require.NoError(t, err, tc.name)
+		require.Equal(t, model.ContentTypeMovie, res.Content.Type, tc.name)
+		require.Equal(t, tc.wantID, res.Content.ID, tc.name)
+	}
+
+	// Must stop matching films for both movie and tv_show candidates.
+	for _, name := range []string{
+		"Harbor Racing 2025 1080p Round 17 Race",
+		"Harbor Tour 2026 Stage Four Highlights 1080p",
+	} {
+		for _, ct := range []model.ContentType{model.ContentTypeMovie, model.ContentTypeTvShow} {
+			_, err := mapper.Map(context.Background(), MapCandidate{
+				Torrent:     model.Torrent{Name: name},
+				ContentType: ct,
+			})
+			require.ErrorIs(t, err, classification.ErrUnmatched, "ct=%s name=%s", ct, name)
+		}
+	}
+
+	// Explicit external ID (Pass 0) still attaches a film even with broadcast words.
+	extRes, err := mapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Harbor Racing 2025 1080p Round 17 Race {imdb-tt6006006}"},
+		ContentType: model.ContentTypeMovie,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "6006", extRes.Content.ID)
+	require.Equal(t, "ext_id_local", extRes.Strategy)
+
+	// Movie-typed broadcast may still fall back to a matching TV show via Pass 4.
+	tvLocal := &countingLocalSearch{
+		byTitle: map[string]model.Content{
+			"Harbor Racing": {Type: model.ContentTypeTvShow, Source: "tmdb", ID: "7006", Title: "Harbor Racing", ReleaseYear: 2025},
+		},
+	}
+	tvMapper := &VideoCatalogMapper{Local: tvLocal}
+	tvRes, err := tvMapper.Map(context.Background(), MapCandidate{
+		Torrent:     model.Torrent{Name: "Harbor Racing 2025 1080p Round 17 Race"},
+		ContentType: model.ContentTypeMovie,
+	})
+	require.NoError(t, err)
+	require.Equal(t, model.ContentTypeTvShow, tvRes.Content.Type)
+	require.Equal(t, "7006", tvRes.Content.ID)
+}

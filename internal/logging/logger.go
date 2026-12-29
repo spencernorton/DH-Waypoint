@@ -11,7 +11,23 @@ import (
 
 type Params struct {
 	fx.In
-	Config Config
+	Config  Config
+	CLIArgs []string `name:"cli_args" optional:"true"`
+}
+
+// stderrCommands lists CLI commands whose stdout carries machine-readable
+// output so application logs must go to stderr.
+var stderrCommands = map[string]struct{}{
+	"rematch": {},
+}
+
+func logOutput(cliArgs []string) *os.File {
+	if len(cliArgs) > 1 {
+		if _, ok := stderrCommands[cliArgs[1]]; ok {
+			return os.Stderr
+		}
+	}
+	return os.Stdout
 }
 
 type Result struct {
@@ -31,7 +47,7 @@ func New(params Params) Result {
 		encoder = zapcore.NewConsoleEncoder(consoleEncoderConfig)
 	}
 
-	writeSyncer := zapcore.AddSync(os.Stdout)
+	writeSyncer := zapcore.AddSync(logOutput(params.CLIArgs))
 
 	opts := []zap.Option{
 		zap.AddStacktrace(zapcore.ErrorLevel),

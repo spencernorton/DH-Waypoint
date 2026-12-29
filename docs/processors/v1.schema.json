@@ -57,6 +57,62 @@
       "required": [],
       "type": "object"
     },
+    "CatalogueMatch": {
+      "additionalProperties": false,
+      "properties": {
+        "adult": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "content_type": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "original_language": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "titles": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "votes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "year": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "source",
+        "id",
+        "content_type",
+        "titles"
+      ],
+      "type": "object"
+    },
     "CoreLivenessRequest": {
       "additionalProperties": false,
       "properties": {
@@ -837,8 +893,7 @@
         "version",
         "model_version",
         "policy_version",
-        "artifact_digest",
-        "capability_digests"
+        "artifact_digest"
       ],
       "type": "object"
     },
@@ -870,6 +925,16 @@
           "type": [
             "array",
             "null"
+          ]
+        },
+        "catalogue_match": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CatalogueMatch"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "deterministic": {

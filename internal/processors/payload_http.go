@@ -227,7 +227,8 @@ func (s *Store) issuePayloadLease(ctx context.Context, tx pgx.Tx, out payloadLea
 	out.LeaseID = hex.EncodeToString(nonce[:])
 	out.InfoHash = hex.EncodeToString(hash)
 	out.InfoHashV2 = src.InfoHashV2
-	out.Name, out.Size, out.FilesStatus, out.Files, out.ContentType = src.Name, src.Size, src.FilesStatus, src.Files, content.Type
+	// The same list validatePayloadEvidence compares.
+	out.Name, out.Size, out.FilesStatus, out.Files, out.ContentType = src.Name, src.Size, src.FilesStatus, src.realFiles(), content.Type
 	out.Claim, err = sourceClaim(src)
 	if err != nil {
 		return out, err

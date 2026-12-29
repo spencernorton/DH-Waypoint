@@ -78,6 +78,7 @@ func (c *RegistryProcessorCaller) ActiveProcessor(ctx context.Context) (Processo
 		ID:                  selected.ID,
 		Endpoint:            selected.Endpoint,
 		AuthEnv:             selected.AuthEnv,
+		Contract:            selected.Manifest.Contract,
 		Identity:            selected.Manifest.Processor,
 		Capabilities:        slices.Clone(selected.Manifest.Capabilities),
 		Features:            slices.Clone(selected.Manifest.Features),

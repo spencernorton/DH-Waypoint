@@ -15,6 +15,9 @@ import (
 
 const MaxBody = 262144
 
+// MaxCatalogueTitle bounds each CatalogueMatch title, in bytes.
+const MaxCatalogueTitle = 512
+
 var token = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,95}$`)
 var hash = regexp.MustCompile(`^[a-f0-9]{64}$`)
 var infohash = regexp.MustCompile(`^[a-f0-9]{40}$`)
@@ -148,6 +151,7 @@ func (l *LearningConfig) Validate() error {
 	}
 	return nil
 }
+
 var capDigestRe = regexp.MustCompile(`^[a-f0-9]{16,64}$`)
 
 func (c CapabilityDigests) Validate() error {
@@ -295,6 +299,23 @@ func (j Job) Validate() error {
 	}
 	if err := validateInputSourcesAndSwarm(j.Input.Sources, j.Input.Swarm); err != nil {
 		return err
+	}
+	return j.Input.CatalogueMatch.Validate()
+}
+
+// Validate checks the bounds of a catalogue match. A missing match is valid.
+func (m *CatalogueMatch) Validate() error {
+	if m == nil {
+		return nil
+	}
+	if m.Source == "" || len(m.Source) > 256 || m.ID == "" || len(m.ID) > 256 || !slices.Contains(ValidContentTypes, m.ContentType) ||
+		len(m.Titles) == 0 || len(m.Titles) > 2 || m.Year < 0 || m.Year > 9999 || len(m.OriginalLanguage) > 64 || m.Votes != nil && (*m.Votes < 0 || *m.Votes > math.MaxInt32) {
+		return errors.New("invalid_catalogue_match")
+	}
+	for _, title := range m.Titles {
+		if title == "" || len(title) > MaxCatalogueTitle {
+			return errors.New("invalid_catalogue_match")
+		}
 	}
 	return nil
 }

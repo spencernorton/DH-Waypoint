@@ -1,5 +1,16 @@
 # Changelog
 
+## 7.8.0 — 2026-12-29
+
+- Review older torrents whose stored file list still contains BitTorrent padding files. They were refused as incomplete or inconsistent, because the padding was counted like real files. Queue them again after the upgrade, or let the regular pass reach them.
+- List English-original films and series that the model calls anime without requiring proof of an English dub. An American cartoon needs no dub, but was hidden as `unknown_dub`. The upgrade corrects the stored reviews (`migrations/00117_english_original_not_anime.sql`), and `CommitMapped` no longer stores such a title as anime unless a known fansub group released it.
+- Send processors that advertise `catalogue_match_v1` the catalogue work a stored release is matched to: source, ID, titles, year, original language, adult flag and vote count. Other processors receive exactly the same input as before.
+- Replace the old match when a torrent is matched again. It kept both, so a release could be listed under two works.
+- Leave the release date of a film empty when its name has only a year. It was stored as 30 November of the year before.
+- Do not match a series to a film of the same name if the release name says it is a series (`Complete Series`, `Mini-Series`, `Seasons`, a range of years) or names a part of one after the year, such as an episode or two players. A name that says it is a sports broadcast, as in `Event 2025 Round 18 Race`, is never matched to a film by its title. Whole seasons and broadcasts were listed under unrelated films.
+- Admit new torrents that have only a BitTorrent v2 hash. `ADMISSION_MODE=mapped_only` sent them under the v1 contract, which refuses such hashes, so none was listed. They now go to `/v2/process` of a processor that registers with `dh-waypoint.processor.v2`; without one they are left out at once instead of being tried again.
+- Add `dh-waypoint rematch` to correct stored matches: it matches titles again with the present rules, attaches a given work, or removes a wrong match and keeps the title listed by name. It reads and writes JSON lines, and changes nothing without `--apply`. See [Operations](docs/OPERATIONS.md#rematching-stored-titles).
+
 ## 7.7.0 — 2026-12-29
 
 - Let an admin interface control every plugin through the operator API. `GET /plugins` lists the plugins directory with the settings, file revision and sync result of each file, `POST /plugins/sync` reads it at once instead of within 30 seconds, and `PATCH /plugins/:id` changes a file. A change keeps the file's comments, takes effect at once, and is undone if the plugin cannot be registered with it. The compose stacks still mount the directory read-only; remove `:ro` to allow changes.

@@ -15,8 +15,10 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/namepolicy"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	v1 "github.com/spencernorton/DH-Waypoint/processorapi/v1"
+	"math"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 )
@@ -78,6 +80,64 @@ type contentFact struct {
 	Source    *string        `json:"content_source"`
 	ContentID *string        `json:"content_id"`
 	Episodes  model.Episodes `json:"episodes"`
+}
+
+// isPadding reports whether an entry is a BEP 47 or BitComet padding file.
+// Rows stored before padding was left out of file lists still have them. The
+// stored row has no attr flag, so the path alone decides.
+func (f sourceFile) isPadding() bool {
+	return model.IsPaddingFile("", strings.Split(f.Path, "/"))
+}
+
+// smallestPiece is the smallest piece size in use.
+const smallestPiece = 16 << 10
+
+// realFiles returns the stored files without padding. Padding that the stored
+// size leaves out was verified when the torrent was read. Padding counted in
+// the size was not, so it has to follow another file and end on a piece
+// boundary as real padding does.
+func (s source) realFiles() []sourceFile {
+	if !slices.ContainsFunc(s.Files, sourceFile.isPadding) {
+		return s.Files
+	}
+	total, onBoundary := int64(0), map[int]bool{}
+	for i, f := range slices.SortedFunc(slices.Values(s.Files), func(a, b sourceFile) int { return a.Index - b.Index }) {
+		if f.Size < 0 || f.Size > math.MaxInt64-total {
+			total = -1
+			break
+		}
+		total += f.Size
+		onBoundary[f.Index] = f.Index == i && total > f.Size && total%smallestPiece == 0
+	}
+	return slices.DeleteFunc(slices.Clone(s.Files), func(f sourceFile) bool {
+		return f.isPadding() && (total != s.Size || onBoundary[f.Index])
+	})
+}
+
+// filesComplete reports whether every file of the torrent is stored. The
+// stored count includes the padding files in some rows and not in others.
+func (s source) filesComplete() bool {
+	if s.FilesStatus != "multi" || s.FileCount == nil {
+		return s.FilesStatus == "single"
+	}
+	n := int64(len(s.realFiles()))
+	return n > 0 && (*s.FileCount == n || *s.FileCount == int64(len(s.Files)))
+}
+
+// sizesAddUp reports whether the sizes of the stored files, with or without
+// the padding, add up to the size of the torrent.
+func (s source) sizesAddUp() bool {
+	total, padding := int64(0), int64(0)
+	for _, f := range s.Files {
+		if f.Size < 0 || f.Size > math.MaxInt64-total {
+			return false
+		}
+		total += f.Size
+		if f.isPadding() {
+			padding += f.Size
+		}
+	}
+	return s.Size == total || s.Size == total-padding
 }
 
 func readSource(ctx context.Context, tx pgx.Tx, hash []byte, lock bool) (source, json.RawMessage, error) {
@@ -223,11 +283,16 @@ func (s source) admittedByNames(p *namepolicy.Policy, hash []byte) bool {
 }
 func (s source) input(hash []byte, policy string, noiseV2 bool) v1.Input {
 	in := v1.Input{InfoHash: hex.EncodeToString(hash), Name: s.Name, Size: s.Size, FileCount: s.FileCount, Extension: s.Extension, Files: []v1.File{}, Candidates: []v1.Candidate{}, PriorResults: []v1.Result{}}
-	for _, f := range s.Files {
+	for _, f := range s.realFiles() {
 		in.Files = append(in.Files, v1.File{Path: f.Path, Size: f.Size})
 	}
 	sortFiles(in.Files)
-	in.FilesComplete = s.FilesStatus == "single" || (s.FilesStatus == "multi" && s.FileCount != nil && int64(len(s.Files)) == *s.FileCount)
+	in.FilesComplete = s.filesComplete()
+	if in.FilesComplete && len(in.Files) < len(s.Files) {
+		// Count what is sent, as for a new find.
+		n := int64(len(in.Files))
+		in.FileCount = &n
+	}
 	in.Deterministic.MatchingOutcome = "not_attempted"
 	in.Deterministic.ProcessingOutcome = "not_attempted"
 	if len(s.Contents) == 1 {
@@ -388,6 +453,44 @@ func (s *Store) swarmAndSources(ctx context.Context, tx pgx.Tx, hash []byte, nam
 		return sources, nil
 	}
 	return sources, &sw
+}
+
+// catalogueMatch reads the work the release's only content row is matched to.
+// Like the swarm hints it is best effort: nil without a match or a stored work.
+func catalogueMatch(ctx context.Context, tx pgx.Tx, src source) *v1.CatalogueMatch {
+	if len(src.Contents) != 1 {
+		return nil
+	}
+	var c contentFact
+	if err := json.Unmarshal(src.Contents[0], &c); err != nil || c.Type == nil || c.Source == nil || c.ContentID == nil {
+		return nil
+	}
+	m := v1.CatalogueMatch{Source: *c.Source, ID: *c.ContentID, ContentType: *c.Type, Titles: []string{}}
+	var title string
+	var original, language *string
+	if err := tx.QueryRow(ctx, `SELECT title,original_title,COALESCE(release_year,0),original_language,adult,vote_count FROM content WHERE type=$1 AND source=$2 AND id=$3`, m.ContentType, m.Source, m.ID).
+		Scan(&title, &original, &m.Year, &language, &m.Adult, &m.Votes); err != nil {
+		return nil
+	}
+	if original == nil {
+		original = &title
+	}
+	for _, t := range []string{title, *original} {
+		if len(t) > v1.MaxCatalogueTitle {
+			t = strings.ToValidUTF8(t[:v1.MaxCatalogueTitle], "")
+		}
+		if t != "" && !slices.Contains(m.Titles, t) {
+			m.Titles = append(m.Titles, t)
+		}
+	}
+	if language != nil {
+		m.OriginalLanguage = *language
+	}
+	// An odd catalogue row is left out rather than failing the job.
+	if m.Validate() != nil {
+		return nil
+	}
+	return &m
 }
 
 // publicTrackerURL admits only credential-free announce URLs. Query strings,

@@ -86,3 +86,94 @@ func TestEpisodesInWords(t *testing.T) {
 	}
 	require.Equal(t, "S01E02", EpisodesInWords(model.Torrent{Name: "Synthetic Orbit Part 2", Files: pack[1:]}).String(), "a sample is no episode")
 }
+
+func TestHasPartNameAfterYear(t *testing.T) {
+	t.Parallel()
+	for _, accepted := range []string{
+		"Harbor.Lights.2019.Retail.1080p.BluRay.x264-GRP",
+		"Harbor.Lights.2019.Custom.1080p.BluRay.x264-GRP",
+		"Harbor.Lights.2019.Festival.1080p.WEB-DL",
+		"Harbor.Lights.1999.25th.Anniversary.1080p.BluRay",
+		"Harbor.Lights.1999.25th.Anniversary.Edition.1080p.BluRay",
+		"Harbor.Lights.1999.Anniversary.Edition.1080p.BluRay",
+		"Orbita Sintetica 2012 AKA Synthetic Orbit 1080p BluRay",
+		"Orbita.Sintetica.2012.a.k.a.Synthetic.Orbit.1080p.BluRay",
+		"Orbita Sintetica 2012 Extended AKA Synthetic Orbit 1080p",
+		// A few unknown words are a channel, a group or an actor.
+		"Orbita Sintetica 2012 Osaka 1080p",
+		"Orbita Sintetica 2012 Extra Words AKA Synthetic Orbit 1080p",
+		"Harbor Lights 2019 Mira Vance Drama 720p",
+		"Harbor.Lights.2019.COMPLETE.UHD.BLURAY-GRP",
+		"Harbor.Lights.2019.IMAX.Enhanced.2160p.WEB-DL",
+		"Harbor Lights 2019 HDTVRip IPTV 2xMVO DVO AVO ENG ORIG",
+		"Harbor.Lights.2009.R5.XviD-GRP",
+		"Harbor.Lights.2019.Open.Matte.1080p.WEB-DL.DDP5.1-GP",
+		"Harbor Lights 2019 Final Cut 1080p",
+		"Harbor.Lights.2019.DVDRip.XviD-EPiSODE",
+		"Harbor Lights 1949 Theatrical Serial Chapters 01 to 15",
+		// Words before the year belong to the title, in any other script too.
+		"A Season of Matches 1980 1080p",
+		"Harbor Lights 2019 \u0422\u0438\u0445\u0430\u044f \u0433\u0430\u0432\u0430\u043d\u044c \u0438 \u0441\u0442\u0430\u0440\u044b\u0439 \u043c\u0430\u044f\u043a \u0443 \u043c\u043e\u0440\u044f 1080p",
+		"2019 Harbor Lights The Long Way Home 1080p",
+	} {
+		require.False(t, HasPartNameAfterYear(accepted), "should accept %q", accepted)
+	}
+	for _, rejected := range []string{
+		"Harbor Lights 2019 The Long Way Home 1080p",
+		"Harbor Racing 2025 Stage Four Highlights Northport 1080p",
+		"Harbor Racing 2025 1080p R17 Northport",
+		"Harbor Racing 2025 05GP Northport 1080p",
+		"Harbor.Open.2025.Men's.Singles.1080p",
+		"Harbor.Cup.2025.Harbor.vs.Northport.720p",
+		"Harbor Cup 2025 1st Test 720p",
+		"Harbor Tour 2025 Stage 12 1080p",
+		"Harbor Lights 2019 Season One 1080p",
+		"Harbor Lights 2019 1080p All Episodes",
+		"Harbor Lights 2019+-+Episode+194+-+Northport",
+		"Harbor Lights (2019) [BD 1080p] [Batch]",
+	} {
+		require.True(t, HasPartNameAfterYear(rejected), "should reject %q", rejected)
+	}
+}
+
+func TestHasEventBroadcastMarker(t *testing.T) {
+	t.Parallel()
+	for _, blocked := range []string{
+		"Harbor Racing 2025 1080p Round 17 Race",
+		"Harbor Racing 2025 1080p Round17",
+		"Harbor.Racing.2025.Round_04.Qualifying.720p",
+		"Harbor.League.2025.1080p.Matchday.12.WEB-DL",
+		"Harbor.League.2025.Gameweek-05.1080p",
+		"Harbor.League.2025.Matchweek8.720p",
+		"Harbor.Racing.2025.Northport.Grand.Prix.1080p",
+		"Harbor.Racing.2025.1080p.GrandPrix-GRP",
+		"Harbor.Racing.2025.1080p.Qualifying.x264",
+		"Harbor.Racing.2025.FP1.1080p",
+		"Harbor.Racing.2025.1080p.FP.4.WEB-DL",
+		"Harbor.Racing.2025.Free.Practice.2.1080p",
+		"Harbor.Racing.2025.FreePracticeThree.1080p",
+		"Harbor.Racing.2025.Practice.One.720p",
+		"Harbor.Racing.2025.1080p.Race.2.x264",
+		"Harbor.Racing.2025.RaceTwo.1080p",
+		"Harbor.Racing.2025.Pre-Race.1080p",
+		"Harbor.Racing.2025.PostQualifying.720p",
+		"Harbor.Racing.2025.Post.Sprint.1080p",
+		"Harbor.Cup.2025.Semi-Final.1080p",
+		"Harbor.Cup.2025.1080p.Quarterfinals.WEB-DL",
+		"Harbor Racing 2026 Stage Four Highlights 1080p",
+	} {
+		require.True(t, HasEventBroadcastMarker(blocked), "expected broadcast marker in %q", blocked)
+	}
+	for _, allowed := range []string{
+		"Ready.Player.One.2018.RACE.PROPER.2160p.UHD.BluRay.x265-GRP",
+		"Evil Dead Rise (2023) English 1080p HQ SPrint x264",
+		"Being.There.1979.720p.BluRay.x264-GP",
+		"Grand Prix 1966 1080p",
+		"Another Round 2020 1080p",
+		"Harbor.Lights.2020.1080p.Around.10.x264",
+		"Harbor.Lights.2020.Spotlight.1080p",
+		"Harbor.Lights.2020.FP10.1080p",
+	} {
+		require.False(t, HasEventBroadcastMarker(allowed), "unexpected broadcast marker in %q", allowed)
+	}
+}

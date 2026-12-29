@@ -40,7 +40,7 @@ func shape(t reflect.Type) map[string]any {
 						continue
 					}
 					properties[tag[0]] = shape(f.Type)
-					if !strings.Contains(f.Tag.Get("json"), "omitempty") && f.Type.Kind() != reflect.Pointer {
+					if !strings.Contains(f.Tag.Get("json"), "omit") && f.Type.Kind() != reflect.Pointer {
 						required = append(required, tag[0])
 					}
 				}

@@ -124,16 +124,22 @@ type inflightMapCall struct {
 }
 
 var (
-	procTrailingTechRe   = regexp.MustCompile(`(?i)[\s._-]+(?:2160p|1080p|720p|480p|576p|4k|uhd|hdr10\+?|hdr|bluray|blu-ray|bdrip|brrip|web-?dl|web-?rip|hdtv|dvdrip|hdrip|remux|x264|x265|h\.?264|h\.?265|hevc|av1|aac|ac3|dts|ddp?5\.?1|atmos|dual|multi|dub|sub|eng|english|extended|unrated|repack|proper|complete)\b.*$`)
-	procTrailingYearRe   = regexp.MustCompile(`[\s._(\[-]+((?:19|20)\d{2})[\s._)\]-]*$`)
-	procGenericTitleRe   = regexp.MustCompile(`(?i)^(?:season\s*\d+|s\d{1,2}|complete|episodes?|videos?|movies?|disc\s*\d+|extras?|unknown|untitled|sample|new\s+folder)$`)
-	extIMDbRe            = regexp.MustCompile(`(?i)\b(tt\d{7,9})\b`)
-	extTMDBRe            = regexp.MustCompile(`(?i)(?:^|[\s._(\[{/-])tmdb[\s._:=\-]+(\d{1,8})\b`)
-	extTVDBRe            = regexp.MustCompile(`(?i)(?:^|[\s._(\[{/-])tvdb[\s._:=\-]+(\d{1,8})\b`)
-	extIDTagStripRe      = regexp.MustCompile(`(?i)[\(\[\{]\s*(?:(?:imdb|tmdb|tvdb)[\s._:=\-]*(?:tt)?\d{1,9}|tt\d{7,9})\s*[\)\]\}]|\b(?:imdb[\s._:=\-]+)?tt\d{7,9}\b|(?:^|[\s._/-])(?:tmdb|tvdb)[\s._:=\-]+\d{1,8}\b`)
-	strongTVMarkerRe     = regexp.MustCompile(`(?i)(?:^|[\s._(\[{/\\-])(?:s\d{1,4}(?:e\d{1,4}(?:[e+-]\d{1,4})*|x\d{1,4})|e\d{2,4}(?:e\d{2,4})*|ep(?:s|isodes?)?[\s._-]*\d{1,4}|s?\d{1,2}x\d{2,3}|(?:complete|full|all|final)[\s._-]*seasons?|(?:complete|mini|limited|tv|web|anthology)[\s._-]*series|docuseries|(?:season|series|saison|staffel|stagione|temporada)[\s._-]*\d{1,3}|\d{1,2}(?:st|nd|rd|th)[\s._-]*season|cour[\s._-]*\d{1,2}|\d{1,3}[\s._-]*of[\s._-]*\d{1,3})(?:$|[\s._)\]}\[/(+&,\\-]|v\d|[a-d](?:$|[\s._)\]}\[/\\-]))`)
-	bareSeasonMarkerRe   = regexp.MustCompile(`(?i)(?:^|[\s._(\[{/\\-])s0*(\d{1,3})(?:$|[\s._)\]}\[/\\-])`)
-	crossTypeMoviePackRe = regexp.MustCompile(`(?i)(trilogy|d[iu]olog(?:y|ies)|quadrilogy|anthology|filmography|\bcollection\b|complete[\s._-]+(?:movies|films|collection)|\b\d+[- ._]?movies?\b)`)
+	procTrailingTechRe        = regexp.MustCompile(`(?i)[\s._-]+(?:2160p|1080p|720p|480p|576p|4k|uhd|hdr10\+?|hdr|bluray|blu-ray|bdrip|brrip|web-?dl|web-?rip|hdtv|dvdrip|hdrip|remux|x264|x265|h\.?264|h\.?265|hevc|av1|aac|ac3|dts|ddp?5\.?1|atmos|dual|multi|dub|sub|eng|english|extended|unrated|repack|proper|complete)\b.*$`)
+	procTrailingYearRe        = regexp.MustCompile(`[\s._(\[-]+((?:19|20)\d{2})[\s._)\]-]*$`)
+	procGenericTitleRe        = regexp.MustCompile(`(?i)^(?:season\s*\d+|s\d{1,2}|complete|episodes?|videos?|movies?|disc\s*\d+|extras?|unknown|untitled|sample|new\s+folder)$`)
+	extIMDbRe                 = regexp.MustCompile(`(?i)\b(tt\d{7,9})\b`)
+	extTMDBRe                 = regexp.MustCompile(`(?i)(?:^|[\s._(\[{/-])tmdb[\s._:=\-]+(\d{1,8})\b`)
+	extTVDBRe                 = regexp.MustCompile(`(?i)(?:^|[\s._(\[{/-])tvdb[\s._:=\-]+(\d{1,8})\b`)
+	extIDTagStripRe           = regexp.MustCompile(`(?i)[\(\[\{]\s*(?:(?:imdb|tmdb|tvdb)[\s._:=\-]*(?:tt)?\d{1,9}|tt\d{7,9})\s*[\)\]\}]|\b(?:imdb[\s._:=\-]+)?tt\d{7,9}\b|(?:^|[\s._/-])(?:tmdb|tvdb)[\s._:=\-]+\d{1,8}\b`)
+	strongTVMarkerRe          = regexp.MustCompile(`(?i)(?:^|[\s._(\[{/\\-])(?:s\d{1,4}(?:e\d{1,4}(?:[e+-]\d{1,4})*|x\d{1,4})|e\d{2,4}(?:e\d{2,4})*|ep(?:s|isodes?)?[\s._-]*\d{1,4}|s?\d{1,2}x\d{2,3}|(?:complete|full|all|final)[\s._-]*seasons?|(?:complete|mini|limited|tv|web|anthology)[\s._-]*series|docuseries|(?:season|series|saison|staffel|stagione|temporada)[\s._-]*\d{1,3}|\d{1,2}(?:st|nd|rd|th)[\s._-]*season|cour[\s._-]*\d{1,2}|\d{1,3}[\s._-]*of[\s._-]*\d{1,3})(?:$|[\s._)\]}\[/(+&,\\-]|v\d|[a-d](?:$|[\s._)\]}\[/\\-]))`)
+	bareSeasonMarkerRe        = regexp.MustCompile(`(?i)(?:^|[\s._(\[{/\\-])s0*(\d{1,3})(?:$|[\s._)\]}\[/\\-])`)
+	crossTypeMoviePackRe      = regexp.MustCompile(`(?i)(trilogy|d[iu]olog(?:y|ies)|quadrilogy|anthology|filmography|\bcollection\b|complete[\s._-]+(?:movies|films|collection)|\b\d+[- ._]?movies?\b)`)
+	seriesCompleteAfterYearRe = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:18|19|20)\d{2}(?:[^\pL\pN].*)?[^\pL\pN]complete(?:$|[^\pL\pN])`)
+	seriesWordMarkerRe        = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:(?:complete|tv)[\s._-]+series|mini[\s._-]*series|seasons[\s._-]*\d{1,2})(?:$|[^\pL\pN])`)
+	// completeFilmRe matches "complete" where it does not mean a series: a whole
+	// disc, or a serial, which the catalogues list as a film.
+	completeFilmRe    = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:complete[\s._-]+(?:uhd|m?blu[\s._-]?ray|bdmv|bd\d{0,3}|hd[\s._-]?dvd|m?dvd[r59]?|serial)|serial[\s._-]+complete)(?:$|[^\pL\pN])`)
+	seriesYearRangeRe = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:18|19|20)\d{2}\s*[-–—~]\s*(?:(?:18|19|20)\d{2}|present|now|ongoing|\?+)(?:$|[^\pL\pN])|[\(\[]\s*(?:18|19|20)\d{2}\s*[-–—]\s*[\)\]]|(?:^|[^\pL\pN])(?:18|19|20)\d{2}\s*[-–—]\s*$`)
 )
 
 // ExtractExternalIDs scans a torrent's name and primary (largest) video file
@@ -545,85 +551,91 @@ func (m *VideoCatalogMapper) Map(ctx context.Context, cand MapCandidate) (Mapped
 
 	var tie *classifier.AmbiguousTitleError
 	sawPrimaryTie := false
-	// Pass 1: Enhanced Go NoiseV2 extracted (BaseTitle, Year, Episodes).
-	if attrs.BaseTitle.Valid && strings.TrimSpace(attrs.BaseTitle.String) != "" {
-		if content, strategy, err := m.resolveCatalog(
-			ctx,
-			cand.ContentType,
-			parsers.Reading{Title: attrs.BaseTitle.String, Year: attrs.Date.Year, Episodes: attrs.Episodes},
-			cand.Torrent.Name,
-			cand.EnglishConfirmed,
-			false,
-			"go",
-		); err == nil {
-			return MappedResult{Content: content, Attributes: attrs, Strategy: strategy}, nil
-		} else if errors.As(err, &tie) {
-			sawPrimaryTie = true
-		} else if !errors.Is(err, classification.ErrUnmatched) {
-			return MappedResult{}, err
-		}
-	}
+	// Event broadcasts typed as movie must not match a film by title; trying a
+	// TV show in Pass 4 remains allowed.
+	stopFilmMatch := cand.ContentType == model.ContentTypeMovie && hasEventBroadcastMarker(cand.Torrent.Name)
 
-	// Pass 2: Processor extraction fallback (only if distinct from Pass 1).
-	if cand.ProcessorResult.Proposal != nil && cand.ProcessorResult.Proposal.Extraction != nil {
-		ext := cand.ProcessorResult.Proposal.Extraction
-		cleanedTitle, inlineYear := CleanProcessorExtractedTitle(ext.Title)
-		procYear := model.Year(0)
-		if ext.Year >= 1900 && ext.Year <= 2099 {
-			procYear = model.Year(ext.Year)
-		} else if !inlineYear.IsNil() {
-			procYear = inlineYear
-		}
-		if procYear.IsNil() && !attrs.Date.Year.IsNil() {
-			procYear = attrs.Date.Year
-		}
-		if cleanedTitle != "" &&
-			(!attrs.BaseTitle.Valid || !strings.EqualFold(cleanedTitle, attrs.BaseTitle.String) || procYear != attrs.Date.Year) {
+	if !stopFilmMatch {
+		// Pass 1: Enhanced Go NoiseV2 extracted (BaseTitle, Year, Episodes).
+		if attrs.BaseTitle.Valid && strings.TrimSpace(attrs.BaseTitle.String) != "" {
 			if content, strategy, err := m.resolveCatalog(
 				ctx,
 				cand.ContentType,
-				parsers.Reading{Title: cleanedTitle, Year: procYear, Episodes: attrs.Episodes},
+				parsers.Reading{Title: attrs.BaseTitle.String, Year: attrs.Date.Year, Episodes: attrs.Episodes},
 				cand.Torrent.Name,
 				cand.EnglishConfirmed,
 				false,
-				"proc",
+				"go",
 			); err == nil {
-				attrs.BaseTitle = model.NewNullString(cleanedTitle)
-				if !procYear.IsNil() {
-					attrs.Date.Year = procYear
-				}
 				return MappedResult{Content: content, Attributes: attrs, Strategy: strategy}, nil
-			} else {
-				var passTie *classifier.AmbiguousTitleError
-				if errors.As(err, &passTie) {
-					sawPrimaryTie = true
-				} else if !errors.Is(err, classification.ErrUnmatched) {
-					return MappedResult{}, err
+			} else if errors.As(err, &tie) {
+				sawPrimaryTie = true
+			} else if !errors.Is(err, classification.ErrUnmatched) {
+				return MappedResult{}, err
+			}
+		}
+
+		// Pass 2: Processor extraction fallback (only if distinct from Pass 1).
+		if cand.ProcessorResult.Proposal != nil && cand.ProcessorResult.Proposal.Extraction != nil {
+			ext := cand.ProcessorResult.Proposal.Extraction
+			cleanedTitle, inlineYear := CleanProcessorExtractedTitle(ext.Title)
+			procYear := model.Year(0)
+			if ext.Year >= 1900 && ext.Year <= 2099 {
+				procYear = model.Year(ext.Year)
+			} else if !inlineYear.IsNil() {
+				procYear = inlineYear
+			}
+			if procYear.IsNil() && !attrs.Date.Year.IsNil() {
+				procYear = attrs.Date.Year
+			}
+			if cleanedTitle != "" &&
+				(!attrs.BaseTitle.Valid || !strings.EqualFold(cleanedTitle, attrs.BaseTitle.String) || procYear != attrs.Date.Year) {
+				if content, strategy, err := m.resolveCatalog(
+					ctx,
+					cand.ContentType,
+					parsers.Reading{Title: cleanedTitle, Year: procYear, Episodes: attrs.Episodes},
+					cand.Torrent.Name,
+					cand.EnglishConfirmed,
+					false,
+					"proc",
+				); err == nil {
+					attrs.BaseTitle = model.NewNullString(cleanedTitle)
+					if !procYear.IsNil() {
+						attrs.Date.Year = procYear
+					}
+					return MappedResult{Content: content, Attributes: attrs, Strategy: strategy}, nil
+				} else {
+					var passTie *classifier.AmbiguousTitleError
+					if errors.As(err, &passTie) {
+						sawPrimaryTie = true
+					} else if !errors.Is(err, classification.ErrUnmatched) {
+						return MappedResult{}, err
+					}
 				}
 			}
 		}
-	}
 
-	// Pass 3: other readings of the name, held to an exact catalogue title.
-	for _, r := range parsers.AlternateReadings(cand.Torrent, cand.ContentType) {
-		if len(r.Episodes) == 0 {
-			r.Episodes = attrs.Episodes
-		}
-		// Pass 1 asked this already. As a guess it can only settle a tie.
-		if tie == nil && r.Country == "" && r.Year == attrs.Date.Year && strings.EqualFold(r.Title, attrs.BaseTitle.String) &&
-			episodesCacheKey(r.Episodes) == episodesCacheKey(attrs.Episodes) {
-			continue
-		}
-		content, strategy, err := m.resolveCatalog(ctx, cand.ContentType, r, cand.Torrent.Name, cand.EnglishConfirmed, true, "alt")
-		if err == nil {
-			attrs.BaseTitle, attrs.Date.Year, attrs.Episodes = model.NewNullString(r.Title), r.Year, r.Episodes
-			return MappedResult{Content: content, Attributes: attrs, Strategy: strategy}, nil
-		}
-		var passTie *classifier.AmbiguousTitleError
-		if errors.As(err, &passTie) {
-			sawPrimaryTie = true
-		} else if !errors.Is(err, classification.ErrUnmatched) {
-			return MappedResult{}, err
+		// Pass 3: other readings of the name, held to an exact catalogue title.
+		for _, r := range parsers.AlternateReadings(cand.Torrent, cand.ContentType) {
+			if len(r.Episodes) == 0 {
+				r.Episodes = attrs.Episodes
+			}
+			// Pass 1 asked this already. As a guess it can only settle a tie.
+			if tie == nil && r.Country == "" && r.Year == attrs.Date.Year && strings.EqualFold(r.Title, attrs.BaseTitle.String) &&
+				episodesCacheKey(r.Episodes) == episodesCacheKey(attrs.Episodes) {
+				continue
+			}
+			content, strategy, err := m.resolveCatalog(ctx, cand.ContentType, r, cand.Torrent.Name, cand.EnglishConfirmed, true, "alt")
+			if err == nil {
+				attrs.BaseTitle, attrs.Date.Year, attrs.Episodes = model.NewNullString(r.Title), r.Year, r.Episodes
+				return MappedResult{Content: content, Attributes: attrs, Strategy: strategy}, nil
+			}
+			var passTie *classifier.AmbiguousTitleError
+			if errors.As(err, &passTie) {
+				sawPrimaryTie = true
+			} else if !errors.Is(err, classification.ErrUnmatched) {
+				return MappedResult{}, err
+			}
 		}
 	}
 
@@ -773,6 +785,23 @@ func exactCrossTypeMatchValid(oppCT model.ContentType, query string, year model.
 	return false
 }
 
+// hasSeriesToFilmBlocker reports whether name carries series markers that
+// strongTVMarkerRe misses, or the name of a part after its release year. Both
+// block the series-to-film fallback.
+func hasSeriesToFilmBlocker(name string) bool {
+	name = completeFilmRe.ReplaceAllString(name, " ")
+	if seriesCompleteAfterYearRe.MatchString(name) ||
+		seriesWordMarkerRe.MatchString(name) ||
+		seriesYearRangeRe.MatchString(name) {
+		return true
+	}
+	return parsers.HasPartNameAfterYear(extIDTagStripRe.ReplaceAllString(name, " "))
+}
+
+func hasEventBroadcastMarker(name string) bool {
+	return parsers.HasEventBroadcastMarker(extIDTagStripRe.ReplaceAllString(name, " "))
+}
+
 func (m *VideoCatalogMapper) tryCrossTypeFallback(
 	ctx context.Context,
 	cand MapCandidate,
@@ -785,7 +814,9 @@ func (m *VideoCatalogMapper) tryCrossTypeFallback(
 	var oppCT model.ContentType
 	switch cand.ContentType {
 	case model.ContentTypeTvShow:
-		if hasStrongTVStructure(cand.Torrent, primaryAttrs, cand.ProcessorResult) {
+		if hasStrongTVStructure(cand.Torrent, primaryAttrs, cand.ProcessorResult) ||
+			hasSeriesToFilmBlocker(cand.Torrent.Name) ||
+			hasEventBroadcastMarker(cand.Torrent.Name) {
 			return MappedResult{}, classification.ErrUnmatched
 		}
 		oppCT = model.ContentTypeMovie

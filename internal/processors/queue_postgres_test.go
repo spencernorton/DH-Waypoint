@@ -87,6 +87,7 @@ func seedTorrent(t *testing.T, p *pgxpool.Pool, n byte, kind any) []byte {
 type service struct {
 	server   *httptest.Server
 	identity v1.Identity
+	features []string // set before register
 	calls    atomic.Int64
 }
 
@@ -96,7 +97,7 @@ func newService(t *testing.T, id string, stages []v1.Stage, fn func(v1.Job) v1.R
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/v1/manifest":
-			_ = json.NewEncoder(w).Encode(v1.Manifest{Contract: v1.Contract, Processor: s.identity, Capabilities: stages, ConfigurationSchema: json.RawMessage(`{"type":"object","additionalProperties":false}`), Qualification: "synthetic"})
+			_ = json.NewEncoder(w).Encode(v1.Manifest{Contract: v1.Contract, Processor: s.identity, Capabilities: stages, Features: s.features, ConfigurationSchema: json.RawMessage(`{"type":"object","additionalProperties":false}`), Qualification: "synthetic"})
 		case "/v1/status":
 			_ = json.NewEncoder(w).Encode(v1.ServiceStatus{Contract: v1.Contract, Processor: s.identity, State: "ready", InstanceID: "test-instance", StartedAt: "2026-01-01T00:00:00Z"})
 		case "/v1/process":

@@ -27,6 +27,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/serving"
 	"github.com/spencernorton/DH-Waypoint/internal/tmdb"
 	v1 "github.com/spencernorton/DH-Waypoint/processorapi/v1"
+	v2 "github.com/spencernorton/DH-Waypoint/processorapi/v2"
 	"go.uber.org/zap"
 )
 
@@ -57,6 +58,7 @@ type ProcessorTarget struct {
 	ID                  string
 	Endpoint            string
 	AuthEnv             string
+	Contract            string
 	Identity            v1.Identity
 	Capabilities        []v1.Stage
 	Features            []string
@@ -559,6 +561,13 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 	supportsFullSummary := target.HasFeature(v1.FeatureFullFileSummaryV1)
 	eligible := make([]stage1Candidate, 0, len(survivors))
 	for _, c := range survivors {
+		// A torrent with only a v2 hash needs a processor that registered with the v2 contract.
+		// Asking again soon would not change that; a later crawl finds the torrent again.
+		if c.identity.IsV2() && target.Contract != v2.Contract {
+			p.metrics.ObserveStage("stage1", "defer", "processor_missing_v2_identity")
+			outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: true, Stage: "stage1", Detail: "processor_missing_v2_identity"}
+			continue
+		}
 		if p.requiresFullFileSummary(c.s0) && !supportsFullSummary {
 			p.metrics.ObserveStage("stage1", "defer", "processor_missing_full_file_summary_v1")
 			p.enqueueRetry(c.item, 30*time.Second)
@@ -1231,9 +1240,14 @@ func buildStage1JobWithSummary(
 		summaryPtr = &sCopy
 	}
 
+	contract := v1.Contract // the batch call exists only in v1
+	if identity.IsV2() {
+		contract = v2.Contract
+	}
+
 	return v1.Job{
 		Binding: v1.Binding{
-			Contract:            v1.Contract,
+			Contract:            contract,
 			JobID:               jobID,
 			InputRevision:       inputRev,
 			PipelineRevision:    pipeRev,

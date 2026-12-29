@@ -211,8 +211,8 @@ The processor must supply a completed language proposal with English in its
 audio list, a boolean anime decision, a film or series category and a positive
 release audio decision. The matching fields in the result trace are
 `audio_language`, `anime` and `neural_heads.category`. Anime needs a dub claim
-for this release. Conflicting media filenames and partial or uncertain packs
-remain held. A source change invalidates the grant through the existing
+for this release, unless every matched work was made in English. Conflicting
+media filenames and partial or uncertain packs remain held. A source change invalidates the grant through the existing
 publication revision. This feature reads torrent metadata and processor
 results.
 
@@ -279,3 +279,58 @@ against originals named by expected torrent hash. Each JSON line reports the
 native parser disposition and size. Public originals with safe file attributes
 also carry a SHA-256 of the whole file. A recovery worker can bind a staged
 copy to those exact bytes before submitting it to the normal metainfo importer.
+
+## Rematching stored titles
+
+`dh-waypoint rematch` re-runs the current video catalogue mapper, attaches an
+explicit work, or unlinks stored movie and TV titles from NDJSON input:
+
+```sh
+dh-waypoint rematch [--file PATH|-] [--apply] [--workers 4]
+```
+
+Each input line is one JSON object:
+
+- `{"info_hash":"<40 hex>"}`: rematch with the stored serving-required
+  processor proposal (or the stored content type when no receipt exists).
+- `{"info_hash":"<40 hex>","content_type":"tv_show"}`: rematch under an
+  explicit video type (`movie` or `tv_show`).
+- `{"info_hash":"<40 hex>","match":{"content_type":"tv_show","source":"tmdb","id":"123"}}`:
+  attach that exact work (local catalogue first, otherwise fetched from TMDB).
+- `{"info_hash":"<40 hex>","content_type":"tv_show","unlink":true}`: keep the
+  title listed by name under that type without a catalogue work, preserving
+  episodes and quality fields.
+
+Without `--apply`, `rematch` is a dry run and writes nothing to PostgreSQL (not
+even fetched `content` rows). With `--apply`, it writes `changed` and
+`unlinked` outcomes and collapses duplicate `torrent_contents` rows on `same`
+outcomes; `unmatched` never writes. Replacement rows preserve stored release
+metadata (quality, attributes, audio state, timestamps, seeders, and leechers)
+from the locked stored rows, and newly fetched catalogue works are inserted
+only when missing so existing `content` rows are never overwritten. Private
+titles, titles with protected tags, and hashes with any stored non-video row
+are `skipped` in every mode. Existing database triggers raise the publication
+source revision and queue changed titles for review without writing reviews,
+holds, or exclusions directly.
+
+`rematch` never runs database migrations: before opening the ORM it checks the
+applied Goose version and fails if the database does not match this binary's
+schema (start the service of this version first).
+
+One JSON result line is written to stdout per input line in input order;
+application logs and the count summary are written to stderr. Bad input lines
+produce an `error` line without aborting the run; `SIGINT` and `SIGTERM` stop
+reading new lines and let in-flight items finish cleanly.
+
+Example dry run followed by apply:
+
+```sh
+cat <<'EOF' | dh-waypoint rematch
+{"info_hash":"1111111111111111111111111111111111111111"}
+{"info_hash":"2222222222222222222222222222222222222222","content_type":"tv_show"}
+{"info_hash":"3333333333333333333333333333333333333333","match":{"content_type":"tv_show","source":"tmdb","id":"4201"}}
+{"info_hash":"4444444444444444444444444444444444444444","content_type":"tv_show","unlink":true}
+EOF
+
+dh-waypoint rematch --file rematch-targets.ndjson --apply --workers 4 > results.ndjson
+```

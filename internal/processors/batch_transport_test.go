@@ -11,6 +11,7 @@ import (
 	"time"
 
 	v1 "github.com/spencernorton/DH-Waypoint/processorapi/v1"
+	v2 "github.com/spencernorton/DH-Waypoint/processorapi/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -129,4 +130,69 @@ func TestProcessBatchNativeAnd404Fallback(t *testing.T) {
 		require.NoError(t, o.Err)
 		require.Equal(t, "tv_show", o.Result.Proposal.ContentType)
 	}
+}
+
+func TestProcessBatchSendsV2JobsOneByOne(t *testing.T) {
+	id := v1.Identity{ID: "synthetic-batch", Version: "4.1.0", ModelVersion: "v4", PolicyVersion: "p4", ArtifactDigest: strings.Repeat("a", 64)}
+	var batched, single []string
+	unavailable := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		answer := func(j v1.Job) v1.Result {
+			return v1.Result{Binding: j.Binding, Outcome: v1.Completed, Proposal: &v1.Proposal{ContentType: "movie"}}
+		}
+		switch r.URL.Path {
+		case "/v1/process_batch":
+			if unavailable {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			var req v1.BatchRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			items := make([]v1.BatchItemResult, len(req.Jobs))
+			for i, j := range req.Jobs {
+				batched = append(batched, j.Input.InfoHash)
+				raw, err := json.Marshal(answer(j))
+				require.NoError(t, err)
+				items[i] = v1.BatchItemResult{Status: http.StatusOK, Body: raw}
+			}
+			_ = json.NewEncoder(w).Encode(v1.BatchResponse{Contract: v1.Contract, Processor: id, Results: items})
+		case "/v2/process":
+			var j v1.Job
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&j))
+			single = append(single, j.Input.InfoHash)
+			_ = json.NewEncoder(w).Encode(answer(j))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	v2Job := testBatchJob("3", id)
+	v2Job.Contract = v2.Contract
+	v2Job.Input.InfoHash = strings.Repeat("c", 64)
+	wrong := testBatchJob("4", id)
+	wrong.Input.InfoHash = strings.Repeat("d", 64) // a v2 hash under the v1 contract
+	jobs := []v1.Job{testBatchJob("1", id), v2Job, testBatchJob("2", id), wrong}
+	out, err := NewTransport(5*time.Second).ProcessBatch(context.Background(), srv.URL, "", jobs)
+	require.NoError(t, err)
+	require.Len(t, out, 4)
+	for i, o := range out[:3] {
+		require.NoError(t, o.Err)
+		require.Equal(t, jobs[i].Binding, o.Result.Binding)
+	}
+	require.Error(t, out[3].Err)
+	require.Equal(t, []string{jobs[0].Input.InfoHash, jobs[2].Input.InfoHash}, batched)
+	require.Equal(t, []string{v2Job.Input.InfoHash}, single)
+
+	// If the batch fails, the v2 result is kept and only the v1 jobs are tried again.
+	unavailable = true
+	out, err = NewTransport(5*time.Second).ProcessBatch(context.Background(), srv.URL, "", jobs[:3])
+	require.NoError(t, err)
+	require.Error(t, out[0].Err)
+	require.NoError(t, out[1].Err)
+	require.Equal(t, v1.Completed, out[1].Result.Outcome)
+	require.Error(t, out[2].Err)
+	_, err = NewTransport(5*time.Second).ProcessBatch(context.Background(), srv.URL, "", []v1.Job{jobs[0], jobs[2]})
+	require.Error(t, err)
 }
