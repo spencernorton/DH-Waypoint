@@ -286,9 +286,14 @@ func (s source) input(hash []byte, policy string, noiseV2 bool) v1.Input {
 	for _, f := range s.realFiles() {
 		in.Files = append(in.Files, v1.File{Path: f.Path, Size: f.Size})
 	}
+	if s.FilesStatus == "single" && len(in.Files) == 0 {
+		// No file rows are stored for a single-file torrent: its name is the
+		// name of the file. Send it as for a new find.
+		in.Files = append(in.Files, v1.File{Path: s.Name, Size: s.Size})
+	}
 	sortFiles(in.Files)
 	in.FilesComplete = s.filesComplete()
-	if in.FilesComplete && len(in.Files) < len(s.Files) {
+	if in.FilesComplete && len(in.Files) != len(s.Files) {
 		// Count what is sent, as for a new find.
 		n := int64(len(in.Files))
 		in.FileCount = &n

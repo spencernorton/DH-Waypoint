@@ -172,7 +172,7 @@ When DH-Waypoint dispatches a job to `POST /v1/process`, the JSON request body c
 | `input.info_hash` | `string` | Lowercase 40-hex-character SHA-1 infohash (`^[a-f0-9]{40}$`). |
 | `input.name` | `string` | Non-empty UTF-8 torrent name (`1..4096` bytes). |
 | `input.size` | `int64` | Total byte size (`>= 0`). |
-| `input.files` | `[]v1.File` | Up to `256` deterministically sorted file entries (`path` `<= 4096` bytes, `size >= 0`). Check `files_complete` and `file_count` rather than `len(files)` when the file inventory was truncated. Padding files are left out, and `file_count` of a complete inventory does not count them. |
+| `input.files` | `[]v1.File` | Up to `256` deterministically sorted file entries (`path` `<= 4096` bytes, `size >= 0`). Check `files_complete` and `file_count` rather than `len(files)` when the file inventory was truncated. A torrent with a single file has one entry, whose path is the torrent's name. Padding files are left out, and `file_count` of a complete inventory does not count them. |
 | `input.deterministic` | `v1.Deterministic` | `processing_outcome` in `completed\|deferred\|not_attempted`; `matching_outcome` in `matched\|completed_unmatched\|deferred\|not_attempted`. |
 | `input.candidates` | `[]v1.Candidate` | Up to `32` Core-supplied candidate media entities for `match` stage selection. |
 | `input.prior_results` | `[]v1.Result` | Up to `96` prior step results in the current pipeline plan. |

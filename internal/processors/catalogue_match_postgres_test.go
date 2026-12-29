@@ -52,6 +52,7 @@ func TestPostgresCatalogueMatchIsSentWithTheFeatureOnly(t *testing.T) {
 	want := &v1.CatalogueMatch{Source: "tmdb", ID: "990120", ContentType: "movie", Titles: []string{"Synthetic Amber", "Ambre synthétique"},
 		Year: 2024, OriginalLanguage: "fr", Adult: &adult, Votes: &votes}
 	require.Equal(t, want, j.Input.CatalogueMatch)
+	require.Equal(t, []v1.File{{Path: "Synthetic.Amber.2024.1080p.WEB-DL.H264-GROUP.mkv", Size: 734003200}}, j.Input.Files)
 
 	// New votes change neither the frozen job nor the approval that follows.
 	_, err := p.Exec(testContext, `UPDATE content SET vote_count=38,updated_at=now() WHERE id='990120'`)
