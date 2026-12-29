@@ -172,11 +172,12 @@ When DH-Waypoint dispatches a job to `POST /v1/process`, the JSON request body c
 | `input.info_hash` | `string` | Lowercase 40-hex-character SHA-1 infohash (`^[a-f0-9]{40}$`). |
 | `input.name` | `string` | Non-empty UTF-8 torrent name (`1..4096` bytes). |
 | `input.size` | `int64` | Total byte size (`>= 0`). |
-| `input.files` | `[]v1.File` | Up to `256` deterministically sorted file entries (`path` `<= 4096` bytes, `size >= 0`). Check `files_complete` and `file_count` rather than `len(files)` when the file inventory was truncated. |
+| `input.files` | `[]v1.File` | Up to `256` deterministically sorted file entries (`path` `<= 4096` bytes, `size >= 0`). Check `files_complete` and `file_count` rather than `len(files)` when the file inventory was truncated. Padding files are left out, and `file_count` of a complete inventory does not count them. |
 | `input.deterministic` | `v1.Deterministic` | `processing_outcome` in `completed\|deferred\|not_attempted`; `matching_outcome` in `matched\|completed_unmatched\|deferred\|not_attempted`. |
 | `input.candidates` | `[]v1.Candidate` | Up to `32` Core-supplied candidate media entities for `match` stage selection. |
 | `input.prior_results` | `[]v1.Result` | Up to `96` prior step results in the current pipeline plan. |
 | `input.sources` & `input.swarm` | Public-Safe Swarm Hints | Up to `32` `SourceObservation` entries and `SwarmInput` (`<= 32` `OutcomePriors`). Enforced by `privateSourceGuard` and `passkeyQueryGuard`: credential-bearing tracker URLs and private indexer names are stripped and rejected. |
+| `input.catalogue_match` | `v1.CatalogueMatch` | Sent only to processors whose manifest lists `catalogue_match_v1` in `features`, for a stored release matched to exactly one catalogue work: `source`, `id`, `content_type`, up to `2` `titles` (`<= 512` bytes each), and where known `year`, `original_language`, `adult`, `votes`. Evidence about the match, not a statement that it is right. New finds have no match yet and never carry it. |
 
 ---
 

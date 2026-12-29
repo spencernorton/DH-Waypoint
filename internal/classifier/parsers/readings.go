@@ -38,13 +38,71 @@ var (
 	airDateRegex    = regexp.MustCompile(`\b(?:19|20)\d{2}[\s-]\d{2}[\s-]\d{2}\b`)
 	partNumberRegex = regexp.MustCompile(`(?i)[\s\[(](?:(\d{1,3})\s?of\s?\d{1,3}|part\s?(\d{1,2}))(?:[\s\]),-]|$)`)
 
-	broadcasterRegex = regexp.MustCompile(`(?i)^(?:PBS|BBC|ITV|Ch(?:annel\s)?[45]|HC|History Channel|NHK|Nat(?:ional)? Geo(?:graphic)?|Discovery Channel|Smithsonian Channel)[\s-]+`)
-	titleSplitRegex  = regexp.MustCompile(`(?i)\s+(?:[-–—~|/]+|a\s?k\s?a)\s+|\s{2,}`)
-	bracketTextRegex = regexp.MustCompile(`\(([^()]+)\)|\[([^\[\]]+)\]`)
-	articleLastRegex = regexp.MustCompile(`(?i)^(.+), (the|a|an)$`)
-	editionTailRegex = regexp.MustCompile(`(?i)\s+(?:(?:final|special|ultimate|extended|uncut|unrated|remastered|theatrical|director'?s)\s(?:version|edition|cut)|extended|uncut|unrated|remastered|theatrical|EC|DC)$`)
-	packTailRegex    = regexp.MustCompile(`(?i)\s+(?:complete|collection(?:\s\d+)?)$`)
-	countryTailRegex = regexp.MustCompile(`^(.+)\s(US|(?i:USA|UK|AU|NZ|CA))$`)
+	broadcasterNamesPattern = `PBS|BBC|ITV|Ch(?:annel\s)?[45]|HC|History Channel|NHK|Nat(?:ional)? Geo(?:graphic)?|Discovery Channel|Smithsonian Channel`
+	broadcasterRegex        = regexp.MustCompile(`(?i)^(?:` + broadcasterNamesPattern + `)[\s-]+`)
+	titleSplitRegex         = regexp.MustCompile(`(?i)\s+(?:[-–—~|/]+|a\s?k\s?a)\s+|\s{2,}`)
+	bracketTextRegex        = regexp.MustCompile(`\(([^()]+)\)|\[([^\[\]]+)\]`)
+	articleLastRegex        = regexp.MustCompile(`(?i)^(.+), (the|a|an)$`)
+	editionTailRegex        = regexp.MustCompile(`(?i)\s+(?:(?:final|special|ultimate|extended|uncut|unrated|remastered|theatrical|director'?s)\s(?:version|edition|cut)|extended|uncut|unrated|remastered|theatrical|EC|DC)$`)
+	packTailRegex           = regexp.MustCompile(`(?i)\s+(?:complete|collection(?:\s\d+)?)$`)
+	countryTailRegex        = regexp.MustCompile(`^(.+)\s(US|(?i:USA|UK|AU|NZ|CA))$`)
+
+	// releaseYearBoundaryRegex finds a 4-digit year bounded by non-alphanumerics.
+	releaseYearBoundaryRegex = regexp.MustCompile(`(?:^|[^\pL\pN])((?:18|19|20)\d{2})(?:$|[^\pL\pN])`)
+	// akaStopRegex marks where an alternate title begins after a release year.
+	akaStopRegex = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])a\s?k\s?a(?:$|[^\pL\pN])`)
+	// eventBroadcastMarkerRegex matches whole-word motorsport and sports
+	// broadcast markers appearing after a release year (before or after tech tags).
+	eventBroadcastMarkerRegex = regexp.MustCompile(
+		`(?i)(?:^|[^\pL\pN])(?:` +
+			`round[\s._-]*\d{1,2}|` +
+			`(?:matchday|gameweek|matchweek)[\s._-]*\d{1,2}|` +
+			`grand[\s._-]*prix|` +
+			`qualifying|` +
+			`fp[\s._-]*[1-4]|` +
+			`(?:free[\s._-]*)?practice[\s._-]*(?:\d{1,2}|one|two|three)|` +
+			`race[\s._-]*(?:\d{1,2}|one|two|three)|` +
+			`(?:pre|post)[\s._-]*(?:race|qualifying|sprint)|` +
+			`(?:semi|quarter)[\s._-]*finals?|` +
+			`highlights` +
+			`)(?:$|[^\pL\pN])`,
+	)
+	// seriesOrEventWordRegex matches words that, after a release year, show that
+	// a name the processor calls a series is a series or one part of an event.
+	// Names of films are never tested for them: a group is called RACE.
+	seriesOrEventWordRegex = regexp.MustCompile(
+		`(?i)(?:^|[^\pL\pN])(?:` +
+			`series|seasons?|episodes|episode[\s._+-]*\d{1,4}|sitcom|batch|temporadas?|saisons?|seizoen|staffel|stagione|sezon|` +
+			`r\d{2}|\d{2}gp|race|sprint|(?:match|week|day|stage|heat|session)[\s._-]*\d{1,3}|` +
+			`t20i?|odi|\d(?:st|nd|rd|th)[\s._-]+(?:test|innings)|(?:wo)?men[\s'’]?s|ladies|vs?|qualification` +
+			`)(?:$|[^\pL\pN])`,
+	)
+	// voiceTagRegex matches tags such as "2xMVO" that count voice-over tracks.
+	voiceTagRegex = regexp.MustCompile(`(?i)^(?:\d{1,2}x)?(?:dub|[mdal]?vo)$`)
+	// releasePhraseRegex reuses the parser's broadcaster and edition vocabularies
+	// to match multi-word release phrases between a release year and the first
+	// technical tag.
+	releasePhraseRegex = regexp.MustCompile(`(?i)(?:^|[^\pL\pN'])(?:` + broadcasterNamesPattern + `|\d{1,3}(?:st|nd|rd|th)\s+anniversary(?:\s+(?:version|edition|cut))?|(?:final|special|ultimate|extended|uncut|unrated|remastered|theatrical|director'?s|producer'?s|imax|anniversary|deluxe|collector'?s)\s+(?:version|edition|cut)|open\s+matte|dolby\s+vision|dual\s+audio|extended|uncut|unrated|remastered|theatrical|EC|DC)(?:$|[^\pL\pN'])`)
+	// extraReleaseWords covers release, documentary, PPV, and broadcaster/service
+	// tokens not already recognized by model.Infer* or releasePhraseRegex.
+	extraReleaseWords = map[string]bool{
+		"ppv": true, "docu": true,
+		"amzn": true, "nf": true, "dsnp": true, "hmax": true, "atvp": true,
+		"hulu": true, "hbo": true, "max": true, "pmtp": true, "pcok": true,
+		"stan": true, "roku": true, "espn": true, "fox": true, "nbc": true,
+		"cbs": true, "abc": true, "amc": true, "fx": true, "tnt": true,
+		"tbs": true, "syfy": true, "arte": true, "zdf": true, "ard": true,
+		"cbc": true, "sky": true, "c4": true, "ch4": true, "ch5": true,
+		"natgeo": true, "showtime": true, "starz": true, "peacock": true,
+		"imax": true, "criterion": true, "hybrid": true, "rerip": true,
+		"limited": true, "restored": true, "remaster": true, "sdr": true,
+		"hlg": true, "10bit": true, "8bit": true, "ntsc": true, "pal": true,
+		"sub": true, "subs": true, "subbed": true, "dub": true, "dubbed": true,
+		"audio": true, "vostfr": true, "swesub": true, "real": true,
+		"retail": true, "custom": true, "festival": true,
+		"rip": true, "dlrip": true, "webdlrip": true, "hdtvrip": true, "dvbrip": true,
+		"dvb": true, "iptv": true, "orig": true, "comm": true, "full": true, "sbs": true,
+	}
 )
 
 // AlternateReadings returns other plausible readings of a release that its usual
@@ -236,4 +294,112 @@ func lastYear(s string) (at, after int, year model.Year) {
 		from += m[3]
 	}
 	return at, after, year
+}
+
+// HasPartNameAfterYear reports whether name goes on after its release year as
+// the name of a film does not: with a word for a series or a part of an event,
+// or with the name of a part, such as an episode or two players. Such a name
+// has at least four words that are unknown in release names. Fewer are usually
+// a channel, a group or an actor.
+func HasPartNameAfterYear(name string) bool {
+	s := plainName(name)
+	end := len(s)
+	if loc := readingTechRegex.FindStringIndex(s); loc != nil {
+		end = loc[0]
+	}
+	beforeTech := s[:end]
+
+	maxYear := time.Now().Year() + 1
+	yearStart, yearEnd := -1, -1
+	for from := 0; from < len(beforeTech); {
+		m := releaseYearBoundaryRegex.FindStringSubmatchIndex(beforeTech[from:])
+		if m == nil {
+			break
+		}
+		if y, _ := strconv.Atoi(beforeTech[from+m[2] : from+m[3]]); y <= maxYear {
+			yearStart, yearEnd = from+m[2], from+m[3]
+		}
+		from += m[3]
+	}
+	// A leading year ("2019 Title 1080p") is followed by the title itself.
+	if yearStart < 0 || !strings.ContainsFunc(beforeTech[:yearStart], isWordRune) {
+		return false
+	}
+	if seriesOrEventWordRegex.MatchString(s[yearEnd:]) {
+		return true
+	}
+
+	between := beforeTech[yearEnd:]
+	if loc := akaStopRegex.FindStringIndex(between); loc != nil {
+		between = between[:loc[0]]
+	}
+	// Strip recognized multi-word edition and broadcaster phrases first.
+	for {
+		next := releasePhraseRegex.ReplaceAllString(between, " ")
+		if next == between {
+			break
+		}
+		between = next
+	}
+
+	unknown := 0
+	for _, tok := range strings.FieldsFunc(between, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '+' && r != '\''
+	}) {
+		tok = strings.Trim(tok, "+'")
+		letters := 0
+		for _, r := range tok {
+			if unicode.Is(unicode.Latin, r) { // other scripts repeat the title
+				letters++
+			}
+		}
+		if letters >= 3 && !isReleaseWord(tok) {
+			unknown++
+		}
+	}
+	return unknown >= 4
+}
+
+// HasEventBroadcastMarker reports whether the part of name after its first
+// plausible release year (that has words before it), before or after technical
+// tags, carries a sports or motorsport broadcast marker.
+func HasEventBroadcastMarker(name string) bool {
+	s := plainName(name)
+	maxYear := time.Now().Year() + 1
+	afterYear := -1
+	for from := 0; from < len(s); {
+		m := releaseYearBoundaryRegex.FindStringSubmatchIndex(s[from:])
+		if m == nil {
+			break
+		}
+		yearStart := from + m[2]
+		yearEnd := from + m[3]
+		if y, _ := strconv.Atoi(s[yearStart:yearEnd]); y <= maxYear && strings.ContainsFunc(s[:yearStart], isWordRune) {
+			afterYear = yearEnd
+			break
+		}
+		from += m[3]
+	}
+	if afterYear < 0 || afterYear >= len(s) {
+		return false
+	}
+	return eventBroadcastMarkerRegex.MatchString(s[afterYear:])
+}
+
+func isReleaseWord(tok string) bool {
+	lower := strings.ToLower(tok)
+	if extraReleaseWords[lower] || voiceTagRegex.MatchString(tok) {
+		return true
+	}
+	if model.InferVideoResolution(tok).Valid ||
+		model.InferVideoSource(tok).Valid ||
+		model.InferVideoCodec(tok).Valid ||
+		model.InferVideoModifier(tok).Valid ||
+		model.InferVideo3D(tok).Valid ||
+		model.InferReleaseAttributes(tok, tok) != nil ||
+		model.InferLanguages(tok) != nil ||
+		multiRegex.MatchString(tok) {
+		return true
+	}
+	return false
 }

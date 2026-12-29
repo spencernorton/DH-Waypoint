@@ -2,8 +2,10 @@ package v1
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -248,4 +250,33 @@ func TestValidateInputSwarmBoundsAndPriors(t *testing.T) {
 	jAlive := base()
 	jAlive.Input.Swarm = &SwarmInput{AliveSource: "BitGrab-Import"}
 	require.ErrorContains(t, jAlive.Validate(), "private_or_invalid_alive_source")
+}
+
+func TestCatalogueMatchBounds(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "processors", "fixtures", "job.json"))
+	require.NoError(t, err)
+	var j Job
+	require.NoError(t, json.Unmarshal(raw, &j))
+	negative, tooMany := -1, math.MaxInt32+1
+	valid := CatalogueMatch{Source: "tmdb", ID: "990120", ContentType: "movie", Titles: []string{"Synthetic Amber"}, Year: 2024, OriginalLanguage: "en"}
+	j.Input.CatalogueMatch = &valid
+	require.NoError(t, j.Validate())
+	for name, change := range map[string]func(*CatalogueMatch){
+		"no source":      func(m *CatalogueMatch) { m.Source = "" },
+		"no id":          func(m *CatalogueMatch) { m.ID = "" },
+		"unknown type":   func(m *CatalogueMatch) { m.ContentType = "synthetic" },
+		"long title":     func(m *CatalogueMatch) { m.Titles = []string{strings.Repeat("a", MaxCatalogueTitle+1)} },
+		"no title":       func(m *CatalogueMatch) { m.Titles = nil },
+		"empty title":    func(m *CatalogueMatch) { m.Titles = []string{""} },
+		"many titles":    func(m *CatalogueMatch) { m.Titles = []string{"a", "b", "c"} },
+		"negative year":  func(m *CatalogueMatch) { m.Year = -1 },
+		"long language":  func(m *CatalogueMatch) { m.OriginalLanguage = strings.Repeat("a", 65) },
+		"negative votes": func(m *CatalogueMatch) { m.Votes = &negative },
+		"many votes":     func(m *CatalogueMatch) { m.Votes = &tooMany },
+	} {
+		m := valid
+		change(&m)
+		j.Input.CatalogueMatch = &m
+		require.EqualError(t, j.Validate(), "invalid_catalogue_match", name)
+	}
 }

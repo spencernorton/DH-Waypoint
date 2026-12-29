@@ -300,15 +300,27 @@ func validatePayloadEvidenceForContract(hash []byte, src source, kind string, co
 	if meta.Identities.V1 == nil {
 		return bad("unsupported_v2_payload_proof")
 	}
+	// Metadata leaves verified padding out of both the files and the size.
+	// Older rows store it in the files, and some count it in the size.
+	files, size := src.Files, src.Size
+	if src.FilesStatus == "multi" {
+		if !src.sizesAddUp() {
+			return bad("source_changed")
+		}
+		files, size = src.realFiles(), 0
+		for _, f := range files {
+			size += f.Size
+		}
+	}
 	projected := model.TorrentFromMetadata(meta, "", false, 257)
-	if projected.Private || projected.Name != src.Name || int64(projected.Size) != src.Size || string(projected.FilesStatus) != src.FilesStatus || len(projected.Files) != len(src.Files) {
+	if projected.Private || projected.Name != src.Name || int64(projected.Size) != size || string(projected.FilesStatus) != src.FilesStatus || len(projected.Files) != len(files) {
 		return bad("source_changed")
 	}
 	if (src.InfoHashV2 != nil) != (meta.Identities.V2 != nil) || src.InfoHashV2 != nil && meta.Identities.V2.String() != *src.InfoHashV2 {
 		return bad("hybrid_identity")
 	}
 	byIndex := map[int]sourceFile{}
-	for _, f := range src.Files {
+	for _, f := range files {
 		if _, ok := byIndex[f.Index]; ok {
 			return bad("duplicate_source_index")
 		}

@@ -26,6 +26,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo"
 	v1 "github.com/spencernorton/DH-Waypoint/processorapi/v1"
+	v2 "github.com/spencernorton/DH-Waypoint/processorapi/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -482,6 +483,7 @@ func TestStage1CSAMExclusionObservesBlocklistAndSkipsTelemetry(t *testing.T) {
 	scopeItem := makeValidatedTorrent(507, "Synthetic.ScopeExcluded.2026.mkv", false, nil, 900_000_000)
 
 	proc := &stubProcessor{
+		target: ProcessorTarget{Contract: v2.Contract},
 		fn: func(j v1.Job) (v1.Result, error) {
 			reason := "owner_scope_excluded"
 			switch {
@@ -585,4 +587,53 @@ func TestStage1CSAMExclusionObservesBlocklistAndSkipsTelemetry(t *testing.T) {
 	require.NotContains(t, tapText, hybV1.String())
 	require.NotContains(t, tapText, hybV2.String())
 	require.Contains(t, tapText, "ScopeExcluded.2026")
+}
+
+func TestAdmissionOfATorrentWithOnlyAV2Hash(t *testing.T) {
+	hash := protocol.InfoHashV2([32]byte{0x51, 0x52, 0x53, 31: 0x54})
+	item := makeValidatedTorrent(601, "Synthetic.Orbit.1999.1080p.BluRay.x264-GRP.mkv", false, nil, 4_000_000_000)
+	item.Identities = protocol.TorrentIdentities{V2: &hash}
+
+	var jobs []v1.Job
+	proc := &stubProcessor{target: ProcessorTarget{Contract: v1.Contract}, fn: func(j v1.Job) (v1.Result, error) {
+		jobs = append(jobs, j)
+		return v1.Result{
+			Binding: j.Binding,
+			Outcome: v1.Completed,
+			Proposal: &v1.Proposal{
+				ContentType: "movie",
+				Language:    &v1.LanguageClaim{Audio: []string{"en"}, Evidence: "metadata_claim"},
+			},
+			Trace: json.RawMessage(`{"audio_language":"english","anime":false}`),
+		}, nil
+	}}
+	committer := &stubCommitter{}
+	pipe := NewPipeline(PipelineParams{
+		Config:              Config{Mode: ModeMappedOnly, AllowedMediaFamilies: []string{"video"}, BatchSize: 16},
+		RequireEnglishAudio: true,
+		Processor:           proc,
+		Mapper: &VideoCatalogMapper{Local: stubLocalSearch{byTitle: map[string]model.Content{
+			"synthetic orbit": {Type: model.ContentTypeMovie, Source: "tmdb", ID: "601", Title: "Synthetic Orbit", ReleaseYear: 1999},
+		}}},
+		Committer: committer,
+		Metrics:   NewMetrics(),
+	})
+
+	// A processor that speaks only v1 never receives the hash, and asking it again would not help.
+	outs := pipe.ProcessBatchImmediate(t.Context(), []IngestItem{{Validated: item}})
+	require.Equal(t, "processor_missing_v2_identity", outs[0].Detail)
+	require.True(t, outs[0].Deferred)
+	require.Empty(t, jobs)
+	require.Empty(t, pipe.retries)
+
+	proc.target.Contract = v2.Contract
+	known := makeValidatedTorrent(602, "Synthetic.Orbit.1999.720p.BluRay.x264-GRP.mkv", false, nil, 2_000_000_000)
+	outs = pipe.ProcessBatchImmediate(t.Context(), []IngestItem{{Validated: item}, {Validated: known}})
+	require.True(t, outs[0].Admitted, outs[0].Detail)
+	require.True(t, outs[1].Admitted, outs[1].Detail)
+	require.Equal(t, hash, committer.committed[0].Identity)
+	require.Len(t, jobs, 2)
+	require.Equal(t, v2.Contract, jobs[0].Contract)
+	require.Equal(t, hash.String(), jobs[0].Input.InfoHash)
+	require.Equal(t, v1.Contract, jobs[1].Contract, "the batch call exists only in v1")
 }

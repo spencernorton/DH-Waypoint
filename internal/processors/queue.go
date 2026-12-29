@@ -1211,6 +1211,11 @@ func (s *Store) Prepare(ctx context.Context, l Lease) (v1.Job, error) {
 		in.Sources = srcs
 		in.Swarm = sw
 	}
+	// The matched work is such a hint too: its votes change all the time, and
+	// a refresh must not void an approval.
+	if slices.Contains(step.Entry.Manifest.Features, v1.FeatureCatalogueMatchV1) {
+		in.CatalogueMatch = catalogueMatch(ctx, tx, src)
+	}
 	// Candidate content and all previous results are part of the step revision.
 	revision := digest([]any{l.InputRevision, in})
 	j := v1.Job{

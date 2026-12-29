@@ -440,7 +440,8 @@ type BatchOutcome struct {
 // ProcessBatch submits 1..32 v1 jobs in one HTTP POST /v1/process_batch call.
 // If the processor endpoint does not implement /v1/process_batch (HTTP 404),
 // the unsupported status is cached for the strict fallback TTL and jobs fall
-// back transparently to sequential Transport.Process calls.
+// back transparently to sequential Transport.Process calls. Jobs of the v2
+// contract, which has no batch call, are sent one by one.
 func (t *Transport) ProcessBatch(ctx context.Context, endpoint, auth string, jobs []v1.Job) ([]BatchOutcome, error) {
 	if len(jobs) == 0 {
 		return nil, nil
@@ -465,9 +466,15 @@ func (t *Transport) ProcessBatch(ctx context.Context, endpoint, auth string, job
 
 	validIdx := make([]int, 0, len(jobs))
 	validJobs := make([]v1.Job, 0, len(jobs))
+	sentAlone := false
 	for i, j := range jobs {
 		if err := validateJob(j); err != nil {
 			outcomes[i].Err = err
+			continue
+		}
+		if j.Contract == v2.Contract {
+			outcomes[i].Result, outcomes[i].Err = t.Process(ctx, endpoint, auth, j)
+			sentAlone = true
 			continue
 		}
 		validIdx = append(validIdx, i)
@@ -491,11 +498,17 @@ func (t *Transport) ProcessBatch(ctx context.Context, endpoint, auth string, job
 		}
 		return outcomes, nil
 	}
-	if err != nil {
-		return nil, err
+	if err == nil {
+		err = resp.Validate(len(validJobs))
 	}
-	if err := resp.Validate(len(validJobs)); err != nil {
-		return nil, err
+	if err != nil {
+		if !sentAlone {
+			return nil, err
+		}
+		for _, idx := range validIdx {
+			outcomes[idx].Err = err
+		}
+		return outcomes, nil
 	}
 
 	for pos, idx := range validIdx {

@@ -51,21 +51,11 @@ func fileEvidenceReason(src source) string {
 	if src.Size <= 0 {
 		return "missing_payload_evidence"
 	}
-	complete := src.FilesStatus == "single" || src.FilesStatus == "multi" && src.FileCount != nil && *src.FileCount > 0 && int64(len(src.Files)) == *src.FileCount
-	if !complete {
+	if !src.filesComplete() {
 		return "incomplete_file_evidence"
 	}
-	if src.FilesStatus == "multi" {
-		remaining := src.Size
-		for _, f := range src.Files {
-			if f.Size < 0 || f.Size > remaining {
-				return "inconsistent_file_evidence"
-			}
-			remaining -= f.Size
-		}
-		if remaining != 0 {
-			return "inconsistent_file_evidence"
-		}
+	if src.FilesStatus == "multi" && !src.sizesAddUp() {
+		return "inconsistent_file_evidence"
 	}
 	return ""
 }
@@ -84,11 +74,12 @@ func publicationPayloadReasonForFamily(src source, kind, family string) string {
 	if slices.Contains(src.Tags, model.UnsafeFileAttributesTag) {
 		return "unsafe_file_attributes"
 	}
-	paths := make([]string, 0, max(1, len(src.Files)))
+	files := src.realFiles()
+	paths := make([]string, 0, max(1, len(files)))
 	if src.FilesStatus == "single" {
 		paths = append(paths, src.Name)
 	} else {
-		for _, f := range src.Files {
+		for _, f := range files {
 			paths = append(paths, f.Path)
 		}
 	}
@@ -96,7 +87,7 @@ func publicationPayloadReasonForFamily(src source, kind, family string) string {
 		if src.FilesStatus == "single" {
 			return src.Size
 		}
-		return src.Files[idx].Size
+		return files[idx].Size
 	}
 
 	switch kind {

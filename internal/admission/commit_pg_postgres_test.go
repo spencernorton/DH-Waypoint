@@ -22,8 +22,10 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/database/search"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/model"
+	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/serving"
 	v1 "github.com/spencernorton/DH-Waypoint/processorapi/v1"
+	v2 "github.com/spencernorton/DH-Waypoint/processorapi/v2"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"gorm.io/driver/postgres"
@@ -227,6 +229,30 @@ func TestPGCommitterDirectAudioGUCAndRollbackPostgres(t *testing.T) {
 	require.NoError(t, gdb.Table("torrents").Where("torrents.info_hash = ?", goodHash.Bytes()).Where(gateExpr).Count(&visibleCount).Error)
 	require.Equal(t, int64(1), visibleCount, "admitted mapped release must immediately satisfy serving PublicationGateCondition")
 
+	t.Run("a torrent with only a v2 hash is listed under its complete hash", func(t *testing.T) {
+		hash := protocol.InfoHashV2([32]byte{0x61, 0x62, 0x63, 31: 0x64})
+		meta := makeValidatedTorrent(704, "Synthetic.Orbit.1999.2160p.WEB.mkv", false, nil, 4_000_000_000)
+		meta.Identities = protocol.TorrentIdentities{V2: &hash}
+		res := goodRes
+		res.Contract = v2.Contract
+		require.NoError(t, committer.CommitMapped(ctx, AdmittedRelease{
+			Identity:  hash,
+			Validated: meta,
+			Torrent:   model.TorrentFromMetadata(meta, "dht", false, 256),
+			Mapped: MappedResult{
+				Content:    model.Content{Type: model.ContentTypeMovie, Source: "tmdb", ID: "603", Title: "Synthetic Catalogtitle", ReleaseYear: 1999},
+				Attributes: classification.ContentAttributes{ContentType: model.NewNullContentType(model.ContentTypeMovie), Date: model.Date{Year: 1999}},
+				Strategy:   "go_local",
+			},
+			Target:          target,
+			ProcessorResult: res,
+			Source:          "dht",
+		}))
+		var visible int64
+		require.NoError(t, gdb.Table("torrents").Where("torrents.info_hash = ?", hash.Bytes()).Where(gateExpr).Count(&visible).Error)
+		require.Equal(t, int64(1), visible)
+	})
+
 	t.Run("daily episode retains its air date through admission and search", func(t *testing.T) {
 		meta := makeValidatedTorrent(703, "Synthetic.Nightly.2024.02.29.1080p.WEB.mkv", false, nil, 900_000_000)
 		torrent := model.TorrentFromMetadata(meta, "dht", false, 256)
@@ -425,5 +451,87 @@ func TestPGCommitterDirectAudioGUCAndRollbackPostgres(t *testing.T) {
 		require.Zero(t, visible(base))
 		base.ServeEnglishTrackLikely = true
 		require.Equal(t, int64(1), visible(base))
+	})
+
+	t.Run("changed match replaces prior torrent_contents row before reading source revision", func(t *testing.T) {
+		meta := makeValidatedTorrent(720, "Harbor.Signals.2022.S01E01.Eng.Dub.1080p.WEB-DL.mkv", false, nil, 1_500_000_000)
+		h := meta.Identities.Canonical()
+		tor := model.TorrentFromMetadata(meta, "dht", false, 256)
+
+		firstRes := goodRes
+		firstRes.JobID = strings.Repeat("c", 64)
+		firstProp := *goodRes.Proposal
+		firstProp.Language = &v1.LanguageClaim{Audio: []string{"en"}, Evidence: "metadata_claim", EnglishAudio: "dub"}
+		firstRes.Proposal = &firstProp
+		firstRes.Trace = json.RawMessage(`{"audio_language":"english","anime":true,"neural_heads":{"category":"movie"}}`)
+		require.NoError(t, committer.CommitMapped(ctx, AdmittedRelease{
+			Identity: h, Validated: meta, Torrent: tor,
+			Mapped: MappedResult{
+				Content: model.Content{
+					Type:             model.ContentTypeMovie,
+					Source:           "tmdb",
+					ID:               "72001",
+					Title:            "Harbor Signals",
+					ReleaseYear:      2022,
+					OriginalLanguage: model.ParseLanguage("en"),
+				},
+				Attributes: classification.ContentAttributes{
+					ContentType: model.NewNullContentType(model.ContentTypeMovie),
+					Date:        model.Date{Year: 2022},
+				},
+				Strategy: "go_local",
+			},
+			Target: target, ProcessorResult: firstRes, Source: "dht",
+		}))
+
+		// English-original non-fansub release must have is_anime=false despite trace anime=true.
+		var isAnime bool
+		require.NoError(t, gdb.Raw(`SELECT is_anime FROM torrent_contents WHERE info_hash=?`, h.Bytes()).Scan(&isAnime).Error)
+		require.False(t, isAnime, "English-original work without known fansub must not set is_anime")
+
+		// Re-commit the same hash under a different work (tv_show).
+		secondRes := goodRes
+		secondRes.JobID = strings.Repeat("d", 64)
+		prop := *goodRes.Proposal
+		prop.ContentType = "tv_show"
+		secondRes.Proposal = &prop
+		secondRes.Trace = json.RawMessage(`{"audio_language":"english","anime":false,"neural_heads":{"category":"tv_show"}}`)
+		require.NoError(t, committer.CommitMapped(ctx, AdmittedRelease{
+			Identity: h, Validated: meta, Torrent: tor,
+			Mapped: MappedResult{
+				Content: model.Content{
+					Type:             model.ContentTypeTvShow,
+					Source:           "tmdb",
+					ID:               "72002",
+					Title:            "Harbor Signals",
+					ReleaseYear:      2022,
+					OriginalLanguage: model.ParseLanguage("en"),
+				},
+				Attributes: classification.ContentAttributes{
+					ContentType: model.NewNullContentType(model.ContentTypeTvShow),
+					Episodes:    model.Episodes{1: {1: {}}},
+				},
+				Strategy: "go_local",
+			},
+			Target: target, ProcessorResult: secondRes, Source: "dht",
+		}))
+
+		var tcRows []struct {
+			ContentType string `gorm:"column:content_type"`
+			ContentID   string `gorm:"column:content_id"`
+		}
+		require.NoError(t, gdb.Raw(`SELECT content_type, content_id FROM torrent_contents WHERE info_hash=?`, h.Bytes()).Scan(&tcRows).Error)
+		require.Len(t, tcRows, 1, "changed match must delete old torrent_contents rows and leave exactly one")
+		require.Equal(t, "tv_show", tcRows[0].ContentType)
+		require.Equal(t, "72002", tcRows[0].ContentID)
+
+		var srcRev, revRev int64
+		require.NoError(t, gdb.Raw(`SELECT revision FROM processor_publication_sources WHERE info_hash=?`, h.Bytes()).Scan(&srcRev).Error)
+		require.NoError(t, gdb.Raw(`SELECT source_revision FROM processor_publication_reviews WHERE info_hash=? AND processor_id=?`, h.Bytes(), id.ID).Scan(&revRev).Error)
+		require.Equal(t, srcRev, revRev, "review source_revision must match post-delete source revision")
+
+		var vis int64
+		require.NoError(t, gdb.Table("torrents").Where("torrents.info_hash = ?", h.Bytes()).Where(gateExpr).Count(&vis).Error)
+		require.Equal(t, int64(1), vis, "replaced match must immediately satisfy PublicationGateCondition")
 	})
 }

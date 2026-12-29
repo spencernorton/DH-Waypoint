@@ -12,6 +12,7 @@ import (
 	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/plugincmd"
 	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/processcmd"
 	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/refreshseedscmd"
+	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/rematchcmd"
 	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/reprocesscmd"
 	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/searchcmd"
 	"github.com/spencernorton/DH-Waypoint/internal/app/cmd/setupcmd"
@@ -134,6 +135,7 @@ func New() fx.Option {
 			configcmd.New,
 			negcachecmd.New,
 			refreshseedscmd.New,
+			rematchcmd.New,
 			reprocesscmd.New,
 			plugincmd.New,
 			searchcmd.New,

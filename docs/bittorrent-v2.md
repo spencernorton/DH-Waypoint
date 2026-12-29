@@ -90,6 +90,9 @@ bounds and binding checks. V2 feedback uses its own contract and
 `/v2/feedback`; full identity job exports carry a v2 contract. The raw v2
 catalogue API exposes a hybrid's full identity pair. A v1-only LLM adapter can
 continue operating on v1/hybrid jobs while a v2-capable service is registered.
+With `ADMISSION_MODE=mapped_only` a new pure v2 torrent also goes to
+`/v2/process`. While the active processor registers only v1, such torrents are
+left out and counted as `processor_missing_v2_identity`.
 
 Private-source facts and explicit exclusions against a validated hybrid alias
 protect the canonical record as well. No identity association grants eligibility

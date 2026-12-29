@@ -14,6 +14,9 @@ const Contract = "dh-waypoint.processor.v1"
 // over-threshold torrents when a processor does not advertise this feature.
 const FeatureFullFileSummaryV1 = "full_file_summary_v1"
 
+// FeatureCatalogueMatchV1 advertises that a processor reads Input.CatalogueMatch.
+const FeatureCatalogueMatchV1 = "catalogue_match_v1"
+
 type Stage string
 
 const (
@@ -249,6 +252,7 @@ type SwarmInput struct {
 	AliveSource         string             `json:"alive_source,omitempty"`
 	OutcomePriors       []PriorObservation `json:"outcome_priors,omitempty"`
 }
+
 // FullFileSummary carries deterministic counters computed across 100% of
 // torrent metainfo entries (before any file-list truncation) so external policy
 // engines can enforce structural invariants even on multi-thousand-file trees.
@@ -261,6 +265,19 @@ type FullFileSummary struct {
 	MaxVideoBytes      int64  `json:"max_video_bytes"`
 	FullFileListSHA256 string `json:"full_file_list_sha256"`
 	ScannerVersion     string `json:"scanner_version"`
+}
+
+// CatalogueMatch describes the catalogue work a stored release is already matched to.
+// It is evidence about the match, not a statement that the match is right.
+type CatalogueMatch struct {
+	Source           string   `json:"source"`
+	ID               string   `json:"id"`
+	ContentType      string   `json:"content_type"`
+	Titles           []string `json:"titles"`         // title and original title, distinct
+	Year             int      `json:"year,omitempty"` // release year, or first-air year of a show
+	OriginalLanguage string   `json:"original_language,omitempty"`
+	Adult            *bool    `json:"adult,omitempty"`
+	Votes            *int     `json:"votes,omitempty"`
 }
 
 type Input struct {
@@ -279,6 +296,7 @@ type Input struct {
 	AccumulatedTags   []string            `json:"accumulated_tags,omitempty"`
 	Sources           []SourceObservation `json:"sources,omitempty"`
 	Swarm             *SwarmInput         `json:"swarm,omitempty"`
+	CatalogueMatch    *CatalogueMatch     `json:"catalogue_match,omitempty"`
 }
 type Candidate struct {
 	MatchRef
