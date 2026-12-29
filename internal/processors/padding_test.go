@@ -77,6 +77,24 @@ func TestStoredPaddingIsNotMissingFileEvidence(t *testing.T) {
 	require.NotEmpty(t, publicationPayloadReason(only, "tv_show"))
 }
 
+// A single-file torrent stores no file rows. A processor gets its file as it
+// does for a new find, so that both kinds of torrent look the same to it.
+func TestSingleFileTorrentIsSentWithItsFile(t *testing.T) {
+	src := source{Name: "Synthetic.Amber.2024.mkv", Size: 734003200, FilesStatus: "single"}
+	in := src.input(make([]byte, 20), "synthetic-core-v1", false)
+	require.Equal(t, []v1.File{{Path: src.Name, Size: src.Size}}, in.Files)
+	require.EqualValues(t, 1, *in.FileCount)
+	require.True(t, in.FilesComplete)
+	// Nothing is known about the files of these.
+	for _, status := range []string{"no_info", "over_threshold", "multi"} {
+		src.FilesStatus = status
+		in = src.input(make([]byte, 20), "synthetic-core-v1", false)
+		require.Empty(t, in.Files, status)
+		require.Nil(t, in.FileCount, status)
+		require.False(t, in.FilesComplete, status)
+	}
+}
+
 func TestPayloadEvidenceAcceptsStoredPadding(t *testing.T) {
 	_, evidence, _ := fictionalPayloadEvidence(t, "Fictional.Track.wav", fictionalWAV())
 	wav := fictionalWAV()

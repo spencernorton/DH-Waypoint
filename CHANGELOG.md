@@ -1,5 +1,9 @@
 # Changelog
 
+## 7.8.1 — 2026-12-29
+
+- Send processors the file of a stored torrent that has only one. It went out with an empty file list and no count, although `files_complete` was true; new torrents were already sent with it. A processor that looks at file names could therefore judge the same torrent differently once it was stored, and rules with `target: files` never matched such a torrent. Existing approvals stay valid. To have a refused single-file torrent judged again, queue it again.
+
 ## 7.8.0 — 2026-12-29
 
 - Review older torrents whose stored file list still contains BitTorrent padding files. They were refused as incomplete or inconsistent, because the padding was counted like real files. Queue them again after the upgrade, or let the regular pass reach them.
