@@ -1,5 +1,17 @@
 # Changelog
 
+## 7.7.0 — 2026-12-29
+
+- Let an admin interface control every plugin through the operator API. `GET /plugins` lists the plugins directory with the settings, file revision and sync result of each file, `POST /plugins/sync` reads it at once instead of within 30 seconds, and `PATCH /plugins/:id` changes a file. A change keeps the file's comments, takes effect at once, and is undone if the plugin cannot be registered with it. The compose stacks still mount the directory read-only; remove `:ro` to allow changes.
+- Set the order of all plugins in one request with `PUT /order`. Only the order changes: accepted results stay valid, and a plugin that keeps its place is not touched.
+- Change the configuration of an API-registered plugin with `PATCH /registry/:id`. It is checked like a registration. Before, this needed a complete registration.
+- Describe the settings of the three built-in drivers with a JSON Schema, and report for every plugin its `configuration_schema`, its `source` (`api` or `file`) and whether the serving policy requires it (`publication_required`). Rejected registrations now say why in `detail`.
+- `PATCH /registry/:id` answers 409 `managed_by_file` for a plugin that a file defines. It used to accept the change, which the next sync reverted within 30 seconds.
+- Fix plugin files that were removed or kept by mistake: a missing plugins directory, for example after a failed mount, deregistered every plugin in it; `enabled: false` did not deregister a plugin; and a typo in a file whose `id` differs from its name deregistered the plugin.
+- Apply neither of two plugin files that declare the same `id`. The first file name used to win.
+- Never deregister the processor that `SERVING_REQUIRED_PROCESSOR` names because of a plugin file. Its approvals decide what is listed, and they would be lost.
+- Keep accepted results when a plugin file changes only `priority`, or `state` between `active` and `draining`. Every edit used to start the plugin's work over.
+
 ## 7.6.0 — 2026-12-24
 
 - Replace the two-container Armiger setup (`armiger-ultra` plus the `adapters/armiger` Go bridge) with a single `armiger-ultra` container defaulting to `ghcr.io/spencernorton/armiger:5.1.0` on `127.0.0.1:8095` in `dh-waypoint`'s network namespace. The old bridge read a field Armiger 5 no longer returns, which caused it to abstain on every torrent with Armiger 5.x and kept the default pinned to `3.13.2`. Armiger `5.1.0` answers `dh-waypoint.processor.v1` natively and proposes category, title/year/season/episodes, audio language and safety exclusions. `adapters/armiger` has been removed. Existing setups keep working without editing `plugins/armiger-ultra.plugin.yml`, except users who pinned an older `ARMIGER_VERSION` in `.env` must remove that pin (versions before `5.1.0` do not answer the processor protocol) and run `docker compose up -d --remove-orphans` to remove the orphaned `armiger` bridge container.

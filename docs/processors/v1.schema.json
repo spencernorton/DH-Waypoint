@@ -38,6 +38,25 @@
       ],
       "type": "object"
     },
+    "CapabilityDigests": {
+      "additionalProperties": false,
+      "properties": {
+        "core_digest": {
+          "type": "string"
+        },
+        "mmgl_digest": {
+          "type": "string"
+        },
+        "policy_digest": {
+          "type": "string"
+        },
+        "safety_digest": {
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
     "CoreLivenessRequest": {
       "additionalProperties": false,
       "properties": {
@@ -750,11 +769,54 @@
       ],
       "type": "object"
     },
+    "FullFileSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "carrier_count": {
+          "type": "integer"
+        },
+        "full_file_list_sha256": {
+          "type": "string"
+        },
+        "hard_dropper_count": {
+          "type": "integer"
+        },
+        "max_video_bytes": {
+          "type": "integer"
+        },
+        "padding_bytes": {
+          "type": "integer"
+        },
+        "padding_files_count": {
+          "type": "integer"
+        },
+        "scanner_version": {
+          "type": "string"
+        },
+        "total_files": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "total_files",
+        "padding_files_count",
+        "padding_bytes",
+        "hard_dropper_count",
+        "carrier_count",
+        "max_video_bytes",
+        "full_file_list_sha256",
+        "scanner_version"
+      ],
+      "type": "object"
+    },
     "Identity": {
       "additionalProperties": false,
       "properties": {
         "artifact_digest": {
           "type": "string"
+        },
+        "capability_digests": {
+          "$ref": "#/$defs/CapabilityDigests"
         },
         "id": {
           "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,95}$",
@@ -775,7 +837,8 @@
         "version",
         "model_version",
         "policy_version",
-        "artifact_digest"
+        "artifact_digest",
+        "capability_digests"
       ],
       "type": "object"
     },
@@ -843,6 +906,16 @@
         },
         "files_complete": {
           "type": "boolean"
+        },
+        "full_file_summary": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FullFileSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "info_hash": {
           "type": "string"
@@ -1176,6 +1249,15 @@
         "contract": {
           "const": "dh-waypoint.processor.v1"
         },
+        "features": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "processor": {
           "$ref": "#/$defs/Identity"
         },
@@ -1291,6 +1373,9 @@
         "configuration": {
           "type": "object"
         },
+        "configuration_schema": {
+          "type": "object"
+        },
         "configured": {
           "type": "boolean"
         },
@@ -1384,6 +1469,9 @@
         "processor": {
           "$ref": "#/$defs/Identity"
         },
+        "publication_required": {
+          "type": "boolean"
+        },
         "qualification": {
           "type": "string"
         },
@@ -1400,6 +1488,9 @@
             }
           ]
         },
+        "source": {
+          "type": "string"
+        },
         "started_at": {
           "type": "string"
         },
@@ -1408,7 +1499,10 @@
         }
       },
       "required": [
+        "source",
+        "publication_required",
         "configuration",
+        "configuration_schema",
         "auth_env",
         "execution_generation",
         "instance_id",
@@ -1537,6 +1631,9 @@
     "RegistryControl": {
       "additionalProperties": false,
       "properties": {
+        "configuration": {
+          "type": "object"
+        },
         "expected_generation": {
           "type": "integer"
         },

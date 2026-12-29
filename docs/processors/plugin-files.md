@@ -20,7 +20,7 @@ The processors worker reconciles one directory every 30 seconds:
 - default: `plugins` (relative to the process working directory;
   the compose stacks mount `./plugins` to `/plugins`)
 - empty string disables directory sync entirely
-- a missing directory is fine: sync is a no-op
+- a missing or unreadable directory is a no-op: nothing is deregistered
 
 File lifecycle:
 
@@ -28,8 +28,10 @@ File lifecycle:
 |---|---|
 | Add `<id>.plugin.yml` | Plugin registered |
 | Edit the file | Registration updated under a new generation |
+| Change only `priority`, or `state` between `active` and `draining` | Applied; accepted results stay valid |
 | Delete the file, or set `enabled: false` | Plugin deregistered |
-| Introduce a typo while editing | File skipped and logged; the previous registration stays |
+| Introduce a typo while editing | File skipped and logged; the previous registration stays. While a broken file does not show its `id`, deleting other files deregisters nothing |
+| Two files declare the same ID | Both skipped and logged; the previous registration stays |
 | File ID collides with an API-created registration | File skipped and logged; the API registration is never modified |
 
 Ownership is persisted on the registration itself (`source: file`),
@@ -37,6 +39,24 @@ so a file deleted while the core is stopped is still deregistered
 by the first sync after restart. Re-registering through the
 [operator API](operator-api.md) claims the registration for the API
 (`source: api`); file sync then leaves it alone.
+
+The processor that `SERVING_REQUIRED_PROCESSOR` names is the exception: file
+sync never deregisters it, because its approvals decide what is listed and
+would be lost. Remove it with `DELETE /registry/:id` if you mean to.
+
+## Changing files from an admin interface
+
+The operator API can list the directory and change a file in it
+(`GET /plugins`, `PATCH /plugins/:id`, see the
+[operator API](operator-api.md)). A change keeps the file's comments, takes
+effect at once and is undone if the plugin cannot be registered with it. The one
+exception: a plugin that is not registered because its service does not answer
+can still be paused.
+DH-Waypoint needs write access for that. The compose stacks mount the
+directory read-only; to allow changes, remove `:ro` from
+`./plugins:/plugins:ro` and make the folder writable for the user that the
+container runs as. While it is read-only, the API answers
+`plugin_folder_read_only` and everything else works as before.
 
 ## File format
 
@@ -61,8 +81,8 @@ Rules:
   catches them before deployment). Nothing is silently ignored.
 - `id` must match the ID the service reports in its manifest
   (for `http` drivers) — registration fails otherwise.
-- `configuration` must not contain credentials; the core rejects
-  credential-looking keys. Secrets belong in `auth_env`-named
+- `configuration` must not contain credentials; a file with
+  credential-looking keys is invalid. Secrets belong in `auth_env`-named
   variables or the credential directory.
 - Files are capped at 64 KiB, at most 64 files are read, and the
   registry itself caps at 16 processors.

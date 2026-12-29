@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"slices"
 	"sort"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -76,12 +75,8 @@ type Plan struct {
 	Admission  *v1.AdmissionPolicy `json:"admission,omitempty"`
 }
 type Store struct {
-	logger *zap.SugaredLogger
-	// pluginOwned tracks registry IDs managed by plugins-directory
-	// files (see plugindir.go). In-memory by design: registrations
-	// created through the operator API are never in this set.
-	pluginMu         sync.Mutex
-	pluginOwned      map[string]bool
+	logger           *zap.SugaredLogger
+	plugins          pluginState
 	filter           *contentfilter.Filter
 	forbiddenTypes   map[string]bool
 	noiseV2          bool
@@ -118,7 +113,7 @@ func NewStore(c Config, p lazy.Lazy[*pgxpool.Pool], policy string) (*Store, erro
 	transport.onStrictFallback = func(endpoint string) {
 		metrics.strictFallback.WithLabelValues(endpoint).Inc()
 	}
-	return &Store{dispatch: dispatchOrder{gate: make(chan struct{}, 1)}, pool: p, cfg: c, policy: policy, transport: transport, metrics: metrics, payloadDrainBackoff: defaultPayloadDrainBackoff, scanHold: scanHoldBound}, nil
+	return &Store{dispatch: dispatchOrder{gate: make(chan struct{}, 1)}, plugins: pluginState{gate: make(chan struct{}, 1)}, pool: p, cfg: c, policy: policy, transport: transport, metrics: metrics, payloadDrainBackoff: defaultPayloadDrainBackoff, scanHold: scanHoldBound}, nil
 }
 
 // SetLogger attaches a logger for background work (plugin directory
@@ -515,7 +510,17 @@ func invalidateFor(ctx context.Context, tx pgx.Tx, reason string) error {
  FROM invalidated j WHERE a.job_id=j.job_id AND a.lease_generation=j.lease_generation AND a.finished_at IS NULL`, reason)
 	return e
 }
+
+// Control changes settings of a plugin that is registered through the API.
 func (s *Store) Control(ctx context.Context, id string, c v1.RegistryControl) error {
+	if c.Configuration != nil {
+		return s.reconfigure(ctx, id, c)
+	}
+	return s.control(ctx, id, c, "api")
+}
+
+// control is Control for the owner of the registration, "api" or "file".
+func (s *Store) control(ctx context.Context, id string, c v1.RegistryControl, source string) error {
 	if c.Priority != nil && (*c.Priority < 0 || *c.Priority > 1000) {
 		return ErrControl
 	}
@@ -538,15 +543,18 @@ func (s *Store) Control(ctx context.Context, id string, c v1.RegistryControl) er
 		return e
 	}
 	var gen, execGen int64
-	var state, mode, driver string
+	var state, mode, driver, owner string
 	var priority int
 	var selRaw, learnRaw []byte
-	e = tx.QueryRow(ctx, `SELECT generation,execution_generation,state,mode,priority,selector,learning,driver FROM processor_registry WHERE id=$1 FOR UPDATE`, id).Scan(&gen, &execGen, &state, &mode, &priority, &selRaw, &learnRaw, &driver)
+	e = tx.QueryRow(ctx, `SELECT generation,execution_generation,state,mode,priority,selector,learning,driver,source FROM processor_registry WHERE id=$1 FOR UPDATE`, id).Scan(&gen, &execGen, &state, &mode, &priority, &selRaw, &learnRaw, &driver, &owner)
 	if errors.Is(e, pgx.ErrNoRows) {
 		return ErrAbsent
 	}
 	if e != nil {
 		return e
+	}
+	if owner == "file" && source != "file" {
+		return ErrManagedByFile
 	}
 	if c.ExpectedGeneration != gen {
 		return ErrConflict

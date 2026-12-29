@@ -71,6 +71,9 @@ func (s *Store) Apply(e *gin.Engine) error {
 			"feedback":                v1.FeedbackContract,
 			"stacking":                "selector-priority-v1",
 			"builtin_drivers":         "v1",
+			"plugin_files":            v1.PluginFilesContract,
+			"order":                   v1.OrderContract,
+			"registry_configuration":  "v1",
 		}})
 	})
 	g.GET("/admission", func(c *gin.Context) {
@@ -123,11 +126,7 @@ func (s *Store) Apply(e *gin.Engine) error {
 		}
 		_, err := s.Register(c.Request.Context(), c.Param("id"), w)
 		if err != nil {
-			if errors.Is(err, ErrRegistration) {
-				c.JSON(422, gin.H{"error": "registration_rejected"})
-			} else {
-				apiError(c, err)
-			}
+			apiError(c, err)
 			return
 		}
 		s.registryStatus(c)
@@ -137,8 +136,8 @@ func (s *Store) Apply(e *gin.Engine) error {
 		if !body(c, &w) {
 			return
 		}
-		if w.ExpectedGeneration <= 0 || (w.State == nil && w.Mode == nil && w.Priority == nil && w.Selector == nil && w.Learning == nil) {
-			c.JSON(400, gin.H{"error": "invalid_control"})
+		if w.ExpectedGeneration <= 0 || (w.State == nil && w.Mode == nil && w.Priority == nil && w.Selector == nil && w.Learning == nil && w.Configuration == nil) || (w.Configuration != nil && emptyJSON(w.Configuration)) {
+			apiError(c, ErrControl)
 			return
 		}
 		if err := s.Control(c.Request.Context(), c.Param("id"), w); err != nil {
@@ -158,6 +157,42 @@ func (s *Store) Apply(e *gin.Engine) error {
 			return
 		}
 		c.Status(204)
+	})
+	g.PUT("/order", func(c *gin.Context) {
+		var w v1.OrderWrite
+		if !body(c, &w) {
+			return
+		}
+		order, err := s.Reorder(c.Request.Context(), w)
+		if err != nil {
+			apiError(c, err)
+			return
+		}
+		c.JSON(200, order)
+	})
+	g.GET("/plugins", s.pluginFolder)
+	g.POST("/plugins/sync", func(c *gin.Context) {
+		if err := s.SyncPluginDir(c.Request.Context()); err != nil {
+			// The answer names what failed, plugin by plugin.
+			s.log().Warnw("plugin directory sync", "error", err)
+		}
+		s.pluginFolder(c)
+	})
+	g.PATCH("/plugins/:id", func(c *gin.Context) {
+		var w v1.PluginControl
+		if !body(c, &w) {
+			return
+		}
+		if (w.Enabled == nil && w.State == nil && w.Mode == nil && w.Priority == nil && w.Selector == nil && w.Learning == nil && w.Configuration == nil) || (w.Configuration != nil && emptyJSON(w.Configuration)) {
+			apiError(c, ErrControl)
+			return
+		}
+		plugin, err := s.ControlPlugin(c.Request.Context(), c.Param("id"), w)
+		if err != nil {
+			apiError(c, err)
+			return
+		}
+		c.JSON(200, plugin)
 	})
 	g.GET("/jobs", func(c *gin.Context) {
 		limit, err := strconv.Atoi(c.DefaultQuery("limit", "50"))
@@ -327,28 +362,52 @@ func body(c *gin.Context, v any) bool {
 	}
 	return true
 }
-func apiError(c *gin.Context, e error) {
-	code, reason := 503, "storage_unavailable"
-	if errors.Is(e, ErrAbsent) || errors.Is(e, pgx.ErrNoRows) {
-		code, reason = 404, "not_found"
+func (s *Store) pluginFolder(c *gin.Context) {
+	folder, err := s.PluginFolder(c.Request.Context())
+	if err != nil {
+		apiError(c, err)
+		return
 	}
-	if errors.Is(e, ErrConflict) || errors.Is(e, ErrStale) {
-		code, reason = 409, "generation_conflict"
-	}
-	if errors.Is(e, ErrCapacity) {
-		code, reason = 429, "capacity_exhausted"
-	}
-	if errors.Is(e, ErrControl) {
-		code, reason = 400, "invalid_control"
-	}
-	if errors.Is(e, errCursor) {
-		code, reason = 400, "invalid_cursor"
-	}
-	if errors.Is(e, errExportLimit) {
-		code, reason = 413, "export_limit"
-	}
-	c.JSON(code, gin.H{"error": reason})
+	c.JSON(200, folder)
 }
+
+func apiError(c *gin.Context, e error) {
+	code, reason := errorCode(e)
+	detail := reason
+	if errors.Is(e, ErrRegistration) {
+		detail = rejection(e)
+	}
+	c.JSON(code, gin.H{"error": reason, "detail": detail})
+}
+
+func errorCode(e error) (int, string) {
+	for _, known := range []struct {
+		err    error
+		code   int
+		reason string
+	}{
+		{errExportLimit, 413, "export_limit"},
+		{errCursor, 400, "invalid_cursor"},
+		{ErrControl, 400, "invalid_control"},
+		{ErrRegistration, 422, "registration_rejected"},
+		{ErrCapacity, 429, "capacity_exhausted"},
+		{ErrConflict, 409, "generation_conflict"},
+		{ErrStale, 409, "generation_conflict"},
+		{ErrRevision, 409, "revision_conflict"},
+		{ErrManagedByFile, 409, "managed_by_file"},
+		{ErrPluginConflict, 409, "plugin_conflict"},
+		{ErrFolderReadOnly, 409, "plugin_folder_read_only"},
+		{ErrPublicationRequired, 409, "publication_processor_required"},
+		{ErrAbsent, 404, "not_found"},
+		{pgx.ErrNoRows, 404, "not_found"},
+	} {
+		if errors.Is(e, known.err) {
+			return known.code, known.reason
+		}
+	}
+	return 503, "storage_unavailable"
+}
+
 func (s *Store) registryStatus(c *gin.Context) {
 	status, err := s.Status(c.Request.Context())
 	if err != nil {
