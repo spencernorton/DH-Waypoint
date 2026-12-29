@@ -209,6 +209,7 @@ func (q tmdbTitleQuery) matchSeries(ctx context.Context, client tmdb.Client, epi
 	const tv = model.ContentTypeTvShow
 	var kept []scoredMatchCandidate
 	var deleted []model.Content
+	ran := false // whether any of kept was on air, at the time if that is known
 	contents := make([]model.Content, len(ranked))
 	probes := 0
 	for i, candidate := range ranked {
@@ -255,11 +256,13 @@ func (q tmdbTitleQuery) matchSeries(ctx context.Context, client tmdb.Client, epi
 		c.unlisted = details.ExternalIDs.TVDBID == 0
 		c.voteCount = details.VoteCount // stored votes can date from the premiere
 		contents[i], kept = content, append(kept, c)
+		ran = ran || details.FirstAirDate+details.LastAirDate != "" && onAir(details, aired)
 		sort.Slice(kept, func(i, j int) bool { return betterScoredCandidate(kept[i], kept[j]) })
 	}
-	if len(kept) == 0 {
-		// TMDB deletes sports events and other entries that releases, and the
-		// ids stored with them, still refer to.
+	// TMDB deletes sports events and other entries that releases, and the ids
+	// stored with them, still refer to. A namesake that is only planned, or was
+	// not on air at the time, does not take their place.
+	if len(kept) == 0 || len(deleted) > 0 && !ran {
 		if len(deleted) == 1 {
 			return deleted[0], nil
 		}

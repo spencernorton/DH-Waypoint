@@ -367,7 +367,8 @@ func TestAdmissionKeepsFormerTitle(t *testing.T) {
 }
 
 // TMDB deletes entries, sports events for example. The stored show stays usable
-// unless a live entry fits or a second deleted one has the same name.
+// unless a live entry fits or a second deleted one has the same name. A live entry
+// that is only planned, or was not on air at the time, does not count.
 func TestAdmissionKeepsDeletedShow(t *testing.T) {
 	const orbit = "Synthetic Orbit"
 	gone := namesake{title: orbit, deleted: true}
@@ -377,6 +378,10 @@ func TestAdmissionKeepsDeletedShow(t *testing.T) {
 		}}
 		return tmdbCandidate{id: id, titles: []string{orbit}, stored: &c}
 	}
+	uncounted := stored(1) // saved before the season count was kept
+	uncounted.stored.Attributes = nil
+	planned := namesake{title: orbit, seasons: 1}
+	later := namesake{title: orbit, first: "2027-01-01", running: true, seasons: 1}
 	for name, tc := range map[string]struct {
 		shows  []namesake
 		local  []tmdbCandidate
@@ -389,6 +394,12 @@ func TestAdmissionKeepsDeletedShow(t *testing.T) {
 		"two were deleted":        {[]namesake{gone, gone}, []tmdbCandidate{stored(1), stored(2)}, 2, ""},
 		"it never had the season": {[]namesake{gone}, []tmdbCandidate{stored(1)}, 9, ""},
 		"it is not stored":        {[]namesake{gone}, nil, 2, ""},
+		"another is planned":      {[]namesake{gone, planned}, []tmdbCandidate{stored(1)}, 2, "1"},
+		"the planned one first":   {[]namesake{planned, gone}, []tmdbCandidate{stored(2)}, 2, "2"},
+		"season named by a year":  {[]namesake{gone, planned}, []tmdbCandidate{uncounted}, 2026, "1"},
+		"another came later":      {[]namesake{gone, later}, []tmdbCandidate{uncounted}, 2026, "1"},
+		"two gone, one planned":   {[]namesake{gone, gone, planned}, []tmdbCandidate{stored(1), stored(2)}, 2, ""},
+		"only a planned one":      {[]namesake{planned}, nil, 1, "1"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := LookupTMDBBySearch(t.Context(), namesakeCatalog{shows: tc.shows}, model.ContentTypeTvShow, orbit, 0,
