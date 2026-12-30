@@ -502,6 +502,15 @@ func (t *Transport) ProcessBatch(ctx context.Context, endpoint, auth string, job
 		}
 		if j.Contract == v2.Contract {
 			outcomes[i].Result, outcomes[i].Err = t.Process(ctx, endpoint, auth, j)
+			if IsRateLimited(outcomes[i].Err) {
+				for _, pending := range validIdx {
+					outcomes[pending].Err = outcomes[i].Err
+				}
+				for pending := i + 1; pending < len(jobs); pending++ {
+					outcomes[pending].Err = outcomes[i].Err
+				}
+				return outcomes, nil
+			}
 			sentAlone = true
 			continue
 		}
@@ -520,9 +529,9 @@ func (t *Transport) ProcessBatch(ctx context.Context, endpoint, auth string, job
 	err := t.callBatch(ctx, endpoint, auth, "/v1/process_batch", reqBody, &resp)
 	if errors.Is(err, errNotFound) {
 		t.strictEndpoints.Store(cacheKey, time.Now().Add(t.effectiveStrictTTL()))
-		for _, idx := range validIdx {
-			r, perr := t.Process(ctx, endpoint, auth, jobs[idx])
-			outcomes[idx] = BatchOutcome{Result: r, Err: perr}
+		fallback := t.processBatchSequential(ctx, endpoint, auth, validJobs)
+		for pos, idx := range validIdx {
+			outcomes[idx] = fallback[pos]
 		}
 		return outcomes, nil
 	}
@@ -569,6 +578,14 @@ func (t *Transport) processBatchSequential(ctx context.Context, endpoint, auth s
 	for i, j := range jobs {
 		r, err := t.Process(ctx, endpoint, auth, j)
 		outcomes[i] = BatchOutcome{Result: r, Err: err}
+		if IsTransportUnavailable(err) {
+			// The endpoint is unavailable or throttling. Leave unsent work
+			// with the admission worker, preserving already answered items.
+			for pending := i + 1; pending < len(jobs); pending++ {
+				outcomes[pending].Err = err
+			}
+			break
+		}
 	}
 	return outcomes
 }

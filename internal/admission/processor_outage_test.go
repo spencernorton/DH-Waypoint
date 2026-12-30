@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/spencernorton/DH-Waypoint/internal/processors"
@@ -110,11 +111,7 @@ func TestReadyProcessorIsolatesOneFailingRelease(t *testing.T) {
 			}
 			require.Eventually(t, func() bool { return healthy.Load() == 39 }, 3*time.Second, 10*time.Millisecond)
 			p.Stop()
-			if failure == "crash" {
-				require.Equal(t, int32(3), probes.Load())
-			} else {
-				require.Equal(t, int32(2), probes.Load())
-			}
+			require.Equal(t, int32(2), probes.Load())
 			require.Len(t, p.retries, 1)
 			require.Contains(t, p.retries[0].Validated.Info.BestName(), "Fault")
 		})
@@ -151,7 +148,7 @@ func TestInferenceUnavailableDespiteReadyStatus(t *testing.T) {
 		code                    int
 		failures, total, probes int32
 	}{
-		{"backend down", http.StatusServiceUnavailable, 3, 5, 3},
+		{"backend down", http.StatusServiceUnavailable, 3, 7, 3},
 		{"rate limited", http.StatusTooManyRequests, 1, 2, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -208,6 +205,93 @@ func TestInferenceUnavailableDespiteReadyStatus(t *testing.T) {
 			require.Equal(t, tc.probes, probes.Load())
 			require.Equal(t, int32(len(batch)), answered.Load())
 			require.Empty(t, p.retries)
+		})
+	}
+}
+
+// Reuse a real transport error with a virtual clock, so minutes of backoff
+// and the retry pump run deterministically without sleeping in the test.
+type faultProcessor struct {
+	err         error
+	crash, slow bool
+	all         atomic.Bool
+	good, calls atomic.Int32
+}
+
+func (f *faultProcessor) ActiveProcessor(context.Context) (ProcessorTarget, error) {
+	return ProcessorTarget{}, nil
+}
+func (f *faultProcessor) processorOffline(context.Context, ProcessorTarget) bool { return f.crash }
+func (f *faultProcessor) ProcessBatch(_ context.Context, _ ProcessorTarget, jobs []v1.Job) ([]processors.BatchOutcome, error) {
+	f.calls.Add(1)
+	for _, j := range jobs {
+		if f.all.Load() || strings.Contains(j.Input.Name, "Fault") || (f.slow && len(jobs) > 8) {
+			return nil, f.err
+		}
+	}
+	out := make([]processors.BatchOutcome, len(jobs))
+	for i, j := range jobs {
+		out[i].Result = v1.Result{Binding: j.Binding, Outcome: v1.Abstained}
+	}
+	f.good.Add(int32(len(out)))
+	return out, nil
+}
+
+func TestWorkerMakesProgressPastMultipleFailures(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
+	_, err := processors.NewTransport(time.Second).Status(t.Context(), srv.URL, "")
+	srv.Close()
+	require.True(t, processors.IsTransportUnavailable(err))
+	for _, tc := range []struct {
+		name             string
+		size, faults     int
+		crash, slow, all bool
+	}{
+		{"two in one batch", 32, 2, false, false, false},
+		{"comparison also fails", 1, 2, false, false, false},
+		{"repeated crashes", 32, 2, true, false, false},
+		{"large requests time out", 32, 0, false, true, false},
+		{"all inference unavailable", 32, 0, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := &faultProcessor{err: err, crash: tc.crash, slow: tc.slow}
+				f.all.Store(tc.all)
+				cfg := NewDefaultConfig()
+				cfg.Mode, cfg.Workers, cfg.BatchSize, cfg.QueueCapacity = ModeMappedOnly, 1, tc.size, 32
+				p := NewPipeline(PipelineParams{Config: cfg, Processor: f, Metrics: NewMetrics()})
+				p.Start(t.Context())
+				defer p.Stop()
+				var accepted atomic.Int32
+				go func() {
+					for i := range 320 {
+						name := "Synthetic.Orbit.2025.1080p.mkv"
+						if i < tc.faults {
+							name = "Synthetic.Fault.2025.1080p.mkv"
+						}
+						if !p.Submit(t.Context(), IngestItem{Validated: makeValidatedTorrent(uint64(i+1), name, false, nil, 900000000)}) {
+							return
+						}
+						accepted.Add(1)
+					}
+				}()
+				if tc.all {
+					time.Sleep(5 * time.Minute)
+				} else {
+					time.Sleep(30 * time.Second)
+				}
+				synctest.Wait()
+				if tc.all {
+					require.LessOrEqual(t, int(accepted.Load()), 32+v1.MaxBatchJobs+1)
+					require.LessOrEqual(t, int(f.calls.Load()), 34)
+					require.Empty(t, p.retries)
+					f.all.Store(false)
+					time.Sleep(31 * time.Second)
+					synctest.Wait()
+				}
+				require.Equal(t, 320, int(accepted.Load()))
+				require.Equal(t, 320-tc.faults, int(f.good.Load()))
+			})
 		})
 	}
 }

@@ -390,53 +390,57 @@ type workerRound struct {
 	answered         bool
 }
 
-// Hold unacknowledged items locally so a full input channel stops intake.
-// When a request fails, try two disjoint halves. Stop splitting whenever
-// neither half gets an answer. A processor crash can take status down too:
-// try the other half first on recovery so a bad item cannot starve its peers.
+// Keep unanswered work in memory. Start with a full batch, then try at
+// most two smaller requests per round. Shrinking after a pause lets slow
+// batches make progress without fanning out during an outage. Rotate
+// untested items to the front when a crash takes the status endpoint down.
 func (p *Pipeline) processWorkerBatch(ctx context.Context, batch []IngestItem) {
-	split, smallProbe := false, false
+	size := len(batch)
 	delay := time.Second
-	for {
+	first := true
+	for len(batch) > 0 {
 		var r workerRound
-		if split && len(batch) > 1 {
-			p.metrics.ObserveStage("stage1", "split", "transport_error")
-			mid := len(batch) / 2
-			if smallProbe {
-				// Both halves may still exceed the processor's time budget.
-				// Check one item separately after backing off, rotating below
-				// if neither request succeeds.
-				mid = 1
+		for request := 0; request < 2 && len(batch) > 0; request++ {
+			if !first || request != 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-p.stopCh:
+					return
+				default:
+				}
 			}
-			p.processBatch(ctx, batch[:mid], &r)
+			n := min(size, len(batch))
+			p.processBatch(ctx, batch[:n], &r)
+			batch = batch[n:]
 			if r.pause {
-				r.held = append(slices.Clone(batch[mid:]), r.held...)
-			} else {
-				p.processBatch(ctx, batch[mid:], &r)
+				break
 			}
-		} else {
-			p.processBatch(ctx, batch, &r)
 		}
-		if len(r.held) == 0 || ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return
 		}
-		if r.answered && len(r.held) == 1 && r.transportFailure {
-			// Another inference in this round succeeded. Only the isolated
-			// failure spends an item retry, even if it crashed the service.
-			p.enqueueRetry(r.held[0], 0)
-			return
+		if r.answered {
+			delay = time.Second
+			if len(r.held) == 1 && r.transportFailure {
+				// Spend a retry only for a single failure alongside a
+				// successful inference. Other untested items stay in batch.
+				p.enqueueRetry(r.held[0], 0)
+				r.held = nil
+			}
 		}
-		wasSplit := split
-		split = r.transportFailure
-		batch = r.held
-		if smallProbe && !r.pause && !r.answered && len(batch) > 1 {
-			first := batch[0]
-			copy(batch, batch[1:])
-			batch[len(batch)-1] = first
-		}
-		smallProbe = split && wasSplit && !r.answered
-		if !r.pause && split && len(batch) > 1 && (!wasSplit || r.answered) {
+		startedFull := first
+		first = false
+		if len(r.held) == 0 {
 			continue
+		}
+		batch = append(batch, r.held...)
+		if r.transportFailure && size > 1 {
+			size = (size + 1) / 2
+			p.metrics.ObserveStage("stage1", "split", "transport_error")
+			if !r.pause && (startedFull || r.answered) && len(batch) > 1 {
+				continue
+			}
 		}
 		timer := time.NewTimer(delay)
 		select {
@@ -449,14 +453,15 @@ func (p *Pipeline) processWorkerBatch(ctx context.Context, batch []IngestItem) {
 		case <-timer.C:
 		}
 		delay = min(30*time.Second, delay*2)
-		if split && len(batch) == 1 {
-			// A singleton has no comparison. Borrow at most one other
-			// queued item and keep the two requests separate even at batch size 1.
+		if r.transportFailure && size == 1 && !r.answered && len(batch) <= v1.MaxBatchJobs {
+			// Even two individually failing inputs need a fresh comparison.
+			// Take at most one per backoff interval, up to one protocol batch
+			// plus one comparison per worker. Never combine these requests.
 			select {
 			case other := <-p.inCh:
-				batch = []IngestItem{other, batch[0]}
+				batch = append([]IngestItem{other}, batch...)
 			case other := <-p.readyCh:
-				batch = []IngestItem{other, batch[0]}
+				batch = append([]IngestItem{other}, batch...)
 			default:
 			}
 			p.observeInputDepth()

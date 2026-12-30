@@ -196,3 +196,28 @@ func TestProcessBatchSendsV2JobsOneByOne(t *testing.T) {
 	_, err = NewTransport(5*time.Second).ProcessBatch(context.Background(), srv.URL, "", []v1.Job{jobs[0], jobs[2]})
 	require.Error(t, err)
 }
+
+func TestSequentialFallbackHonorsRateLimit(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/process_batch" {
+			http.NotFound(w, r)
+			return
+		}
+		calls.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+	tr := NewTransport(time.Second)
+	job := syntheticMultiCapJob("test-review", "1.0.0")
+	jobs := []v1.Job{job, job, job, job}
+	for want := int32(1); want <= 2; want++ {
+		outcomes, err := tr.ProcessBatch(t.Context(), server.URL, "", jobs)
+		require.NoError(t, err)
+		require.Len(t, outcomes, len(jobs))
+		for _, out := range outcomes {
+			require.True(t, IsRateLimited(out.Err), "%v", out.Err)
+		}
+		require.Equal(t, want, calls.Load(), "one request before backing off, including cached fallback")
+	}
+}
