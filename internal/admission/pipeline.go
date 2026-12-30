@@ -662,11 +662,43 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, hold fu
 	t1 := time.Now()
 	batchOut, err := p.processor.ProcessBatch(ctx, target, jobs)
 	p.metrics.ObserveLatency("stage1", time.Since(t1))
+	offline := sync.OnceValue(func() bool {
+		checker, ok := p.processor.(interface {
+			processorOffline(context.Context, ProcessorTarget) bool
+		})
+		return hold != nil && ok && checker.processorOffline(ctx, target)
+	})
 	if err != nil || len(batchOut) != len(survivors) {
+		transportFailure := processors.IsTransportUnavailable(err)
+		unavailable := transportFailure && offline()
+		if transportFailure && !unavailable && hold != nil && len(survivors) > 1 && ctx.Err() == nil {
+			// Split only unanswered work. A faulty job must neither stall
+			// capture nor spend its neighbours' retries. Re-enter through
+			// stage zero with fresh deadlines. Batch size bounds depth at 5.
+			p.metrics.ObserveStage("stage1", "split", "processor_ready")
+			for _, group := range [][]stage1Candidate{survivors[:len(survivors)/2], survivors[len(survivors)/2:]} {
+				select {
+				case <-p.stopCh:
+					return outcomes
+				case <-ctx.Done():
+					return outcomes
+				default:
+				}
+				part := make([]IngestItem, len(group))
+				for i, c := range group {
+					part[i] = c.item
+				}
+				results := p.processBatch(ctx, part, hold)
+				for i, c := range group {
+					outcomes[c.idx] = results[i]
+				}
+			}
+			return outcomes
+		}
 		p.logger.Debugw("stage1 batch call failed; deferring for retry", "count", len(survivors), "err", err)
 		for _, c := range survivors {
 			p.metrics.ObserveStage("stage1", "defer", "transport_error")
-			queued := retryProcessor(c.item, processors.IsTransportUnavailable(err))
+			queued := retryProcessor(c.item, unavailable)
 			outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: queued, Stage: "stage1", Detail: "transport_error"}
 		}
 		return outcomes
@@ -677,7 +709,7 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, hold fu
 		bo := batchOut[i]
 		if bo.Err != nil {
 			p.metrics.ObserveStage("stage1", "defer", "item_error")
-			queued := retryProcessor(c.item, processors.IsTransportUnavailable(bo.Err))
+			queued := retryProcessor(c.item, processors.IsTransportUnavailable(bo.Err) && offline())
 			outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: queued, Stage: "stage1", Detail: bo.Err.Error()}
 			continue
 		}
