@@ -381,15 +381,62 @@ func (p *Pipeline) runWorker(ctx context.Context) {
 	}
 }
 
-// Keep at most one batch per worker when the processor is offline. A full
-// input queue then blocks Submit. Rebuild the jobs on each probe so policy,
-// processor generation and deadlines are fresh, even after a long outage.
+// A round covers either the original batch or at most two independent
+// sub-batches. A ready status endpoint alone does not prove inference works.
+type workerRound struct {
+	held             []IngestItem
+	transportFailure bool
+	pause            bool
+	answered         bool
+}
+
+// Hold unacknowledged items locally so a full input channel stops intake.
+// When a request fails, try two disjoint halves. Stop splitting whenever
+// neither half gets an answer. A processor crash can take status down too:
+// try the other half first on recovery so a bad item cannot starve its peers.
 func (p *Pipeline) processWorkerBatch(ctx context.Context, batch []IngestItem) {
-	for delay := time.Second; ; delay = min(30*time.Second, 2*delay) {
-		var held []IngestItem
-		p.processBatch(ctx, batch, func(item IngestItem) { held = append(held, item) })
-		if len(held) == 0 {
+	split, smallProbe := false, false
+	delay := time.Second
+	for {
+		var r workerRound
+		if split && len(batch) > 1 {
+			p.metrics.ObserveStage("stage1", "split", "transport_error")
+			mid := len(batch) / 2
+			if smallProbe {
+				// Both halves may still exceed the processor's time budget.
+				// Check one item separately after backing off, rotating below
+				// if neither request succeeds.
+				mid = 1
+			}
+			p.processBatch(ctx, batch[:mid], &r)
+			if r.pause {
+				r.held = append(slices.Clone(batch[mid:]), r.held...)
+			} else {
+				p.processBatch(ctx, batch[mid:], &r)
+			}
+		} else {
+			p.processBatch(ctx, batch, &r)
+		}
+		if len(r.held) == 0 || ctx.Err() != nil {
 			return
+		}
+		if r.answered && len(r.held) == 1 && r.transportFailure {
+			// Another inference in this round succeeded. Only the isolated
+			// failure spends an item retry, even if it crashed the service.
+			p.enqueueRetry(r.held[0], 0)
+			return
+		}
+		wasSplit := split
+		split = r.transportFailure
+		batch = r.held
+		if smallProbe && !r.pause && !r.answered && len(batch) > 1 {
+			first := batch[0]
+			copy(batch, batch[1:])
+			batch[len(batch)-1] = first
+		}
+		smallProbe = split && wasSplit && !r.answered
+		if !r.pause && split && len(batch) > 1 && (!wasSplit || r.answered) {
+			continue
 		}
 		timer := time.NewTimer(delay)
 		select {
@@ -400,7 +447,19 @@ func (p *Pipeline) processWorkerBatch(ctx context.Context, batch []IngestItem) {
 			timer.Stop()
 			return
 		case <-timer.C:
-			batch = held
+		}
+		delay = min(30*time.Second, delay*2)
+		if split && len(batch) == 1 {
+			// A singleton has no comparison. Borrow at most one other
+			// queued item and keep the two requests separate even at batch size 1.
+			select {
+			case other := <-p.inCh:
+				batch = []IngestItem{other, batch[0]}
+			case other := <-p.readyCh:
+				batch = []IngestItem{other, batch[0]}
+			default:
+			}
+			p.observeInputDepth()
 		}
 	}
 }
@@ -558,7 +617,7 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 	return p.processBatch(ctx, items, nil)
 }
 
-func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, hold func(IngestItem)) []StageOutcome {
+func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, round *workerRound) []StageOutcome {
 	outcomes := make([]StageOutcome, len(items))
 	if len(items) == 0 {
 		return outcomes
@@ -603,15 +662,18 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, hold fu
 	}
 
 	retryProcessor := func(item IngestItem, unavailable bool) bool {
-		if hold == nil || !unavailable {
+		if round == nil || !unavailable {
 			return p.enqueueRetry(item, 0)
 		}
 		p.metrics.ObserveStage("stage1", "hold", "processor_unavailable")
-		hold(item)
+		round.held = append(round.held, item)
 		return true
 	}
 	target, err := p.processor.ActiveProcessor(ctx)
 	if err != nil {
+		if round != nil {
+			round.pause = true
+		}
 		p.logger.Debugw("active processor unavailable; deferring batch for retry", "count", len(survivors), "err", err)
 		for _, c := range survivors {
 			p.metrics.ObserveStage("stage1", "defer", "processor_unavailable")
@@ -662,39 +724,28 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, hold fu
 	t1 := time.Now()
 	batchOut, err := p.processor.ProcessBatch(ctx, target, jobs)
 	p.metrics.ObserveLatency("stage1", time.Since(t1))
+	// Probe once for all failed items of the same request. In particular,
+	// a rate limit is a signal to slow down, never to multiply requests.
 	offline := sync.OnceValue(func() bool {
 		checker, ok := p.processor.(interface {
 			processorOffline(context.Context, ProcessorTarget) bool
 		})
-		return hold != nil && ok && checker.processorOffline(ctx, target)
+		return ok && checker.processorOffline(ctx, target)
 	})
-	if err != nil || len(batchOut) != len(survivors) {
-		transportFailure := processors.IsTransportUnavailable(err)
-		unavailable := transportFailure && offline()
-		if transportFailure && !unavailable && hold != nil && len(survivors) > 1 && ctx.Err() == nil {
-			// Split only unanswered work. A faulty job must neither stall
-			// capture nor spend its neighbours' retries. Re-enter through
-			// stage zero with fresh deadlines. Batch size bounds depth at 5.
-			p.metrics.ObserveStage("stage1", "split", "processor_ready")
-			for _, group := range [][]stage1Candidate{survivors[:len(survivors)/2], survivors[len(survivors)/2:]} {
-				select {
-				case <-p.stopCh:
-					return outcomes
-				case <-ctx.Done():
-					return outcomes
-				default:
-				}
-				part := make([]IngestItem, len(group))
-				for i, c := range group {
-					part[i] = c.item
-				}
-				results := p.processBatch(ctx, part, hold)
-				for i, c := range group {
-					outcomes[c.idx] = results[i]
-				}
-			}
-			return outcomes
+	transportFailed := func(err error) bool {
+		if round == nil || !processors.IsTransportUnavailable(err) {
+			return false
 		}
+		if processors.IsRateLimited(err) {
+			round.pause = true
+		} else {
+			round.transportFailure = true
+			round.pause = round.pause || offline()
+		}
+		return true
+	}
+	if err != nil || len(batchOut) != len(survivors) {
+		unavailable := transportFailed(err)
 		p.logger.Debugw("stage1 batch call failed; deferring for retry", "count", len(survivors), "err", err)
 		for _, c := range survivors {
 			p.metrics.ObserveStage("stage1", "defer", "transport_error")
@@ -709,7 +760,7 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, hold fu
 		bo := batchOut[i]
 		if bo.Err != nil {
 			p.metrics.ObserveStage("stage1", "defer", "item_error")
-			queued := retryProcessor(c.item, processors.IsTransportUnavailable(bo.Err) && offline())
+			queued := retryProcessor(c.item, transportFailed(bo.Err))
 			outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: queued, Stage: "stage1", Detail: bo.Err.Error()}
 			continue
 		}
@@ -723,6 +774,9 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, hold fu
 			queued := p.enqueueRetry(c.item, time.Duration(res.RetryAfterSeconds)*time.Second)
 			outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: queued, Stage: "stage1", Detail: detail}
 			continue
+		}
+		if round != nil {
+			round.answered = true
 		}
 		ct, approvedFamily, engConfirmed, rejReason, rejDetail := evaluateStage1DecisionForPolicy(
 			res,

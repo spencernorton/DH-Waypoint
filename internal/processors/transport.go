@@ -30,19 +30,25 @@ const defaultStrictFallbackTTL = 15 * time.Minute
 // The strings are also used in bounded failure reporting.
 var (
 	errTransportFailed = errors.New("transport_failed")
+	errReadFailed      = errors.New("response_read_failed")
+	errRateLimited     = errors.New("service_unavailable")
 	errServiceBusy     = errors.New("service_unavailable")
 )
 
 func IsTransportUnavailable(err error) bool {
-	return errors.Is(err, errTransportFailed) || errors.Is(err, errServiceBusy)
+	return errors.Is(err, errTransportFailed) || errors.Is(err, errReadFailed) || errors.Is(err, errServiceBusy) || IsRateLimited(err)
 }
 
-func retryableStatus(code int) bool {
+func IsRateLimited(err error) bool { return errors.Is(err, errRateLimited) }
+
+func transientStatus(code int) error {
 	switch code {
-	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		return true
+	case http.StatusTooManyRequests:
+		return errRateLimited
+	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return errServiceBusy
 	}
-	return false
+	return nil
 }
 
 type Transport struct {
@@ -128,8 +134,8 @@ func (t *Transport) call(ctx context.Context, endpoint, auth, path string, body 
 		return errTransportFailed
 	}
 	defer res.Body.Close()
-	if retryableStatus(res.StatusCode) {
-		return errServiceBusy
+	if e := transientStatus(res.StatusCode); e != nil {
+		return e
 	}
 	media, _, mediaErr := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	if mediaErr != nil || media != "application/json" {
@@ -143,7 +149,7 @@ func (t *Transport) call(ctx context.Context, endpoint, auth, path string, body 
 	}
 	raw, e = io.ReadAll(io.LimitReader(res.Body, v1.MaxBody+1))
 	if e != nil {
-		return errors.New("response_read_failed")
+		return errReadFailed
 	}
 	return v1.Decode(raw, out)
 }
@@ -605,8 +611,8 @@ func (t *Transport) callBatch(ctx context.Context, endpoint, auth, path string, 
 		return errTransportFailed
 	}
 	defer res.Body.Close()
-	if retryableStatus(res.StatusCode) {
-		return errServiceBusy
+	if e := transientStatus(res.StatusCode); e != nil {
+		return e
 	}
 	if res.StatusCode == http.StatusNotFound {
 		return errNotFound
@@ -623,7 +629,7 @@ func (t *Transport) callBatch(ctx context.Context, endpoint, auth, path string, 
 	}
 	respBytes, err := io.ReadAll(io.LimitReader(res.Body, v1.MaxBatchBody+1))
 	if err != nil {
-		return errors.New("response_read_failed")
+		return errReadFailed
 	}
 	if len(respBytes) > v1.MaxBatchBody {
 		return errors.New("response_too_large")
