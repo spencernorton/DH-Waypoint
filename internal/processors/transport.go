@@ -26,6 +26,25 @@ var authName = regexp.MustCompile(`^DH_WAYPOINT_PROCESSOR_TOKEN_[A-Z0-9_]{1,64}$
 
 const defaultStrictFallbackTTL = 15 * time.Minute
 
+// Keep transport outages distinguishable from a processor rejecting one job.
+// The strings are also used in bounded failure reporting.
+var (
+	errTransportFailed = errors.New("transport_failed")
+	errServiceBusy     = errors.New("service_unavailable")
+)
+
+func IsTransportUnavailable(err error) bool {
+	return errors.Is(err, errTransportFailed) || errors.Is(err, errServiceBusy)
+}
+
+func retryableStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
+}
+
 type Transport struct {
 	client              *http.Client
 	CredentialDirectory string
@@ -106,9 +125,12 @@ func (t *Transport) call(ctx context.Context, endpoint, auth, path string, body 
 	}
 	res, e := t.client.Do(req)
 	if e != nil {
-		return errors.New("transport_failed")
+		return errTransportFailed
 	}
 	defer res.Body.Close()
+	if retryableStatus(res.StatusCode) {
+		return errServiceBusy
+	}
 	media, _, mediaErr := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	if mediaErr != nil || media != "application/json" {
 		return errors.New("invalid_content_type")
@@ -580,9 +602,12 @@ func (t *Transport) callBatch(ctx context.Context, endpoint, auth, path string, 
 	}
 	res, err := t.client.Do(req)
 	if err != nil {
-		return errors.New("transport_failed")
+		return errTransportFailed
 	}
 	defer res.Body.Close()
+	if retryableStatus(res.StatusCode) {
+		return errServiceBusy
+	}
 	if res.StatusCode == http.StatusNotFound {
 		return errNotFound
 	}

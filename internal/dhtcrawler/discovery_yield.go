@@ -1,12 +1,14 @@
 package dhtcrawler
 
 import (
+	"hash/maphash"
 	"net/netip"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/telemetry/dualemit"
 )
 
@@ -39,11 +41,13 @@ func (e peerScoreEntry) score() int {
 // discoveryController coordinates adaptive sample_infohashes pacing, per-peer
 // reliability scoring, and per-stage discovery yield metrics.
 type discoveryController struct {
-	mu       sync.Mutex
-	peers    map[netip.Addr]*peerScoreEntry
-	nodes    map[netip.Addr]*peerScoreEntry
-	nowFn    func() time.Time
-	yieldVec *dualemit.CounterVec
+	probeSeed    maphash.Seed
+	failedDirect [4096]failedAnnounce
+	mu           sync.Mutex
+	peers        map[netip.Addr]*peerScoreEntry
+	nodes        map[netip.Addr]*peerScoreEntry
+	nowFn        func() time.Time
+	yieldVec     *dualemit.CounterVec
 
 	// Sliding window for sample_infohashes AIMD pacing.
 	sampleOK       int
@@ -62,10 +66,11 @@ func newDiscoveryYieldMetric() *dualemit.CounterVec {
 
 func newDiscoveryController(yieldVec *dualemit.CounterVec) *discoveryController {
 	return &discoveryController{
-		peers:    make(map[netip.Addr]*peerScoreEntry, 512),
-		nodes:    make(map[netip.Addr]*peerScoreEntry, 512),
-		nowFn:    time.Now,
-		yieldVec: yieldVec,
+		probeSeed: maphash.MakeSeed(),
+		peers:     make(map[netip.Addr]*peerScoreEntry, 512),
+		nodes:     make(map[netip.Addr]*peerScoreEntry, 512),
+		nowFn:     time.Now,
+		yieldVec:  yieldVec,
 	}
 }
 
@@ -261,4 +266,45 @@ func (d *discoveryController) OrderPeers(peers []netip.AddrPort, maxPeers int) [
 		dedup = dedup[:maxPeers]
 	}
 	return dedup
+}
+
+// Keep only process-random fingerprints of the last failed direct announce
+// per slot. Collisions evict samples. This never changes a discovery decision.
+type failedAnnounce struct {
+	key   uint64
+	peer  uint64
+	until int64
+}
+
+func (d *discoveryController) directOutcome(hash protocol.ID, peer netip.AddrPort, now time.Time) {
+	if d == nil || d.yieldVec == nil {
+		return
+	}
+	key := maphash.Comparable(d.probeSeed, hash)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	slot := &d.failedDirect[key%uint64(len(d.failedDirect))]
+	if peer.IsValid() {
+		*slot = failedAnnounce{key, maphash.Comparable(d.probeSeed, peer), now.Add(5 * time.Minute).Unix()}
+	} else if slot.key == key {
+		*slot = failedAnnounce{}
+	}
+}
+
+func (d *discoveryController) observeDuplicateAnnounce(hash protocol.ID, peer netip.AddrPort, now time.Time) {
+	if d == nil || d.yieldVec == nil || !peer.IsValid() {
+		return
+	}
+	key := maphash.Comparable(d.probeSeed, hash)
+	d.mu.Lock()
+	sample := d.failedDirect[key%uint64(len(d.failedDirect))]
+	d.mu.Unlock()
+	if sample.key != key || sample.until <= now.Unix() {
+		return
+	}
+	outcome := "different_endpoint"
+	if sample.peer == maphash.Comparable(d.probeSeed, peer) {
+		outcome = "same_endpoint"
+	}
+	d.observe("duplicate_after_direct_failure", outcome, 1)
 }

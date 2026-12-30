@@ -18,7 +18,7 @@ use dh_tms_grammar::{
 use dh_tms_policy::{PolicyError, PolicyPlane, PolicyTier};
 use l0::L0Overlay;
 use roaring::RoaringBitmap;
-use std::cmp::Ordering as CmpOrd;
+use std::cmp::{Ordering as CmpOrd, Reverse};
 use std::collections::{BinaryHeap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -29,6 +29,8 @@ pub const WAND_BLOCK_SIZE: usize = 128;
 pub const DENSE_TERM_DF_THRESHOLD: usize = 50_000;
 pub const MAX_VIDEO_SOURCE: u8 = 9;
 pub const MAX_VIDEO_CODEC: u8 = 9;
+/// File-path tokens indexed per document, in both built generations and the live overlay.
+pub const MAX_FILE_TOKENS_PER_DOC: usize = 2048;
 const POSTING_FLUSH_THRESHOLD: usize = 15_000_000;
 const TERM_FLAG_INLINE_SINGLE: u32 = 1 << 0;
 const FLOAT_BOUND_EPS: f32 = 1e-4;
@@ -295,6 +297,65 @@ pub fn term_hash(tok: &str, seed: u64) -> u64 {
     xxh3_64_with_seed(tok.as_bytes(), seed)
 }
 
+/// Hashes of the file-path tokens a document is indexed under, with repeats, up to
+/// `MAX_FILE_TOKENS_PER_DOC`.
+pub fn file_term_hashes<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+    seed: u64,
+) -> impl Iterator<Item = u64> {
+    paths
+        .into_iter()
+        .flat_map(tokenize_alnum)
+        .take(MAX_FILE_TOKENS_PER_DOC)
+        .map(move |t| term_hash(&t, seed))
+}
+
+/// Unsaturated BM25F-weighted u16 impacts (range 1..=60000) of one document, one per distinct term.
+/// `file_terms` yields `(term hash, occurrences)`.
+///
+/// Built generations and the live overlay must both use this function: their scores are
+/// merged into one ranking, so any difference moves a document when it is only re-sent.
+pub fn doc_term_impacts(
+    seed: u64,
+    title_tokens: &[String],
+    entity_tokens: &[String],
+    raw_tokens: &[String],
+    file_terms: impl IntoIterator<Item = (u64, u32)>,
+) -> impl Iterator<Item = (u64, u16)> {
+    let mut local: AHashMap<u64, u32> = AHashMap::with_capacity(24);
+    let title_len = title_tokens.len().max(1) as f32;
+    let norm = 1.0 / (0.35 + 0.65 * (title_len / 4.0).min(4.0));
+
+    for (tokens, weight) in [
+        (title_tokens, (300.0 * norm) as u32),
+        (entity_tokens, 250),
+        (raw_tokens, 100),
+    ] {
+        for t in tokens.iter().filter(|t| !t.is_empty()) {
+            let e = local.entry(term_hash(t, seed)).or_insert(0);
+            *e = e.saturating_add(weight);
+        }
+    }
+    for (th, count) in file_terms {
+        let e = local.entry(th).or_insert(0);
+        *e = e.saturating_add(count.saturating_mul(40));
+    }
+
+    // BM25-style TF saturation mapped smoothly across u16 (1..=60000) — never saturates at 255!
+    let k1 = 180.0f32;
+    local.into_iter().map(move |(th, raw_imp)| {
+        let tf = raw_imp as f32;
+        let imp = ((tf * (k1 + 1.0)) / (tf + k1) * (60_000.0 / (k1 + 1.0))).clamp(1.0, 60_000.0);
+        (th, imp as u16)
+    })
+}
+
+#[inline]
+fn term_idf(num_docs: usize, df: usize) -> f32 {
+    let (n, df) = (num_docs.max(1) as f32, df as f32);
+    ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.01)
+}
+
 #[inline]
 pub fn trigram_key(tri: [u8; 3]) -> u64 {
     (tri[0] as u64) | ((tri[1] as u64) << 8) | ((tri[2] as u64) << 16)
@@ -402,7 +463,7 @@ impl CustomSearchBuilder {
         Ok(())
     }
 
-    /// Unsaturated BM25F-weighted u16 impact indexing (range 1..=65535, zero 255 saturation!).
+    /// Index one document's terms with the impacts of `doc_term_impacts`.
     pub fn index_doc_terms(
         &mut self,
         doc_id: u32,
@@ -411,49 +472,17 @@ impl CustomSearchBuilder {
         raw_tokens: &[String],
         file_tokens: &[String],
     ) {
-        let mut local: AHashMap<u64, u32> = AHashMap::with_capacity(24);
-        let title_len = title_tokens.len().max(1) as f32;
-        let norm = 1.0 / (0.35 + 0.65 * (title_len / 4.0).min(4.0));
-
-        for t in title_tokens {
-            if t.is_empty() {
-                continue;
-            }
-            let h = term_hash(t, self.term_seed);
-            let e = local.entry(h).or_insert(0);
-            *e = e.saturating_add((300.0 * norm) as u32);
-        }
-        for t in entity_tokens {
-            if t.is_empty() {
-                continue;
-            }
-            let h = term_hash(t, self.term_seed);
-            let e = local.entry(h).or_insert(0);
-            *e = e.saturating_add(250);
-        }
-        for t in raw_tokens {
-            if t.is_empty() {
-                continue;
-            }
-            let h = term_hash(t, self.term_seed);
-            let e = local.entry(h).or_insert(0);
-            *e = e.saturating_add(100);
-        }
-        for t in file_tokens {
-            if t.is_empty() {
-                continue;
-            }
-            let h = term_hash(t, self.term_seed);
-            let e = local.entry(h).or_insert(0);
-            *e = e.saturating_add(40);
-        }
-
-        // BM25-style TF saturation mapped smoothly across u16 (1..=60000) — never saturates at 255!
-        let k1 = 180.0f32;
-        for (th, raw_imp) in local {
-            let tf = raw_imp as f32;
-            let imp = ((tf * (k1 + 1.0)) / (tf + k1) * (60_000.0 / (k1 + 1.0))).clamp(1.0, 60_000.0)
-                as u16;
+        let file_terms = file_tokens
+            .iter()
+            .filter(|t| !t.is_empty())
+            .map(|t| (term_hash(t, self.term_seed), 1));
+        for (th, imp) in doc_term_impacts(
+            self.term_seed,
+            title_tokens,
+            entity_tokens,
+            raw_tokens,
+            file_terms,
+        ) {
             self.postings.entry(th).or_default().push((doc_id, imp));
             self.buffered_postings += 1;
         }
@@ -497,7 +526,6 @@ impl CustomSearchBuilder {
         num_docs: u32,
     ) -> Result<CustomSearchBuildStats, FormatError> {
         self.num_docs = num_docs;
-        let n_docs_f = num_docs.max(1) as f32;
 
         // 1. Build inverted.bin + dense_terms.mmap (df >= DENSE_TERM_DF_THRESHOLD)
         let mut dense_terms: Vec<(u64, RoaringBitmap)> = Vec::new();
@@ -522,7 +550,7 @@ impl CustomSearchBuilder {
                 Self::emit_term(
                     th,
                     &list,
-                    n_docs_f,
+                    num_docs,
                     &mut terms,
                     &mut dense_terms,
                     &mut bw,
@@ -564,7 +592,7 @@ impl CustomSearchBuilder {
                     Self::emit_term(
                         th,
                         &merged,
-                        n_docs_f,
+                        num_docs,
                         &mut terms,
                         &mut dense_terms,
                         &mut bw,
@@ -715,7 +743,7 @@ impl CustomSearchBuilder {
     fn emit_term(
         th: u64,
         list: &[(u32, u16)],
-        n_docs_f: f32,
+        num_docs: u32,
         terms: &mut Vec<TermDirEntry>,
         dense_terms: &mut Vec<(u64, RoaringBitmap)>,
         bw: &mut BufWriter<File>,
@@ -725,9 +753,7 @@ impl CustomSearchBuilder {
         blk_buf: &mut Vec<u8>,
     ) -> Result<(), FormatError> {
         let df = list.len() as u32;
-        let idf = ((n_docs_f - df as f32 + 0.5) / (df as f32 + 0.5) + 1.0)
-            .ln()
-            .max(0.01);
+        let idf = term_idf(num_docs as usize, df as usize);
 
         // Inline singleton term (df == 1): 0 extra bytes in block_dir or data!
         if list.len() == 1 {
@@ -1325,10 +1351,28 @@ impl CustomSearchPlane {
         // Merge L0 live delta segment (deduplicating superseded base docs!)
         if self.l0.has_entries() {
             res.retain(|sd| !self.l0.is_superseded(sd.doc_id));
-            let l0_hits = self.l0.search_terms(&term_hashes, mode != QueryMode::Or);
+            // Weigh live matches with the generation's own IDF. A term it has never seen
+            // gets the IDF that a build of the live documents would give it.
+            let l0_hits =
+                self.l0
+                    .search_terms(&term_hashes, mode != QueryMode::Or, |th, df, live_docs| {
+                        self.find_term(th)
+                            .map_or_else(|| term_idf(core.num_docs.max(live_docs), df), |e| e.idf())
+                    });
             if !l0_hits.is_empty() {
                 let mut seen: HashSet<u32> = res.iter().map(|s| s.doc_id).collect();
-                for (doc_id, score) in l0_hits {
+                // Equal scores keep the physical (content type, newest first) order that base
+                // doc_ids encode. A live document's own doc_id does not say how new it is.
+                let metas = core.metas();
+                let mut ranked: Vec<(ScoredDoc, (u8, Reverse<u32>))> = res
+                    .into_iter()
+                    .map(|sd| {
+                        let m = metas.get(sd.doc_id as usize).copied().unwrap_or_default();
+                        (sd, (m.content_type, Reverse(m.published_epoch)))
+                    })
+                    .collect();
+                for hit in l0_hits {
+                    let doc_id = hit.doc_id;
                     let l0_ok = if let Some(pred) = l0_pred {
                         self.l0.shared_doc(doc_id).is_some_and(|ov| pred(&ov))
                     } else {
@@ -1339,15 +1383,23 @@ impl CustomSearchPlane {
                         && l0_ok
                         && doc_pred.is_none_or(|p| p(doc_id))
                     {
-                        res.push(ScoredDoc { doc_id, score });
+                        ranked.push((
+                            ScoredDoc {
+                                doc_id,
+                                score: hit.score,
+                            },
+                            (hit.content_type, Reverse(hit.published_epoch)),
+                        ));
                     }
                 }
-                res.sort_unstable_by(|a, b| {
+                ranked.sort_unstable_by(|(a, a_order), (b, b_order)| {
                     b.score
                         .total_cmp(&a.score)
+                        .then_with(|| a_order.cmp(b_order))
                         .then_with(|| a.doc_id.cmp(&b.doc_id))
                 });
-                res.truncate(internal_k);
+                ranked.truncate(internal_k);
+                res = ranked.into_iter().map(|(sd, _)| sd).collect();
             }
         }
 
@@ -3195,7 +3247,8 @@ impl CustomSearchPlane {
             }
         }
         if has_l0 {
-            for (doc_id, _) in self.l0.search_terms(&term_hashes, true) {
+            for hit in self.l0.search_terms(&term_hashes, true, |_, _, _| 1.0) {
+                let doc_id = hit.doc_id;
                 if !policy.authorize_egress_one(doc_id, tier, now_epoch_sec, now_ms)? {
                     continue;
                 }

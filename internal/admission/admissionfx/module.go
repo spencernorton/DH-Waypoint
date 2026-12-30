@@ -52,6 +52,8 @@ type pipelineParams struct {
 	Dao              lazy.Lazy[*dao.Query]
 	AnimeResolver    *animedb.Resolver      `optional:"true"`
 	TMDBClient       lazy.Lazy[tmdb.Client] `optional:"true"`
+	SearchMetrics    *dhtms.Metrics         `optional:"true"`
+	SearchConfig     dhtms.Config           `optional:"true"`
 	SyncWaker        *dhtms.SyncWaker       `optional:"true"`
 	SeedRunner       *seeds.Runner          `optional:"true"`
 	Metrics          *admission.Metrics
@@ -142,7 +144,8 @@ func New() fx.Option {
 					p.ServingConfig.RequireEnglishMainAudio,
 					p.Config.SkipApplicationJSON,
 				).WithRequireBookEnglishText(p.ServingConfig.RequireBookEnglishText).
-					WithEnglishTrackLikely(p.ServingConfig.AdmitEnglishTrackLikely)
+					WithEnglishTrackLikely(p.ServingConfig.AdmitEnglishTrackLikely).
+					WithCaptureMetrics(p.SearchMetrics, p.SearchConfig.Enabled())
 				var seedQueuer admission.ImmediateSeedQueuer
 				if p.SeedRunner != nil {
 					seedQueuer = p.SeedRunner

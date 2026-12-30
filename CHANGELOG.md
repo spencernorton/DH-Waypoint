@@ -1,5 +1,15 @@
 # Changelog
 
+## 7.8.5 — 2026-12-30
+
+- Keep completed processor reviews through temporary database lock conflicts. Preserve catalogue terms and external IDs when a processor fills missing release details.
+- Pause mapped admission on processor outages. Let due retries progress during heavy traffic, preserve swarm counts on repeat discovery and record episode and pack details on the first write.
+- Fix live search ranking and filtered Torznab pages. Year and category filters can now find matches beyond the initial results.
+- Send file paths once and split large live updates by size. Keep unacknowledged search events while a configured consumer is offline.
+- Report capture times through commit and incremental search eligibility, with separate counts for new and updated torrents. See [configuration](docs/configuration.md#capture-and-incremental-search-measurements).
+
+Upgrade the backend and search service together. The database schema is unchanged. Pending admission work is held in memory and does not survive a restart.
+
 ## 7.8.4 — 2026-12-29
 
 - Choose between several stored shows of the same name that TMDB has deleted. A second one was enough for a release to get no match, so `ADMISSION_MODE=mapped_only` left it out. In 7.8.3 this also applied when TMDB lists a planned show of that name. The show that fits better is now used, by the same rule as for shows that TMDB still lists. Entries with the same IMDb or TVDB ID count as one show, because a deleted show is often added to TMDB again and deleted again.

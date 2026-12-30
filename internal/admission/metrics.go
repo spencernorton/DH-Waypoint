@@ -11,6 +11,7 @@ type Metrics struct {
 	stageTotal        *prometheus.CounterVec
 	stageLat          *prometheus.HistogramVec
 	stage3AudioReject *prometheus.CounterVec
+	inputDepth        prometheus.Gauge
 	retryDepth        prometheus.Gauge
 	tapDropped        prometheus.Counter
 	tapWritten        prometheus.Counter
@@ -37,6 +38,12 @@ func NewMetrics() *Metrics {
 			Name:      "stage3_audio_reject_total",
 			Help:      "Stage 3 release_audio_v1 rollbacks partitioned by verdict.",
 		}, []string{"verdict"}),
+		inputDepth: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: "dh_waypoint",
+			Subsystem: "admission",
+			Name:      "input_queue_depth",
+			Help:      "Items ready for an admission worker, including dispatched retries.",
+		}),
 		retryDepth: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: "dh_waypoint",
 			Subsystem: "admission",
@@ -59,7 +66,7 @@ func NewMetrics() *Metrics {
 }
 
 func (m *Metrics) Collectors() []prometheus.Collector {
-	return []prometheus.Collector{m.stageTotal, m.stageLat, m.stage3AudioReject, m.retryDepth, m.tapDropped, m.tapWritten}
+	return []prometheus.Collector{m.stageTotal, m.stageLat, m.stage3AudioReject, m.inputDepth, m.retryDepth, m.tapDropped, m.tapWritten}
 }
 
 func (m *Metrics) ObserveStage3AudioReject(verdict string) {

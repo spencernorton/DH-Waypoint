@@ -4,8 +4,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spencernorton/DH-Waypoint/internal/database/dhtms"
 	"github.com/stretchr/testify/require"
 )
+
+func TestOutboxRetentionOnlyWithoutConsumer(t *testing.T) {
+	base := NewDefaultConfig()
+	search := dhtms.DefaultConfig()
+	require.Equal(t, base, retentionConfig(base, search))
+	want := base
+	want.DHTMSOutboxRetention = 0
+	search.Mode = dhtms.ReadModeServe
+	require.Equal(t, want, retentionConfig(base, search))
+	search.Mode = dhtms.ReadModeShadow
+	require.Equal(t, want, retentionConfig(base, search))
+}
 
 func TestConfigDefaultsAndFloors(t *testing.T) {
 	cfg := NewDefaultConfig()

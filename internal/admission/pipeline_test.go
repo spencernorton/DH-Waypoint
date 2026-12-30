@@ -387,7 +387,8 @@ func TestProcessorTransientOutcomesRetryWithoutRejection(t *testing.T) {
 			require.False(t, p.retries[0].nextTryAt.Before(start.Add(time.Duration(max(5, r.RetryAfterSeconds))*time.Second)))
 			retry := p.retries
 			p.retries = nil
-			p.ProcessBatchImmediate(t.Context(), retry)
+			got = p.ProcessBatchImmediate(t.Context(), retry)
+			require.False(t, got[0].Deferred, "an exhausted item has no scheduled retry")
 			require.Empty(t, p.retries)
 			_, hit := nc.Contains(v.Identities.Canonical(), time.Now())
 			require.False(t, hit)
@@ -412,6 +413,7 @@ func TestStage1ReportsTruncatedPacks(t *testing.T) {
 func TestRetryBackpressureDoesNotExhaustAttempts(t *testing.T) {
 	p := NewPipeline(PipelineParams{Config: Config{QueueCapacity: 1, MaxRetries: 1}, Metrics: NewMetrics()})
 	p.inCh <- IngestItem{}
+	p.readyCh <- IngestItem{}
 	start := time.Now()
 	p.enqueueRetry(IngestItem{Source: "ready"}, 0)
 	p.enqueueRetry(IngestItem{Source: "later"}, time.Minute)
@@ -420,12 +422,64 @@ func TestRetryBackpressureDoesNotExhaustAttempts(t *testing.T) {
 		require.Len(t, p.retries, 2)
 		require.Equal(t, 1, p.retries[0].retries)
 	}
-	<-p.inCh
+	<-p.readyCh
 	p.dispatchDueRetries(start.Add(10 * time.Second))
 	require.Len(t, p.inCh, 1)
-	require.Equal(t, "ready", (<-p.inCh).Source)
+	require.Equal(t, "ready", (<-p.readyCh).Source)
 	require.Len(t, p.retries, 1)
 	require.Equal(t, "later", p.retries[0].Source)
+}
+
+type offlineProcessor struct {
+	*stubProcessor
+	online atomic.Bool
+	probes atomic.Int32
+}
+
+func (s *offlineProcessor) ActiveProcessor(context.Context) (ProcessorTarget, error) {
+	s.probes.Add(1)
+	if !s.online.Load() {
+		return ProcessorTarget{}, errors.New("no active processor")
+	}
+	return s.target, nil
+}
+
+func TestWorkerBackpressuresAcrossProcessorOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var recovered atomic.Int32
+		proc := &offlineProcessor{stubProcessor: &stubProcessor{fn: func(j v1.Job) (v1.Result, error) {
+			recovered.Add(1)
+			return v1.Result{Binding: j.Binding, Outcome: v1.Completed, Proposal: &v1.Proposal{}}, nil
+		}}}
+		cfg := NewDefaultConfig()
+		cfg.Mode, cfg.Workers, cfg.BatchSize, cfg.QueueCapacity = ModeMappedOnly, 1, 2, 2
+		p := NewPipeline(PipelineParams{Config: cfg, Processor: proc, Metrics: NewMetrics()})
+		p.Start(t.Context())
+		defer p.Stop()
+		var submitted atomic.Int32
+		go func() {
+			for i := range 12 {
+				v := makeValidatedTorrent(uint64(i+1), "Synthetic.Orbit.2025.1080p.mkv", false, nil, 900000000)
+				if !p.Submit(t.Context(), IngestItem{Validated: v}) {
+					return
+				}
+				submitted.Add(1)
+			}
+		}()
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		require.Equal(t, 4, int(submitted.Load()))
+		require.Empty(t, p.retries)
+		require.Zero(t, recovered.Load())
+		require.GreaterOrEqual(t, int(proc.probes.Load()), 2)
+		require.LessOrEqual(t, int(proc.probes.Load()), 16)
+		proc.online.Store(true)
+		time.Sleep(31 * time.Second)
+		synctest.Wait()
+		require.Equal(t, 12, int(submitted.Load()))
+		require.Equal(t, 12, int(recovered.Load()))
+		require.Empty(t, p.retries)
+	})
 }
 
 func TestWorkerFlushesFullTimedAndFinalBatches(t *testing.T) {

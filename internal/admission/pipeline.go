@@ -43,6 +43,7 @@ var ErrReleaseTextLangRejected = errors.New("admission: release_text_lang_v1 rej
 
 // IngestItem is a BEP-9 fetched torrent submitted by the crawler or offline replay.
 type IngestItem struct {
+	ReceivedAt       time.Time
 	Validated        metainfo.ValidatedInfo
 	Source           string // default "dht"
 	Seeders          *uint
@@ -88,6 +89,7 @@ type OriginPinVerifier interface {
 
 // AdmittedRelease carries all verified metadata required for Stage 3 atomic PG commit.
 type AdmittedRelease struct {
+	ReceivedAt       time.Time
 	Identity         protocol.InfoHash
 	Validated        metainfo.ValidatedInfo
 	Torrent          model.Torrent
@@ -156,6 +158,7 @@ type Pipeline struct {
 	saveFilesThreshold      uint
 
 	inCh                chan IngestItem
+	readyCh             chan IngestItem
 	retryMu             sync.Mutex
 	retries             []IngestItem
 	unmatchedRetryDelay time.Duration // optional override for tests; default 15m -> 2h
@@ -220,6 +223,7 @@ func NewPipeline(p PipelineParams) *Pipeline {
 		savePieces:              p.SavePieces,
 		saveFilesThreshold:      saveFilesThreshold,
 		inCh:                    make(chan IngestItem, qCap),
+		readyCh:                 make(chan IngestItem, min(qCap, p.Config.EffectiveBatchSize())),
 		stopCh:                  make(chan struct{}),
 	}
 }
@@ -304,6 +308,9 @@ func (p *Pipeline) Submit(ctx context.Context, item IngestItem) bool {
 		return false
 	}
 	t0 := time.Now()
+	if item.ReceivedAt.IsZero() {
+		item.ReceivedAt = t0
+	}
 	_, s0 := p.stage0(&item)
 	p.metrics.ObserveLatency("stage0", time.Since(t0))
 	if !s0.Allowed {
@@ -313,11 +320,18 @@ func (p *Pipeline) Submit(ctx context.Context, item IngestItem) bool {
 
 	select {
 	case p.inCh <- item:
+		p.observeInputDepth()
 		return true
 	case <-ctx.Done():
 		return false
 	case <-p.stopCh:
 		return false
+	}
+}
+
+func (p *Pipeline) observeInputDepth() {
+	if p.metrics != nil {
+		p.metrics.inputDepth.Set(float64(len(p.inCh) + len(p.readyCh)))
 	}
 }
 
@@ -334,11 +348,22 @@ func (p *Pipeline) runWorker(ctx context.Context) {
 		if len(batch) == 0 {
 			return
 		}
-		p.ProcessBatchImmediate(ctx, batch)
+		p.processWorkerBatch(ctx, batch)
 		clear(batch)
 		batch = batch[:0]
 	}
 	defer flush()
+	add := func(item IngestItem) {
+		p.observeInputDepth()
+		batch = append(batch, item)
+		if len(batch) == maxBatch {
+			timer.Stop()
+			flush()
+		} else if len(batch) == 1 {
+			// Bound the wait from the first item, even under a steady trickle.
+			timer.Reset(linger)
+		}
+	}
 
 	for {
 		select {
@@ -347,16 +372,35 @@ func (p *Pipeline) runWorker(ctx context.Context) {
 		case <-p.stopCh:
 			return
 		case item := <-p.inCh:
-			batch = append(batch, item)
-			if len(batch) == maxBatch {
-				timer.Stop()
-				flush()
-			} else if len(batch) == 1 {
-				// Bound the wait from the first item, even under a steady trickle.
-				timer.Reset(linger)
-			}
+			add(item)
+		case item := <-p.readyCh:
+			add(item)
 		case <-timer.C:
 			flush()
+		}
+	}
+}
+
+// Keep at most one batch per worker when the processor is offline. A full
+// input queue then blocks Submit. Rebuild the jobs on each probe so policy,
+// processor generation and deadlines are fresh, even after a long outage.
+func (p *Pipeline) processWorkerBatch(ctx context.Context, batch []IngestItem) {
+	for delay := time.Second; ; delay = min(30*time.Second, 2*delay) {
+		var held []IngestItem
+		p.processBatch(ctx, batch, func(item IngestItem) { held = append(held, item) })
+		if len(held) == 0 {
+			return
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-p.stopCh:
+			timer.Stop()
+			return
+		case <-timer.C:
+			batch = held
 		}
 	}
 }
@@ -438,10 +482,10 @@ func (p *Pipeline) enqueueUnmatchedRetry(item IngestItem, delay time.Duration) b
 	return queued
 }
 
-func (p *Pipeline) enqueueRetry(item IngestItem, retryAfter time.Duration) {
+func (p *Pipeline) enqueueRetry(item IngestItem, retryAfter time.Duration) bool {
 	if item.retries >= p.cfg.EffectiveMaxRetries() {
 		p.metrics.ObserveStage("stage1", "drop_retry_exhausted", "transient_error")
-		return
+		return false
 	}
 	item.retries++
 	backoff := min(time.Hour, 5*time.Second<<min(item.retries-1, 10))
@@ -449,13 +493,15 @@ func (p *Pipeline) enqueueRetry(item IngestItem, retryAfter time.Duration) {
 
 	p.retryMu.Lock()
 	capLimit := p.cfg.EffectiveRetryCapacity()
-	if len(p.retries) < capLimit {
+	queued := len(p.retries) < capLimit
+	if queued {
 		p.retries = append(p.retries, item)
 	} else {
 		p.metrics.ObserveStage("stage1", "drop_retry_full", "transient_error")
 	}
 	p.metrics.SetRetryDepth(len(p.retries))
 	p.retryMu.Unlock()
+	return queued
 }
 
 func (p *Pipeline) runRetryPump(ctx context.Context) {
@@ -491,16 +537,28 @@ func (p *Pipeline) dispatchDueRetries(now time.Time) {
 				continue
 			default:
 			}
+			select {
+			case p.readyCh <- it:
+				// Reserve a route to the workers even when fresh arrivals
+				// are already waiting to fill every slot in inCh.
+				continue
+			default:
+			}
 		}
 		pending = append(pending, it)
 	}
 	clear(p.retries[len(pending):])
 	p.retries = pending
+	p.observeInputDepth()
 	p.metrics.SetRetryDepth(len(pending))
 }
 
 // ProcessBatchImmediate runs all four admission stages synchronously.
 func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem) []StageOutcome {
+	return p.processBatch(ctx, items, nil)
+}
+
+func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, hold func(IngestItem)) []StageOutcome {
 	outcomes := make([]StageOutcome, len(items))
 	if len(items) == 0 {
 		return outcomes
@@ -544,13 +602,21 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 		return outcomes
 	}
 
+	retryProcessor := func(item IngestItem, unavailable bool) bool {
+		if hold == nil || !unavailable {
+			return p.enqueueRetry(item, 0)
+		}
+		p.metrics.ObserveStage("stage1", "hold", "processor_unavailable")
+		hold(item)
+		return true
+	}
 	target, err := p.processor.ActiveProcessor(ctx)
 	if err != nil {
 		p.logger.Debugw("active processor unavailable; deferring batch for retry", "count", len(survivors), "err", err)
 		for _, c := range survivors {
 			p.metrics.ObserveStage("stage1", "defer", "processor_unavailable")
-			p.enqueueRetry(c.item, 0)
-			outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: true, Stage: "stage1", Detail: "processor_unavailable"}
+			queued := retryProcessor(c.item, true)
+			outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: queued, Stage: "stage1", Detail: "processor_unavailable"}
 		}
 		return outcomes
 	}
@@ -570,10 +636,10 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 		}
 		if p.requiresFullFileSummary(c.s0) && !supportsFullSummary {
 			p.metrics.ObserveStage("stage1", "defer", "processor_missing_full_file_summary_v1")
-			p.enqueueRetry(c.item, 30*time.Second)
+			queued := p.enqueueRetry(c.item, 30*time.Second)
 			outcomes[c.idx] = StageOutcome{
 				Identity: c.identity,
-				Deferred: true,
+				Deferred: queued,
 				Stage:    "stage1",
 				Detail:   "processor_missing_full_file_summary_v1",
 			}
@@ -600,8 +666,8 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 		p.logger.Debugw("stage1 batch call failed; deferring for retry", "count", len(survivors), "err", err)
 		for _, c := range survivors {
 			p.metrics.ObserveStage("stage1", "defer", "transport_error")
-			p.enqueueRetry(c.item, 0)
-			outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: true, Stage: "stage1", Detail: "transport_error"}
+			queued := retryProcessor(c.item, processors.IsTransportUnavailable(err))
+			outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: queued, Stage: "stage1", Detail: "transport_error"}
 		}
 		return outcomes
 	}
@@ -611,8 +677,8 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 		bo := batchOut[i]
 		if bo.Err != nil {
 			p.metrics.ObserveStage("stage1", "defer", "item_error")
-			p.enqueueRetry(c.item, 0)
-			outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: true, Stage: "stage1", Detail: bo.Err.Error()}
+			queued := retryProcessor(c.item, processors.IsTransportUnavailable(bo.Err))
+			outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: queued, Stage: "stage1", Detail: bo.Err.Error()}
 			continue
 		}
 
@@ -622,8 +688,8 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 		if res.Outcome == v1.Deferred || res.Outcome == v1.Failed {
 			detail := "processor_" + string(res.Outcome)
 			p.metrics.ObserveStage("stage1", "defer", detail)
-			p.enqueueRetry(c.item, time.Duration(res.RetryAfterSeconds)*time.Second)
-			outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: true, Stage: "stage1", Detail: detail}
+			queued := p.enqueueRetry(c.item, time.Duration(res.RetryAfterSeconds)*time.Second)
+			outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: queued, Stage: "stage1", Detail: detail}
 			continue
 		}
 		ct, approvedFamily, engConfirmed, rejReason, rejDetail := evaluateStage1DecisionForPolicy(
@@ -662,8 +728,8 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 				verRes, verr := p.originPins.Verify(ctx, c.item.Validated, c.torrent.Name, time.Now().UTC())
 				if verr != nil {
 					p.metrics.ObserveStage("stage1", "defer", "origin_pin_verify_error")
-					p.enqueueRetry(c.item, 0)
-					outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: true, Stage: "stage1", Detail: verr.Error()}
+					queued := p.enqueueRetry(c.item, 0)
+					outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: queued, Stage: "stage1", Detail: verr.Error()}
 					continue
 				}
 				switch verRes.Disposition {
@@ -801,8 +867,8 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 				outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage2", Reason: negcache.ReasonUnmapped, Detail: detail}
 			} else {
 				p.metrics.ObserveStage("stage2", "defer", "mapper_error")
-				p.enqueueRetry(c.item, 0)
-				outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: true, Stage: "stage2", Detail: merr.Error()}
+				queued := p.enqueueRetry(c.item, 0)
+				outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: queued, Stage: "stage2", Detail: merr.Error()}
 			}
 			continue
 		}
@@ -898,6 +964,7 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 			audience = serving.AudienceMemberOnly
 		}
 		err := p.committer.CommitMapped(ctx, AdmittedRelease{
+			ReceivedAt:       c.item.ReceivedAt,
 			Identity:         c.identity,
 			Validated:        c.item.Validated,
 			Torrent:          commitTorrent,
@@ -936,8 +1003,8 @@ func (p *Pipeline) ProcessBatchImmediate(ctx context.Context, items []IngestItem
 			} else {
 				p.metrics.ObserveStage("stage3", "defer", "commit_error")
 				p.logger.Warnw("stage3 commit failed; deferring for retry", "hash", c.identity.String(), "err", err)
-				p.enqueueRetry(c.item, 0)
-				outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: true, Stage: "stage3", Detail: err.Error()}
+				queued := p.enqueueRetry(c.item, 0)
+				outcomes[c.idx] = StageOutcome{Identity: c.identity, Deferred: queued, Stage: "stage3", Detail: err.Error()}
 			}
 			continue
 		}

@@ -18,6 +18,7 @@ type Metrics struct {
 	strictFallback     *prometheus.CounterVec
 	policyExhausted    *prometheus.CounterVec
 	typeDisagreement   *prometheus.CounterVec
+	finishes           *prometheus.CounterVec
 	mu                 sync.Mutex
 	seen               map[string][]string
 }
@@ -36,11 +37,12 @@ func NewMetrics() *Metrics {
 		prometheus.NewCounterVec(prometheus.CounterOpts{Name: "dh_waypoint_processors_strict_fallback_total", Help: "Endpoints temporarily downgraded to strict v1 wire compatibility"}, []string{"endpoint"}),
 		prometheus.NewCounterVec(prometheus.CounterOpts{Name: "dh_waypoint_processors_policy_retry_exhausted_total", Help: "Policy-step jobs parked after exhausting the retry window"}, []string{"processor_id"}),
 		prometheus.NewCounterVec(prometheus.CounterOpts{Name: "dh_waypoint_processors_type_disagreement_total", Help: "Completed proposals whose content_type differed from core classification"}, []string{"core_type", "processor_type"}),
+		prometheus.NewCounterVec(prometheus.CounterOpts{Name: "dh_waypoint_processors_finish_recovery_total", Help: "Recovery of results that a transient database failure kept from being stored: retried, confirmed, pending, recovered, exhausted or unsaved"}, []string{"event"}),
 		sync.Mutex{}, map[string][]string{},
 	}
 }
 func (m *Metrics) Collectors() []prometheus.Collector {
-	return []prometheus.Collector{m.attempts, m.outcomes, m.wait, m.duration, m.admission, m.jobs, m.registry, m.publicationPending, m.publicationOldest, m.strictFallback, m.policyExhausted, m.typeDisagreement}
+	return []prometheus.Collector{m.attempts, m.outcomes, m.wait, m.duration, m.admission, m.jobs, m.registry, m.publicationPending, m.publicationOldest, m.strictFallback, m.policyExhausted, m.typeDisagreement, m.finishes}
 }
 
 func (m *Metrics) note(id, generation string) {

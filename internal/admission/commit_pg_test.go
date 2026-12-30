@@ -180,3 +180,14 @@ func TestDeriveIsAnimeEnglishOriginal(t *testing.T) {
 		})
 	}
 }
+
+func TestDirectEpisodeMetadata(t *testing.T) {
+	in := torrentContentInput{ContentType: model.ContentTypeTvShow, Torrent: model.Torrent{Name: "[SubsPlease] Harbor Watch - 14 (1080p).mkv"}}
+	tc := buildTorrentContent(in)
+	require.Equal(t, model.NewNullUint(14), tc.AnimeAbsoluteEpisode)
+	in.Torrent.Name = "Synthetic.Season.S02.1080p"
+	in.Attributes.Episodes = model.Episodes{2: {}}
+	tc = buildTorrentContent(in)
+	require.False(t, tc.AnimeAbsoluteEpisode.Valid)
+	require.Equal(t, model.NewNullReleaseGranularity(model.ReleaseGranularitySeason), tc.ReleaseGranularity)
+}

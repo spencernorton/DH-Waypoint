@@ -48,12 +48,21 @@ func (e *ReleaseAudioRejectedError) Unwrap() error {
 // transaction-local GUC `dh_waypoint.direct_audio_receipt` (skipping 3 KB
 // processor_applications JSON bloat), and wakes dhtms_sync immediately.
 type PGCommitter struct {
+	metrics                *dhtms.Metrics
+	trackSearch            bool
 	dao                    lazy.Lazy[*dao.Query]
 	waker                  *dhtms.SyncWaker
 	requireEnglishAudio    bool
 	requireBookEnglishText bool
 	skipAppJSON            bool
 	admitTrackLikely       bool
+}
+
+// WithCaptureMetrics enables end-to-end commit and search latency observations.
+func (c *PGCommitter) WithCaptureMetrics(m *dhtms.Metrics, trackSearch bool) *PGCommitter {
+	c.metrics = m
+	c.trackSearch = trackSearch
+	return c
 }
 
 func NewPGCommitter(
@@ -201,6 +210,13 @@ func buildTorrentContent(in torrentContentInput) model.TorrentContent {
 		Torrent:         in.Torrent, // retain bounded file paths for UpdateTsv
 		Content:         content,
 	}
+	if ct == model.ContentTypeTvShow {
+		sig := anime.Detect(in.Torrent.Name)
+		if sig.IsAnimeIndependentOfAbsolute() && sig.AbsoluteEpisode > 0 && !sig.AbsoluteRange {
+			tc.AnimeAbsoluteEpisode = model.NewNullUint(uint(sig.AbsoluteEpisode))
+		}
+		tc.ReleaseGranularity = model.DeriveReleaseGranularity(tc.ContentType, tc.Episodes, in.Torrent.Name)
+	}
 	tc.ReleaseAttributes = attrs.ReleaseAttributes
 	if in.ApprovedFamily == processors.FamilyGamePC && in.OriginPinID != nil {
 		if tc.ReleaseAttributes == nil {
@@ -345,21 +361,32 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 		}
 	}
 
+	var created bool
 	err = q.Transaction(func(tx *dao.Query) error {
 		baseDB := tx.WithContext(ctx).Torrent.UnderlyingDB()
 		newDB := func() *gorm.DB { return baseDB.Session(&gorm.Session{NewDB: true}) }
 
-		// 1. Upsert torrents row.
-		if err := tx.WithContext(ctx).Torrent.UnderlyingDB().Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "info_hash"}},
-			DoUpdates: append(clause.AssignmentColumns([]string{
-				"name", "size", "info_hash_v2", "files_status", "files_count", "updated_at",
-			}), clause.Assignment{
-				Column: clause.Column{Name: "private"},
-				Value:  clause.Expr{SQL: "torrents.private OR excluded.private"},
-			}),
-		}).Create(&tor).Error; err != nil {
-			return fmt.Errorf("commit torrents: %w", err)
+		// Count inserts exactly on both supported PostgreSQL versions without
+		// a preflight SELECT, a race against another writer or tuple internals.
+		insert := newDB().Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "info_hash"}}, DoNothing: true,
+		}).Omit(clause.Associations).Create(&tor)
+		if insert.Error != nil {
+			return fmt.Errorf("commit torrents: %w", insert.Error)
+		}
+		created = insert.RowsAffected == 1
+		if !created {
+			update := newDB().Model(&model.Torrent{}).Where("info_hash = ?", rel.Identity).UpdateColumns(map[string]any{
+				"name": tor.Name, "size": tor.Size, "info_hash_v2": tor.InfoHashV2,
+				"files_status": tor.FilesStatus, "files_count": tor.FilesCount, "updated_at": now,
+				"private": gorm.Expr("torrents.private OR ?", tor.Private),
+			})
+			if update.Error != nil {
+				return fmt.Errorf("update torrents: %w", update.Error)
+			}
+			if update.RowsAffected != 1 {
+				return errors.New("admission: concurrent removal during update")
+			}
 		}
 
 		// 2. Persist compact torrent_file_bundles (never legacy torrent_files).
@@ -382,6 +409,20 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 			return fmt.Errorf("delete stale torrent_contents: %w", err)
 		}
 		omit := []string{clause.Associations}
+		// A fresh DHT observation usually carries no counts. Keep the latest
+		// tracker evidence on conflict, including a confirmed zero.
+		if !tc.Seeders.Valid {
+			omit = append(omit, "Seeders")
+		}
+		if !tc.Leechers.Valid {
+			omit = append(omit, "Leechers")
+		}
+		if !tc.AnimeAbsoluteEpisode.Valid {
+			omit = append(omit, "AnimeAbsoluteEpisode")
+		}
+		if !tc.ReleaseGranularity.Valid {
+			omit = append(omit, "ReleaseGranularity")
+		}
 		if content.Type == model.ContentTypeTvShow && tc.ReleaseDate.IsNil() {
 			// Incomplete evidence leaves a new date NULL and a previously stored date intact.
 			omit = append(omit, "ReleaseDate")
@@ -549,6 +590,7 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 		return err
 	}
 
+	c.metrics.RecordCommit(rel.Identity.String(), rel.ReceivedAt, created, c.trackSearch && rel.Audience != serving.AudienceMemberOnly)
 	c.waker.Wake()
 	return nil
 }

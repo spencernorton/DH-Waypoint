@@ -8,7 +8,9 @@ use dh_tms_grammar::{
 };
 use dh_tms_hashdir::{build_and_save_hash_dir, parse_info_hash_hex, InfoHash};
 use dh_tms_policy::PolicyState;
-use dh_tms_search::{trigram_key, CustomSearchBuilder, MAX_VIDEO_CODEC, MAX_VIDEO_SOURCE};
+use dh_tms_search::{
+    trigram_key, CustomSearchBuilder, MAX_FILE_TOKENS_PER_DOC, MAX_VIDEO_CODEC, MAX_VIDEO_SOURCE,
+};
 use dh_tms_swarm::SwarmPlane;
 use serde::Deserialize;
 use std::cmp::Ordering;
@@ -18,7 +20,6 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAX_FILE_TOKENS_PER_DOC: usize = 2048;
 const MAX_GENERATIONS_TO_KEEP: usize = 2;
 const DEFAULT_SORT_CHUNK_DOCS: usize = 200_000;
 const DEFAULT_SORT_CHUNK_BYTES: usize = 128 * 1024 * 1024;

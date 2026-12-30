@@ -13,6 +13,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTransportUnavailableOnlyForDependencyFailures(t *testing.T) {
+	for _, status := range []int{400, 413, 429, 502, 503, 504} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "synthetic failure", status)
+		}))
+		tr := NewTransport(time.Second)
+		want := status == 429 || status >= 502
+		require.Equal(t, want, IsTransportUnavailable(tr.call(t.Context(), server.URL, "", "/test", nil, nil)), "single %d", status)
+		require.Equal(t, want, IsTransportUnavailable(tr.callBatch(t.Context(), server.URL, "", "/test", v1.BatchRequest{}, nil)), "batch %d", status)
+		server.Close()
+		require.True(t, IsTransportUnavailable(tr.call(t.Context(), server.URL, "", "/test", nil, nil)))
+	}
+}
+
 func syntheticMultiCapJob(id, version string) v1.Job {
 	return v1.Job{
 		Binding: v1.Binding{

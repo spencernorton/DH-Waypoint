@@ -180,7 +180,12 @@ func (i *ignoreHashes) testAndAdd(id protocol.ID) bool {
 }
 
 func (c *crawler) acceptDiscoveredHash(hash protocol.ID, now time.Time) bool {
+	return c.acceptDiscovery(hash, netip.AddrPort{}, now)
+}
+
+func (c *crawler) acceptDiscovery(hash protocol.ID, peer netip.AddrPort, now time.Time) bool {
 	if c.ignoreHashes != nil && c.ignoreHashes.testAndAdd(hash) {
+		c.discovery.observeDuplicateAnnounce(hash, peer, now)
 		c.discovery.observe("hash_discover", "dup_bloom", 1)
 		return false
 	}
