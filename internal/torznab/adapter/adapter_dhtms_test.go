@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -691,4 +692,783 @@ func TestTorznabDHTMSFeedPagesSurviveFilters(t *testing.T) {
 		require.Equal(t, want[from:min(from+100, len(want))], got, "offset %d", offset)
 	}
 	require.Zero(t, spy.calls.Load(), "the daemon serves every page")
+}
+
+func TestTorznabDHTMSTextYearWideningAndPGFallback(t *testing.T) {
+	t.Setenv("ADMISSION_MODE", "legacy")
+	now := uint32(time.Now().Unix())
+	pgIH, err := protocol.ParseInfoHash(strings.Repeat("f1", 20))
+	require.NoError(t, err)
+	pgFallbackItems := []search.TorrentContentResultItem{{
+		TorrentContent: model.TorrentContent{
+			InfoHash:    pgIH,
+			ContentType: model.NewNullContentType(model.ContentTypeMovie),
+			PublishedAt: time.Now().UTC(),
+			Size:        1 << 30,
+			Torrent:     model.Torrent{InfoHash: pgIH, Name: "PG.Year.Fallback.2021.1080p", Size: 1 << 30},
+		},
+	}}
+
+	makeDocs := func(total int, rightYear func(i int) bool) ([]dhtms.DocHit, []string) {
+		docs := make([]dhtms.DocHit, total)
+		var want []string
+		for i := range docs {
+			yr := uint16(1999)
+			if rightYear(i) {
+				yr = 2021
+				want = append(want, fmt.Sprintf("Synthetic.Text.%04d.2021.1080p", i))
+			}
+			docs[i] = dhtms.DocHit{
+				DocID:          uint32(i + 1),
+				InfoHashV1:     fmt.Sprintf("%040x", i+1),
+				Name:           fmt.Sprintf("Synthetic.Text.%04d.%d.1080p", i, yr),
+				SizeBytes:      1 << 30,
+				ContentType:    1,
+				Resolution:     6,
+				Year:           yr,
+				PublishedEpoch: now - uint32(i),
+				CreatedEpoch:   now,
+			}
+		}
+		return docs, want
+	}
+
+	t.Run("280 matches first 200 wrong year last 80 right year widens to 500 without PG", func(t *testing.T) {
+		docs, want := makeDocs(280, func(i int) bool { return i >= 200 })
+		var mu sync.Mutex
+		var seenLimits []int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req dhtms.SearchRequest
+			if r.URL.Path != "/v1/search" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Limit <= 0 || req.Limit > 500 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			seenLimits = append(seenLimits, req.Limit)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(dhtms.SearchResponse{Docs: docs[:min(req.Limit, len(docs))]})
+		}))
+		defer srv.Close()
+
+		cli, err := dhtms.NewClient(dhtms.Config{Mode: dhtms.ReadModeServe, Endpoint: srv.URL, Timeout: 2 * time.Second})
+		require.NoError(t, err)
+		defer cli.Close()
+		spy := &spyPGSearch{items: pgFallbackItems}
+		adp := New(spy).WithDHTMS(cli, nil, dhtms.NewMetrics(), nil)
+
+		res, err := adp.Search(context.Background(), torznab.SearchRequest{
+			Type:    torznab.FunctionMovie,
+			Query:   "synthetic text",
+			Year:    model.NewNullInt(2021),
+			Profile: torznab.ProfileDefault,
+		})
+		require.NoError(t, err)
+		require.Zero(t, spy.calls.Load(), "widening up to 500 must serve 280-match result directly")
+		mu.Lock()
+		require.Equal(t, []int{200, 500}, seenLimits, "progressive widening must stay bounded by 500")
+		mu.Unlock()
+		got := make([]string, 0, len(res.Channel.Items))
+		for _, item := range res.Channel.Items {
+			got = append(got, item.Title)
+		}
+		require.Equal(t, want, got)
+		require.Equal(t, uint(80), res.Channel.Response.Total)
+
+		// Paginate through the 80 surviving matches with limit=50.
+		for _, tc := range []struct {
+			offset    uint
+			wantSlice []string
+			wantTotal uint
+		}{
+			{0, want[:50], 51},
+			{50, want[50:], 80},
+			{100, nil, 0},
+		} {
+			page, err := adp.Search(context.Background(), torznab.SearchRequest{
+				Type:    torznab.FunctionMovie,
+				Query:   "synthetic text",
+				Year:    model.NewNullInt(2021),
+				Profile: torznab.ProfileDefault,
+				Limit:   model.NewNullUint(50),
+				Offset:  model.NewNullUint(tc.offset),
+			})
+			require.NoError(t, err)
+			var titles []string
+			for _, item := range page.Channel.Items {
+				titles = append(titles, item.Title)
+			}
+			require.Equal(t, tc.wantSlice, titles, "offset %d", tc.offset)
+			require.Equal(t, tc.wantTotal, page.Channel.Response.Total, "offset %d total", tc.offset)
+		}
+		require.Zero(t, spy.calls.Load())
+	})
+
+	t.Run("600 matches truncated at 500 falls back to PG when page or hasNext could be affected", func(t *testing.T) {
+		// Case A: first 500 wrong year, last 100 right year -> page affected -> PG fallback.
+		docsEmptyIn500, _ := makeDocs(600, func(i int) bool { return i >= 500 })
+		// Case B: first 400 wrong year, next 100 right year (400..499), last 100 right year (500..599).
+		// limit=100 needs 101 surviving items to prove HasNextPage -> falls back to PG.
+		// limit=99 needs 100 surviving items -> served directly with HasNextPage=true.
+		docsBoundary, wantBoundary := makeDocs(600, func(i int) bool { return i >= 400 })
+
+		var activeDocs []dhtms.DocHit
+		var mu sync.Mutex
+		var seenLimits []int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req dhtms.SearchRequest
+			if r.URL.Path != "/v1/search" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Limit <= 0 || req.Limit > 500 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			seenLimits = append(seenLimits, req.Limit)
+			cur := activeDocs
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(dhtms.SearchResponse{Docs: cur[:min(req.Limit, len(cur))]})
+		}))
+		defer srv.Close()
+
+		cli, err := dhtms.NewClient(dhtms.Config{Mode: dhtms.ReadModeServe, Endpoint: srv.URL, Timeout: 2 * time.Second})
+		require.NoError(t, err)
+		defer cli.Close()
+		spy := &spyPGSearch{items: pgFallbackItems}
+		adp := New(spy).WithDHTMS(cli, nil, dhtms.NewMetrics(), nil)
+
+		mu.Lock()
+		activeDocs = docsEmptyIn500
+		seenLimits = nil
+		mu.Unlock()
+		resA, err := adp.Search(context.Background(), torznab.SearchRequest{
+			Type:    torznab.FunctionMovie,
+			Query:   "synthetic text",
+			Year:    model.NewNullInt(2021),
+			Profile: torznab.ProfileDefault,
+		})
+		require.NoError(t, err)
+		require.Equal(t, int32(1), spy.calls.Load(), "truncation beyond 500 must fall back to PG")
+		require.Len(t, resA.Channel.Items, 1)
+		require.Equal(t, "PG.Year.Fallback.2021.1080p", resA.Channel.Items[0].Title)
+		mu.Lock()
+		require.Equal(t, []int{200, 500}, seenLimits)
+		activeDocs = docsBoundary
+		seenLimits = nil
+		mu.Unlock()
+
+		// Exactly 100 surviving in 500 with limit=100 cannot prove HasNextPage -> PG fallback.
+		resB, err := adp.Search(context.Background(), torznab.SearchRequest{
+			Type:    torznab.FunctionMovie,
+			Query:   "synthetic text",
+			Year:    model.NewNullInt(2021),
+			Profile: torznab.ProfileDefault,
+			Limit:   model.NewNullUint(100),
+		})
+		require.NoError(t, err)
+		require.Equal(t, int32(2), spy.calls.Load(), "uncertain HasNextPage at 500 cap must fall back to PG")
+		require.Equal(t, "PG.Year.Fallback.2021.1080p", resB.Channel.Items[0].Title)
+
+		// With limit=99, 100 surviving in 500 proves both page and HasNextPage=true -> no PG fallback.
+		resC, err := adp.Search(context.Background(), torznab.SearchRequest{
+			Type:    torznab.FunctionMovie,
+			Query:   "synthetic text",
+			Year:    model.NewNullInt(2021),
+			Profile: torznab.ProfileDefault,
+			Limit:   model.NewNullUint(99),
+		})
+		require.NoError(t, err)
+		require.Equal(t, int32(2), spy.calls.Load(), "99-item page with 100 surviving needs no PG fallback")
+		require.Len(t, resC.Channel.Items, 99)
+		require.Equal(t, wantBoundary[0], resC.Channel.Items[0].Title)
+		require.Equal(t, wantBoundary[98], resC.Channel.Items[98].Title)
+		require.Equal(t, uint(100), resC.Channel.Response.Total, "HasNextPage must be true")
+	})
+}
+
+func TestTorznabDHTMSIDLookupUHDWideningLinkedFirstAndFallback(t *testing.T) {
+	t.Setenv("ADMISSION_MODE", "legacy")
+	now := uint32(time.Now().Unix())
+	pgIH, err := protocol.ParseInfoHash(strings.Repeat("f2", 20))
+	require.NoError(t, err)
+	pgFallbackItems := []search.TorrentContentResultItem{{
+		TorrentContent: model.TorrentContent{
+			InfoHash:        pgIH,
+			ContentType:     model.NewNullContentType(model.ContentTypeMovie),
+			VideoResolution: model.NewNullVideoResolution(model.VideoResolutionV2160p),
+			PublishedAt:     time.Now().UTC(),
+			Size:            20 << 30,
+			Torrent:         model.Torrent{InfoHash: pgIH, Name: "PG.ID.UHD.Fallback.2160p", Size: 20 << 30},
+		},
+	}}
+
+	res1080p := dhtms.ResolutionToCode("1080p")
+	res2160p := dhtms.ResolutionToCode("2160p")
+	makeMovieHits := func(prefix string, startID, count int, isUHD func(i int) bool) ([]dhtms.DocHit, []string) {
+		hits := make([]dhtms.DocHit, count)
+		var want []string
+		for i := range hits {
+			resCode := res1080p
+			label := "1080p"
+			if isUHD(i) {
+				resCode = res2160p
+				label = "2160p"
+			}
+			name := fmt.Sprintf("%s.%04d.%s", prefix, i, label)
+			if isUHD(i) {
+				want = append(want, name)
+			}
+			hits[i] = dhtms.DocHit{
+				DocID:          uint32(startID + i),
+				InfoHashV1:     fmt.Sprintf("%040x", startID+i),
+				Name:           name,
+				SizeBytes:      10 << 30,
+				ContentType:    1,
+				Resolution:     resCode,
+				Year:           2024,
+				PublishedEpoch: now - uint32(i),
+				CreatedEpoch:   now,
+			}
+		}
+		return hits, want
+	}
+
+	t.Run("ID plus UHD 280 linked matches widens to 500 without PG", func(t *testing.T) {
+		linked, want := makeMovieHits("Linked.UHD", 1, 280, func(i int) bool { return i >= 200 })
+		var mu sync.Mutex
+		var seenLimits []int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req dhtms.LookupRequest
+			if r.URL.Path != "/v1/lookup" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Limit <= 0 || req.Limit > 500 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			seenLimits = append(seenLimits, req.Limit)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(dhtms.LookupResponse{
+				EntityFound: true,
+				Linked:      linked[:min(req.Limit, len(linked))],
+			})
+		}))
+		defer srv.Close()
+
+		cli, err := dhtms.NewClient(dhtms.Config{Mode: dhtms.ReadModeServe, Endpoint: srv.URL, Timeout: 2 * time.Second})
+		require.NoError(t, err)
+		defer cli.Close()
+		spy := &spyPGSearch{items: pgFallbackItems}
+		adp := New(spy).WithDHTMS(cli, nil, dhtms.NewMetrics(), nil)
+
+		res, err := adp.Search(context.Background(), torznab.SearchRequest{
+			Type:    torznab.FunctionMovie,
+			IMDBID:  model.NewNullString("tt0000280"),
+			Cats:    []int{torznab.CategoryMoviesUHD.ID},
+			Profile: torznab.ProfileDefault,
+		})
+		require.NoError(t, err)
+		require.Zero(t, spy.calls.Load())
+		mu.Lock()
+		require.Equal(t, []int{200, 500}, seenLimits)
+		mu.Unlock()
+		got := make([]string, 0, len(res.Channel.Items))
+		for _, item := range res.Channel.Items {
+			got = append(got, item.Title)
+		}
+		require.Equal(t, want, got)
+		require.Equal(t, uint(80), res.Channel.Response.Total)
+	})
+
+	t.Run("multi-ID preserves linked-first when second ID linked is truncated behind unlinked matches", func(t *testing.T) {
+		// imdb (ref0) has 5 non-UHD linked + 20 UHD unlinked (complete at 200).
+		// tmdb (ref1) has 250 linked (first 200 1080p, last 50 UHD — truncated at 200).
+		imdbLinked, _ := makeMovieHits("IMDB.Linked", 1000, 5, func(int) bool { return false })
+		imdbUnlinked, wantUnlinked := makeMovieHits("IMDB.Unlinked", 2000, 20, func(int) bool { return true })
+		tmdbLinked, wantLinked := makeMovieHits("TMDB.Linked", 3000, 250, func(i int) bool { return i >= 200 })
+
+		var mu sync.Mutex
+		callsBySource := map[string][]int{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req dhtms.LookupRequest
+			if r.URL.Path != "/v1/lookup" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Limit <= 0 || req.Limit > 500 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			callsBySource[req.ContentSource] = append(callsBySource[req.ContentSource], req.Limit)
+			mu.Unlock()
+			switch req.ContentSource {
+			case "imdb":
+				l := imdbLinked[:min(req.Limit, len(imdbLinked))]
+				rem := max(0, req.Limit-len(l))
+				u := imdbUnlinked[:min(rem, len(imdbUnlinked))]
+				_ = json.NewEncoder(w).Encode(dhtms.LookupResponse{EntityFound: true, Linked: l, Unlinked: u})
+			case "tmdb":
+				l := tmdbLinked[:min(req.Limit, len(tmdbLinked))]
+				_ = json.NewEncoder(w).Encode(dhtms.LookupResponse{EntityFound: true, Linked: l})
+			default:
+				_ = json.NewEncoder(w).Encode(dhtms.LookupResponse{EntityFound: false})
+			}
+		}))
+		defer srv.Close()
+
+		cli, err := dhtms.NewClient(dhtms.Config{Mode: dhtms.ReadModeServe, Endpoint: srv.URL, Timeout: 2 * time.Second})
+		require.NoError(t, err)
+		defer cli.Close()
+		spy := &spyPGSearch{items: pgFallbackItems}
+		adp := New(spy).WithDHTMS(cli, nil, dhtms.NewMetrics(), nil)
+
+		// First page (limit=10): MUST widen tmdb so linked UHD precedes imdb's unlinked UHD!
+		res1, err := adp.Search(context.Background(), torznab.SearchRequest{
+			Type:    torznab.FunctionMovie,
+			IMDBID:  model.NewNullString("tt0000001"),
+			TMDBID:  model.NewNullString("2"),
+			Cats:    []int{torznab.CategoryMoviesUHD.ID},
+			Profile: torznab.ProfileDefault,
+			Limit:   model.NewNullUint(10),
+		})
+		require.NoError(t, err)
+		require.Zero(t, spy.calls.Load())
+		mu.Lock()
+		require.Equal(t, []int{200}, callsBySource["imdb"], "complete sibling ID must not be re-queried on widening")
+		require.Equal(t, []int{200, 500}, callsBySource["tmdb"], "truncated sibling ID must widen to 500")
+		mu.Unlock()
+		got1 := make([]string, 0, len(res1.Channel.Items))
+		for _, item := range res1.Channel.Items {
+			got1 = append(got1, item.Title)
+		}
+		require.Equal(t, wantLinked[:10], got1)
+		require.Equal(t, uint(11), res1.Channel.Response.Total)
+
+		// Page spanning linked -> unlinked boundary (offset=40, limit=30 -> 10 linked + 20 unlinked).
+		res2, err := adp.Search(context.Background(), torznab.SearchRequest{
+			Type:    torznab.FunctionMovie,
+			IMDBID:  model.NewNullString("tt0000001"),
+			TMDBID:  model.NewNullString("2"),
+			Cats:    []int{torznab.CategoryMoviesUHD.ID},
+			Profile: torznab.ProfileDefault,
+			Limit:   model.NewNullUint(30),
+			Offset:  model.NewNullUint(40),
+		})
+		require.NoError(t, err)
+		require.Zero(t, spy.calls.Load())
+		got2 := make([]string, 0, len(res2.Channel.Items))
+		for _, item := range res2.Channel.Items {
+			got2 = append(got2, item.Title)
+		}
+		wantBoundary := append(append([]string(nil), wantLinked[40:]...), wantUnlinked...)
+		require.Equal(t, wantBoundary, got2)
+		require.Equal(t, uint(70), res2.Channel.Response.Total)
+	})
+
+	t.Run("ID plus UHD beyond 500 falls back to PG", func(t *testing.T) {
+		linked, _ := makeMovieHits("Deep.UHD", 5000, 600, func(i int) bool { return i >= 500 })
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req dhtms.LookupRequest
+			if r.URL.Path != "/v1/lookup" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Limit <= 0 || req.Limit > 500 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(dhtms.LookupResponse{
+				EntityFound: true,
+				Linked:      linked[:min(req.Limit, len(linked))],
+			})
+		}))
+		defer srv.Close()
+
+		cli, err := dhtms.NewClient(dhtms.Config{Mode: dhtms.ReadModeServe, Endpoint: srv.URL, Timeout: 2 * time.Second})
+		require.NoError(t, err)
+		defer cli.Close()
+		spy := &spyPGSearch{items: pgFallbackItems}
+		adp := New(spy).WithDHTMS(cli, nil, dhtms.NewMetrics(), nil)
+
+		res, err := adp.Search(context.Background(), torznab.SearchRequest{
+			Type:    torznab.FunctionMovie,
+			IMDBID:  model.NewNullString("tt0000600"),
+			Cats:    []int{torznab.CategoryMoviesUHD.ID},
+			Profile: torznab.ProfileDefault,
+		})
+		require.NoError(t, err)
+		require.Equal(t, int32(1), spy.calls.Load())
+		require.Len(t, res.Channel.Items, 1)
+		require.Equal(t, "PG.ID.UHD.Fallback.2160p", res.Channel.Items[0].Title)
+	})
+
+	t.Run("TV ID plus UHD filters wrong content type and preserves TV types across widening", func(t *testing.T) {
+		ctMovie := dhtms.ContentTypeToCode(string(model.ContentTypeMovie))
+		ctTV := dhtms.ContentTypeToCode(string(model.ContentTypeTvShow))
+		linked := make([]dhtms.DocHit, 260)
+		var want []string
+		for i := range linked {
+			ct := ctTV
+			resCode := res1080p
+			if i < 100 {
+				// Wrong content type even with UHD resolution must stay filtered out.
+				ct = ctMovie
+				resCode = res2160p
+			} else if i >= 220 {
+				resCode = res2160p
+				want = append(want, fmt.Sprintf("TV.Show.S01E%02d.2160p", i))
+			}
+			linked[i] = dhtms.DocHit{
+				DocID:          uint32(7000 + i),
+				InfoHashV1:     fmt.Sprintf("%040x", 7000+i),
+				Name:           fmt.Sprintf("TV.Show.S01E%02d.2160p", i),
+				SizeBytes:      4 << 30,
+				ContentType:    ct,
+				Resolution:     resCode,
+				Year:           2024,
+				PublishedEpoch: now - uint32(i),
+				CreatedEpoch:   now,
+			}
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req dhtms.LookupRequest
+			if r.URL.Path != "/v1/lookup" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Limit <= 0 || req.Limit > 500 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(dhtms.LookupResponse{
+				EntityFound: true,
+				Linked:      linked[:min(req.Limit, len(linked))],
+			})
+		}))
+		defer srv.Close()
+
+		cli, err := dhtms.NewClient(dhtms.Config{Mode: dhtms.ReadModeServe, Endpoint: srv.URL, Timeout: 2 * time.Second})
+		require.NoError(t, err)
+		defer cli.Close()
+		spy := &spyPGSearch{}
+		adp := New(spy).WithDHTMS(cli, nil, dhtms.NewMetrics(), nil)
+
+		res, err := adp.Search(context.Background(), torznab.SearchRequest{
+			Type:    torznab.FunctionTV,
+			TMDBID:  model.NewNullString("95479"),
+			Cats:    []int{torznab.CategoryTVUHD.ID},
+			Profile: torznab.ProfileDefault,
+		})
+		require.NoError(t, err)
+		require.Zero(t, spy.calls.Load())
+		got := make([]string, 0, len(res.Channel.Items))
+		for _, item := range res.Channel.Items {
+			got = append(got, item.Title)
+			require.Equal(t, model.ContentTypeTvShow.Label(), item.Category)
+		}
+		require.Equal(t, want, got)
+		require.Equal(t, uint(len(want)), res.Channel.Response.Total)
+	})
+}
+
+func TestTorznabDHTMSTextFilteredPagesStablePaginationAndFreshness(t *testing.T) {
+	t.Setenv("ADMISSION_MODE", "legacy")
+	now := uint32(time.Now().Unix())
+	alive, dead := uint32(9), uint32(0)
+
+	makeDocs := func(total int) ([]dhtms.DocHit, []string, map[string]struct{}) {
+		docs := make([]dhtms.DocHit, total)
+		var want []string
+		deadHashes := make(map[string]struct{})
+		for i := range docs {
+			h := fmt.Sprintf("%040x", i+1)
+			seeders := &alive
+			switch {
+			case i%5 < 2:
+				// Zero seeders -> dropped by freshness.
+				seeders = &dead
+			case i%5 == 2:
+				// Marked dead -> dropped by liveness.
+				deadHashes[h] = struct{}{}
+			default:
+				want = append(want, fmt.Sprintf("Synthetic.Paged.%04d.1080p", i))
+			}
+			docs[i] = dhtms.DocHit{
+				DocID:          uint32(i + 1),
+				InfoHashV1:     h,
+				Name:           fmt.Sprintf("Synthetic.Paged.%04d.1080p", i),
+				SizeBytes:      1 << 30,
+				ContentType:    1,
+				Resolution:     6,
+				PublishedEpoch: now - uint32(i),
+				CreatedEpoch:   now,
+				Seeders:        seeders,
+			}
+		}
+		return docs, want, deadHashes
+	}
+
+	t.Run("450 text matches with freshness and liveness paginate cleanly without short or skipped pages", func(t *testing.T) {
+		docs, want, deadHashes := makeDocs(450)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req dhtms.SearchRequest
+			if r.URL.Path != "/v1/search" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Limit <= 0 || req.Limit > 500 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(dhtms.SearchResponse{Docs: docs[:min(req.Limit, len(docs))]})
+		}))
+		defer srv.Close()
+
+		cli, err := dhtms.NewClient(dhtms.Config{Mode: dhtms.ReadModeServe, Endpoint: srv.URL, Timeout: 2 * time.Second})
+		require.NoError(t, err)
+		defer cli.Close()
+		spy := &spyPGSearch{}
+		metrics := &stubLivenessMetrics{}
+		adp := NewWithFilters(
+			spy,
+			stubLiveness{dead: deadHashes},
+			true,
+			metrics,
+			FreshnessConfig{HideZeroSeeders: true},
+		).WithDHTMS(cli, nil, dhtms.NewMetrics(), nil)
+
+		// First page (offset=0, limit=100) widens 200 -> 500; verify liveness/freshness
+		// metrics count each excluded hash once (270 dropped out of 450, not double-counted).
+		res0, err := adp.Search(context.Background(), torznab.SearchRequest{
+			Type:    torznab.FunctionMovie,
+			Query:   "synthetic paged",
+			Profile: torznab.ProfileDefault,
+			Limit:   model.NewNullUint(100),
+		})
+		require.NoError(t, err)
+		require.Len(t, res0.Channel.Items, 100)
+		require.Equal(t, uint(101), res0.Channel.Response.Total)
+		require.Equal(t, 270, metrics.excluded, "widening must not double-count excluded hashes")
+
+		// Full pagination with limit=50 across all 180 surviving matches.
+		for offset := 0; offset <= len(want)+50; offset += 50 {
+			res, err := adp.Search(context.Background(), torznab.SearchRequest{
+				Type:    torznab.FunctionMovie,
+				Query:   "synthetic paged",
+				Profile: torznab.ProfileDefault,
+				Limit:   model.NewNullUint(50),
+				Offset:  model.NewNullUint(uint(offset)),
+			})
+			require.NoError(t, err)
+			got := make([]string, 0, 50)
+			for _, item := range res.Channel.Items {
+				got = append(got, item.Title)
+			}
+			from := min(offset, len(want))
+			require.Equal(t, want[from:min(from+50, len(want))], got, "offset %d", offset)
+		}
+		require.Zero(t, spy.calls.Load())
+
+		// With reranker enabled, slicing before reranking keeps pages disjoint and complete.
+		rankedAdp := NewWithFiltersAndRanker(
+			spy,
+			stubLiveness{dead: deadHashes},
+			true,
+			nil,
+			FreshnessConfig{HideZeroSeeders: true},
+			reverseReranker{},
+		).WithDHTMS(cli, nil, dhtms.NewMetrics(), nil)
+		seenTitles := make(map[string]struct{}, len(want))
+		for offset := 0; offset < len(want); offset += 50 {
+			res, err := rankedAdp.Search(context.Background(), torznab.SearchRequest{
+				Type:    torznab.FunctionMovie,
+				Query:   "synthetic paged",
+				Profile: torznab.ProfileDefault,
+				Limit:   model.NewNullUint(50),
+				Offset:  model.NewNullUint(uint(offset)),
+			})
+			require.NoError(t, err)
+			for _, item := range res.Channel.Items {
+				_, dup := seenTitles[item.Title]
+				require.False(t, dup, "duplicate item %s across reranked pages", item.Title)
+				seenTitles[item.Title] = struct{}{}
+			}
+		}
+		require.Len(t, seenTitles, len(want), "reranked pagination must cover every match without skips")
+		require.Zero(t, spy.calls.Load())
+	})
+
+	t.Run("800 filtered text matches serve page 0 from DH-TMS and fall back to PG on page 1", func(t *testing.T) {
+		docs, want, deadHashes := makeDocs(800)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req dhtms.SearchRequest
+			if r.URL.Path != "/v1/search" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Limit <= 0 || req.Limit > 500 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(dhtms.SearchResponse{Docs: docs[:min(req.Limit, len(docs))]})
+		}))
+		defer srv.Close()
+
+		cli, err := dhtms.NewClient(dhtms.Config{Mode: dhtms.ReadModeServe, Endpoint: srv.URL, Timeout: 2 * time.Second})
+		require.NoError(t, err)
+		defer cli.Close()
+		spy := &spyPGSearch{}
+		adp := NewWithFilters(
+			spy,
+			stubLiveness{dead: deadHashes},
+			true,
+			nil,
+			FreshnessConfig{HideZeroSeeders: true},
+		).WithDHTMS(cli, nil, dhtms.NewMetrics(), nil)
+
+		// Page 0 (limit=100, offset=0): 500 docs yield 200 alive (>= 101) -> DH-TMS serves directly.
+		page0, err := adp.Search(context.Background(), torznab.SearchRequest{
+			Type:    torznab.FunctionMovie,
+			Query:   "synthetic paged",
+			Profile: torznab.ProfileDefault,
+			Limit:   model.NewNullUint(100),
+		})
+		require.NoError(t, err)
+		require.Zero(t, spy.calls.Load())
+		require.Len(t, page0.Channel.Items, 100)
+		require.Equal(t, want[0], page0.Channel.Items[0].Title)
+		require.Equal(t, want[99], page0.Channel.Items[99].Title)
+		require.Equal(t, uint(101), page0.Channel.Response.Total)
+
+		// Page 1 (limit=100, offset=100): 500 docs yield 200 alive (< 201) -> falls back to PG.
+		_, err = adp.Search(context.Background(), torznab.SearchRequest{
+			Type:    torznab.FunctionMovie,
+			Query:   "synthetic paged",
+			Profile: torznab.ProfileDefault,
+			Limit:   model.NewNullUint(100),
+			Offset:  model.NewNullUint(100),
+		})
+		require.NoError(t, err)
+		require.Equal(t, int32(1), spy.calls.Load())
+	})
+}
+
+type cancelingLiveness struct {
+	cancel context.CancelFunc
+}
+
+func (c cancelingLiveness) DeadSet(ctx context.Context, _ [][]byte) (map[string]struct{}, error) {
+	c.cancel()
+	return nil, ctx.Err()
+}
+
+func TestTorznabDHTMSHonoursContextOnWideningAndFallback(t *testing.T) {
+	t.Setenv("ADMISSION_MODE", "legacy")
+	now := uint32(time.Now().Unix())
+	wrongYear := make([]dhtms.DocHit, 280)
+	for i := range wrongYear {
+		wrongYear[i] = dhtms.DocHit{
+			DocID:          uint32(i + 1),
+			InfoHashV1:     fmt.Sprintf("%040x", i+1),
+			Name:           fmt.Sprintf("Synthetic.Cancel.%04d.1999.1080p", i),
+			SizeBytes:      1 << 30,
+			ContentType:    1,
+			Resolution:     6,
+			Year:           1999,
+			PublishedEpoch: now - uint32(i),
+			CreatedEpoch:   now,
+		}
+	}
+
+	t.Run("pre-canceled context makes zero DH-TMS and zero PG calls", func(t *testing.T) {
+		var rpcCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rpcCount.Add(1)
+			_ = json.NewEncoder(w).Encode(dhtms.SearchResponse{})
+		}))
+		defer srv.Close()
+
+		cli, err := dhtms.NewClient(dhtms.Config{Mode: dhtms.ReadModeServe, Endpoint: srv.URL, Timeout: 2 * time.Second})
+		require.NoError(t, err)
+		defer cli.Close()
+		spy := &spyPGSearch{}
+		adp := New(spy).WithDHTMS(cli, nil, dhtms.NewMetrics(), nil)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err = adp.Search(ctx, torznab.SearchRequest{
+			Type:    torznab.FunctionMovie,
+			Query:   "synthetic cancel",
+			Year:    model.NewNullInt(2021),
+			Profile: torznab.ProfileDefault,
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Zero(t, rpcCount.Load())
+		require.Zero(t, spy.calls.Load())
+	})
+
+	t.Run("canceled between text widening steps stops widening and skips PG fallback", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var rpcCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req dhtms.SearchRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			rpcCount.Add(1)
+			cancel()
+			_ = json.NewEncoder(w).Encode(dhtms.SearchResponse{Docs: wrongYear[:min(req.Limit, len(wrongYear))]})
+		}))
+		defer srv.Close()
+
+		cli, err := dhtms.NewClient(dhtms.Config{Mode: dhtms.ReadModeServe, Endpoint: srv.URL, Timeout: 2 * time.Second})
+		require.NoError(t, err)
+		defer cli.Close()
+		spy := &spyPGSearch{}
+		adp := New(spy).WithDHTMS(cli, nil, dhtms.NewMetrics(), nil)
+
+		_, err = adp.Search(ctx, torznab.SearchRequest{
+			Type:    torznab.FunctionMovie,
+			Query:   "synthetic cancel",
+			Year:    model.NewNullInt(2021),
+			Profile: torznab.ProfileDefault,
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, int32(1), rpcCount.Load(), "must not issue widening request after context cancellation")
+		require.Zero(t, spy.calls.Load(), "must not fall back to PG after context cancellation")
+	})
+
+	t.Run("canceled between ID widening steps stops widening and skips PG fallback", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var rpcCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req dhtms.LookupRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			rpcCount.Add(1)
+			cancel()
+			_ = json.NewEncoder(w).Encode(dhtms.LookupResponse{
+				EntityFound: true,
+				Linked:      wrongYear[:min(req.Limit, len(wrongYear))],
+			})
+		}))
+		defer srv.Close()
+
+		cli, err := dhtms.NewClient(dhtms.Config{Mode: dhtms.ReadModeServe, Endpoint: srv.URL, Timeout: 2 * time.Second})
+		require.NoError(t, err)
+		defer cli.Close()
+		spy := &spyPGSearch{}
+		adp := New(spy).WithDHTMS(cli, nil, dhtms.NewMetrics(), nil)
+
+		_, err = adp.Search(ctx, torznab.SearchRequest{
+			Type:    torznab.FunctionMovie,
+			IMDBID:  model.NewNullString("tt0000999"),
+			Cats:    []int{torznab.CategoryMoviesUHD.ID},
+			Profile: torznab.ProfileDefault,
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, int32(1), rpcCount.Load())
+		require.Zero(t, spy.calls.Load())
+	})
+
+	t.Run("canceled during liveness filter aborts without PG fallback or lookup error metric", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(dhtms.SearchResponse{Docs: wrongYear[:1]})
+		}))
+		defer srv.Close()
+
+		cli, err := dhtms.NewClient(dhtms.Config{Mode: dhtms.ReadModeServe, Endpoint: srv.URL, Timeout: 2 * time.Second})
+		require.NoError(t, err)
+		defer cli.Close()
+		spy := &spyPGSearch{}
+		metrics := &stubLivenessMetrics{}
+		adp := NewWithLiveness(spy, cancelingLiveness{cancel: cancel}, true, metrics).
+			WithDHTMS(cli, nil, dhtms.NewMetrics(), nil)
+
+		_, err = adp.Search(ctx, torznab.SearchRequest{
+			Type:    torznab.FunctionMovie,
+			Query:   "synthetic cancel",
+			Profile: torznab.ProfileDefault,
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Zero(t, spy.calls.Load())
+		require.Zero(t, metrics.errors)
+	})
 }

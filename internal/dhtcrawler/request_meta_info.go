@@ -49,6 +49,9 @@ func (c *crawler) runRequestMetaInfo(ctx context.Context) {
 		}
 		mi, reqErr := c.doRequestMetaInfo(reqCtx, req.infoHash, req.peers)
 		if reqErr != nil {
+			if len(req.directPeers) == 1 && errors.Is(reqErr, errMetaInfoPeersExhausted) {
+				c.discovery.directOutcome(req.infoHash, req.directPeers[0], time.Now())
+			}
 			// When direct announce_peer peers all fail to serve metadata (e.g.,
 			// firewalled announcer), fall back non-blockingly to get_peers with
 			// directPeers cleared so other swarm peers can still yield metadata.
@@ -62,6 +65,20 @@ func (c *crawler) runRequestMetaInfo(ctx context.Context) {
 			}
 			return
 		}
+
+		received := time.Now()
+		c.discovery.directOutcome(req.infoHash, netip.AddrPort{}, received)
+		identityKind := "v1"
+		if mi.Validated.Identities.V2 != nil {
+			identityKind = "v2"
+			if mi.Validated.Identities.V1 != nil {
+				identityKind = "hybrid_v1"
+				if mi.Validated.Identities.V2.WireID() == req.infoHash {
+					identityKind = "hybrid_v2"
+				}
+			}
+		}
+		c.discovery.observe("metadata_identity", identityKind, 1)
 
 		// Content filter — operator's English-only / format / NSFW
 		// curation gate, runs before the torrent is even queued for
@@ -109,8 +126,9 @@ func (c *crawler) runRequestMetaInfo(ctx context.Context) {
 			c.discovery.observe("admission", "submitted", 1)
 			scrapeReq := req.nodeHasPeersForHash
 			_ = c.admission.Submit(ctx, admission.IngestItem{
-				Validated: mi.Validated,
-				Source:    "dht",
+				ReceivedAt: received,
+				Validated:  mi.Validated,
+				Source:     "dht",
 				OnAdmit: func(id protocol.InfoHash) {
 					c.discovery.observe("admission", "admitted", 1)
 					scrapeCopy := scrapeReq

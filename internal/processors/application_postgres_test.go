@@ -51,6 +51,25 @@ func TestMatchApplicationRequiresUniqueCurrentIdentityAndPreservesSearch(t *test
 	}
 }
 
+func TestExtractionPreservesLinkedSearchTerms(t *testing.T) {
+	s, p, _ := fixture(t)
+	h := seedTorrent(t, p, 52, "movie")
+	seedMatch(t, p, h)
+	_, err := p.Exec(testContext, `UPDATE content SET tsv=to_tsvector('simple','catalogtitle tt0000603') WHERE id='990120';
+		UPDATE torrent_contents SET release_group=NULL, tsv=to_tsvector('simple','catalogtitle tt0000603') WHERE info_hash=$1`, h)
+	require.NoError(t, err)
+	extract := func(j v1.Job) v1.Result {
+		return v1.Result{Binding: j.Binding, Outcome: v1.Completed, Proposal: &v1.Proposal{Extraction: &v1.Extraction{ReleaseGroup: "AMBERLAB"}}}
+	}
+	register(t, s, newService(t, "extractor", []v1.Stage{v1.Extract}, extract))
+	require.Equal(t, 1, scanned(t, s))
+	lease, job := prepared(t, s)
+	require.NoError(t, s.Finish(testContext, *lease, job, extract(job), false))
+	var preserved bool
+	require.NoError(t, p.QueryRow(testContext, `SELECT tsv @@ plainto_tsquery('simple','catalogtitle tt0000603 amberlab') FROM torrent_contents WHERE info_hash=$1`, h).Scan(&preserved))
+	require.True(t, preserved)
+}
+
 func TestTypeProposalHonorsExistingFileAndLanguagePolicy(t *testing.T) {
 	for _, music := range []bool{false, true} {
 		name := "language"
@@ -84,7 +103,6 @@ func TestTypeProposalHonorsExistingFileAndLanguagePolicy(t *testing.T) {
 		})
 	}
 }
-
 
 func TestPluginTypedRowContinuesToUniqueLocalIdentityAndAbstainsOnAmbiguity(t *testing.T) {
 	t.Run("unique_movie_and_tv_alias", func(t *testing.T) {

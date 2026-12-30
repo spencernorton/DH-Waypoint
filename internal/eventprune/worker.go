@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/spencernorton/DH-Waypoint/internal/catalogueguard"
+	"github.com/spencernorton/DH-Waypoint/internal/database/dhtms"
 	"github.com/spencernorton/DH-Waypoint/internal/lazy"
 	"github.com/spencernorton/DH-Waypoint/internal/worker"
 	"go.uber.org/fx"
@@ -23,6 +24,7 @@ const (
 type Params struct {
 	fx.In
 	Config Config
+	Search dhtms.Config
 	Pool   lazy.Lazy[*pgxpool.Pool]
 	Logger *zap.SugaredLogger
 }
@@ -33,8 +35,17 @@ type Result struct {
 }
 
 func New(p Params) Result {
-	w := &pruner{cfg: p.Config, pool: p.Pool, logger: p.Logger.Named(workerKey)}
+	w := &pruner{cfg: retentionConfig(p.Config, p.Search), pool: p.Pool, logger: p.Logger.Named(workerKey)}
 	return Result{Worker: worker.NewWorker(workerKey, fx.Hook{OnStart: w.start, OnStop: w.stop})}
+}
+
+func retentionConfig(cfg Config, search dhtms.Config) Config {
+	// With a configured consumer the sync worker owns acknowledgement.
+	// Age alone cannot establish that a deletion reached the index.
+	if search.Enabled() {
+		cfg.DHTMSOutboxRetention = 0
+	}
+	return cfg
 }
 
 type pruner struct {

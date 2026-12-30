@@ -8,13 +8,13 @@ use dh_tms_format::catalog::{ContentRecord, MmapContentCatalog};
 use dh_tms_format::{read_current_manifest, FormatError};
 use dh_tms_grammar::{
     parse_json_episodes, parse_release_name, resolve_episodes, title_hashes_from_str,
-    tokenize_alnum, EpisodeSpec, CT_UNKNOWN, NUM_CONTENT_TYPES,
+    tokenize_alnum, EpisodeSpec, ParsedRelease, CT_UNKNOWN, NUM_CONTENT_TYPES,
 };
 use dh_tms_hashdir::{encode_hex, parse_info_hash_hex, HashDir, InfoHash};
 use dh_tms_policy::{PolicyError, PolicyOp, PolicyPlane, PolicyTier, RevokeReason};
-use dh_tms_search::l0::L0Doc;
+use dh_tms_search::l0::{live_doc_terms, overflow_file_terms, L0Doc, MAX_L0_FILES};
 use dh_tms_search::{
-    term_hash, CustomSearchPlane, FallbackEntitySpec, QueryMode, SearchError, MAX_VIDEO_CODEC,
+    CustomSearchPlane, FallbackEntitySpec, QueryMode, SearchError, MAX_VIDEO_CODEC,
     MAX_VIDEO_SOURCE,
 };
 use dh_tms_swarm::{SwarmError, SwarmPlane, SwarmUpdate};
@@ -1048,6 +1048,8 @@ pub struct DaemonEngine {
     pub l0_catalog: RwLock<L0CatalogOverlay>,
     pub search: CustomSearchPlane,
     swarm_writer: Mutex<()>,
+    /// Keeps the terms of live documents in step with the catalogue titles they include.
+    l0_writer: Mutex<()>,
     swarm_auth_overrides: RwLock<SwarmAuthOverlay>,
     pub allow_clock_override: bool,
 }
@@ -1152,30 +1154,54 @@ impl DaemonEngine {
             l0_catalog: RwLock::new(l0_catalog),
             search,
             swarm_writer: Mutex::new(()),
+            l0_writer: Mutex::new(()),
             swarm_auth_overrides: RwLock::new(swarm_auth_overrides),
             allow_clock_override: false,
         };
 
-        // Re-inject catalog title / original_title search terms (weight 1200) for any
-        // replayed L0 docs linked to a catalog entity so restart parity matches live upserts.
-        for (doc_id, entity_id) in eng.search.l0.doc_entities() {
-            if let Some(rec) = eng.get_by_entity_id(entity_id)? {
-                let mut extra_terms: Vec<(u64, u16)> = Vec::new();
-                for t in tokenize_alnum(&rec.title) {
-                    extra_terms.push((term_hash(&t, eng.search.term_seed), 1200));
-                }
-                if !rec.original_title.is_empty() {
-                    for t in tokenize_alnum(&rec.original_title) {
-                        extra_terms.push((term_hash(&t, eng.search.term_seed), 1200));
-                    }
-                }
-                if !extra_terms.is_empty() {
-                    eng.search.l0.add_extra_terms_mem(doc_id, &extra_terms);
-                }
+        // The L0 WAL holds neither catalogue titles nor file lists left out of a partial update.
+        // Add their terms so that a restart ranks live documents as before.
+        eng.search.l0.rebuild_terms(|doc| {
+            let partial = doc.files.is_empty() && (doc.doc_id as usize) < eng.core.num_docs;
+            if doc.entity_id == 0 && !partial {
+                return Ok(None);
             }
-        }
+            eng.live_terms(doc, &parse_release_name(&doc.name))
+                .map(Some)
+        })?;
 
         Ok(eng)
+    }
+
+    /// Search terms of a live document, as a rebuild would index it: with its catalogue
+    /// titles, and with the base file list if the update left the files out.
+    fn live_terms(
+        &self,
+        doc: &L0Doc,
+        parsed: &ParsedRelease,
+    ) -> Result<Vec<(u64, u16)>, DaemonError> {
+        let mut entity_tokens = Vec::new();
+        if let Some(rec) = self.get_by_entity_id(doc.entity_id)? {
+            entity_tokens = tokenize_alnum(&rec.title);
+            entity_tokens.extend(tokenize_alnum(&rec.original_title));
+        }
+        let base_files = if doc.files.is_empty() && (doc.doc_id as usize) < self.core.num_docs {
+            self.core.hydrate_full(doc.doc_id)?.files
+        } else {
+            Vec::new()
+        };
+        let paths = doc
+            .files
+            .iter()
+            .map(|(path, _, _)| path.as_str())
+            .chain(base_files.iter().map(|f| f.path.as_str()));
+        Ok(live_doc_terms(
+            self.search.term_seed,
+            parsed,
+            &entity_tokens,
+            paths,
+            &doc.overflow_file_terms,
+        ))
     }
 
     pub fn health(&self) -> HealthResponse {
@@ -1425,7 +1451,33 @@ impl DaemonEngine {
             family_hashes: Vec::new(),
             alt_identifiers,
         };
-        let entity_id = self.l0_catalog.write().upsert(rec)?;
+        let titles = (rec.title.clone(), rec.original_title.clone());
+        let _writer = self.l0_writer.lock();
+        let (entity_id, previous) = {
+            let mut overlay = self.l0_catalog.write();
+            let known_id = match rec.entity_id {
+                0 => overlay
+                    .by_canonical
+                    .get(&(rec.content_type, rec.source.clone(), rec.id.clone()))
+                    .copied()
+                    .unwrap_or(0),
+                id => id,
+            };
+            let previous = match overlay.get_by_entity_id(known_id) {
+                None if known_id != 0 => self.catalog.get_by_entity_id(known_id)?,
+                live => live,
+            };
+            (overlay.upsert(rec)?, previous)
+        };
+        // Live documents are indexed under their entity's titles.
+        if previous.is_some_and(|p| (p.title, p.original_title) != titles) {
+            for doc_id in self.search.l0.lookup_entity(entity_id) {
+                if let Some(doc) = self.search.l0.shared_doc(doc_id) {
+                    let terms = self.live_terms(&doc, &parse_release_name(&doc.name))?;
+                    self.search.l0.set_terms(doc_id, terms);
+                }
+            }
+        }
         Ok(CatalogUpsertResponse {
             ok: true,
             entity_id,
@@ -2330,6 +2382,7 @@ impl DaemonEngine {
     }
 
     pub fn handle_l0_upsert(&self, req: L0UpsertRequest) -> Result<L0UpsertResponse, DaemonError> {
+        let _writer = self.l0_writer.lock();
         let mut batch = Vec::with_capacity(req.docs.len());
         let mut assigned_ids = Vec::with_capacity(req.docs.len());
         for item in req.docs {
@@ -2398,44 +2451,26 @@ impl DaemonEngine {
                 }
             };
 
-            let pr = parse_release_name(&item.name);
-            let mut terms: Vec<(u64, u16)> = Vec::new();
-            for t in &pr.title_tokens {
-                terms.push((term_hash(t, self.search.term_seed), 1500));
-            }
-            if item.entity_id != 0 {
-                if let Some(rec) = self.get_by_entity_id(item.entity_id)? {
-                    for t in tokenize_alnum(&rec.title) {
-                        terms.push((term_hash(&t, self.search.term_seed), 1200));
-                    }
-                    if !rec.original_title.is_empty() {
-                        for t in tokenize_alnum(&rec.original_title) {
-                            terms.push((term_hash(&t, self.search.term_seed), 1200));
-                        }
-                    }
-                }
-            }
-            for t in &pr.raw_tokens {
-                terms.push((term_hash(t, self.search.term_seed), 600));
-            }
+            let mut pr = parse_release_name(&item.name);
+            let paths: Vec<&str> = if !item.files.is_empty() {
+                item.files.iter().map(|f| f.path.as_str()).collect()
+            } else {
+                item.file_paths.iter().map(String::as_str).collect()
+            };
+            let overflow_file_terms = overflow_file_terms(&paths, self.search.term_seed);
             let files: Vec<(String, u64, String)> = if !item.files.is_empty() {
                 item.files
                     .into_iter()
-                    .take(256)
+                    .take(MAX_L0_FILES)
                     .map(|f| (f.path, f.size, f.extension.to_ascii_lowercase()))
                     .collect()
             } else {
                 item.file_paths
                     .into_iter()
-                    .take(256)
+                    .take(MAX_L0_FILES)
                     .map(|fp| (fp, 0u64, String::new()))
                     .collect()
             };
-            for (fp, _, _) in files.iter().take(64) {
-                for t in tokenize_alnum(fp) {
-                    terms.push((term_hash(&t, self.search.term_seed), 250));
-                }
-            }
             let files_count = if item.files_count > 0 {
                 item.files_count
             } else {
@@ -2484,7 +2519,7 @@ impl DaemonEngine {
                 0
             };
             assigned_ids.push(doc_id);
-            batch.push(L0Doc {
+            let mut doc = L0Doc {
                 doc_id,
                 name: item.name,
                 content_type: item.content_type,
@@ -2502,19 +2537,22 @@ impl DaemonEngine {
                 published_epoch: item.published_epoch,
                 created_epoch: item.created_epoch,
                 episodes: eps,
-                strict_title_hashes: pr.strict_title_hashes,
-                family_hashes: pr.family_hashes,
-                terms,
+                strict_title_hashes: std::mem::take(&mut pr.strict_title_hashes),
+                family_hashes: std::mem::take(&mut pr.family_hashes),
+                terms: Vec::new(),
                 info_hash_v1: v1_opt,
                 info_hash_v2: v2_opt,
                 size_bytes: item.size_bytes,
                 files_count,
                 files,
+                overflow_file_terms,
                 episodes_json,
                 release_group,
                 seeders_authoritative: item.seeders_authoritative,
                 tracker_checked_at: item.tracker_checked_at,
-            });
+            };
+            doc.terms = self.live_terms(&doc, &pr)?;
+            batch.push(doc);
         }
         let upserted = self
             .search

@@ -296,6 +296,9 @@ func (a Adapter) Search(ctx context.Context, req torznab.SearchRequest) (torznab
 			a.recordSearchDemand(res.Items)
 			return torrentContentResultToTorznabResult(req, res, a.freshness.AuthoritativeZeroOnly, a.magnetTrackers), nil
 		}
+		if err := ctx.Err(); err != nil {
+			return torznab.SearchResult{}, err
+		}
 	}
 	// A chronological RSS page can use the published_at index and check
 	// reviews by hash while the sidecar cannot serve it. Textual and

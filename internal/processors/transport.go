@@ -26,6 +26,31 @@ var authName = regexp.MustCompile(`^DH_WAYPOINT_PROCESSOR_TOKEN_[A-Z0-9_]{1,64}$
 
 const defaultStrictFallbackTTL = 15 * time.Minute
 
+// Keep transport outages distinguishable from a processor rejecting one job.
+// The strings are also used in bounded failure reporting.
+var (
+	errTransportFailed = errors.New("transport_failed")
+	errReadFailed      = errors.New("response_read_failed")
+	errRateLimited     = errors.New("service_unavailable")
+	errServiceBusy     = errors.New("service_unavailable")
+)
+
+func IsTransportUnavailable(err error) bool {
+	return errors.Is(err, errTransportFailed) || errors.Is(err, errReadFailed) || errors.Is(err, errServiceBusy) || IsRateLimited(err)
+}
+
+func IsRateLimited(err error) bool { return errors.Is(err, errRateLimited) }
+
+func transientStatus(code int) error {
+	switch code {
+	case http.StatusTooManyRequests:
+		return errRateLimited
+	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return errServiceBusy
+	}
+	return nil
+}
+
 type Transport struct {
 	client              *http.Client
 	CredentialDirectory string
@@ -106,9 +131,12 @@ func (t *Transport) call(ctx context.Context, endpoint, auth, path string, body 
 	}
 	res, e := t.client.Do(req)
 	if e != nil {
-		return errors.New("transport_failed")
+		return errTransportFailed
 	}
 	defer res.Body.Close()
+	if e := transientStatus(res.StatusCode); e != nil {
+		return e
+	}
 	media, _, mediaErr := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	if mediaErr != nil || media != "application/json" {
 		return errors.New("invalid_content_type")
@@ -121,7 +149,7 @@ func (t *Transport) call(ctx context.Context, endpoint, auth, path string, body 
 	}
 	raw, e = io.ReadAll(io.LimitReader(res.Body, v1.MaxBody+1))
 	if e != nil {
-		return errors.New("response_read_failed")
+		return errReadFailed
 	}
 	return v1.Decode(raw, out)
 }
@@ -474,6 +502,15 @@ func (t *Transport) ProcessBatch(ctx context.Context, endpoint, auth string, job
 		}
 		if j.Contract == v2.Contract {
 			outcomes[i].Result, outcomes[i].Err = t.Process(ctx, endpoint, auth, j)
+			if IsRateLimited(outcomes[i].Err) {
+				for _, pending := range validIdx {
+					outcomes[pending].Err = outcomes[i].Err
+				}
+				for pending := i + 1; pending < len(jobs); pending++ {
+					outcomes[pending].Err = outcomes[i].Err
+				}
+				return outcomes, nil
+			}
 			sentAlone = true
 			continue
 		}
@@ -492,9 +529,9 @@ func (t *Transport) ProcessBatch(ctx context.Context, endpoint, auth string, job
 	err := t.callBatch(ctx, endpoint, auth, "/v1/process_batch", reqBody, &resp)
 	if errors.Is(err, errNotFound) {
 		t.strictEndpoints.Store(cacheKey, time.Now().Add(t.effectiveStrictTTL()))
-		for _, idx := range validIdx {
-			r, perr := t.Process(ctx, endpoint, auth, jobs[idx])
-			outcomes[idx] = BatchOutcome{Result: r, Err: perr}
+		fallback := t.processBatchSequential(ctx, endpoint, auth, validJobs)
+		for pos, idx := range validIdx {
+			outcomes[idx] = fallback[pos]
 		}
 		return outcomes, nil
 	}
@@ -541,6 +578,14 @@ func (t *Transport) processBatchSequential(ctx context.Context, endpoint, auth s
 	for i, j := range jobs {
 		r, err := t.Process(ctx, endpoint, auth, j)
 		outcomes[i] = BatchOutcome{Result: r, Err: err}
+		if IsTransportUnavailable(err) {
+			// The endpoint is unavailable or throttling. Leave unsent work
+			// with the admission worker, preserving already answered items.
+			for pending := i + 1; pending < len(jobs); pending++ {
+				outcomes[pending].Err = err
+			}
+			break
+		}
 	}
 	return outcomes
 }
@@ -580,9 +625,12 @@ func (t *Transport) callBatch(ctx context.Context, endpoint, auth, path string, 
 	}
 	res, err := t.client.Do(req)
 	if err != nil {
-		return errors.New("transport_failed")
+		return errTransportFailed
 	}
 	defer res.Body.Close()
+	if e := transientStatus(res.StatusCode); e != nil {
+		return e
+	}
 	if res.StatusCode == http.StatusNotFound {
 		return errNotFound
 	}
@@ -598,7 +646,7 @@ func (t *Transport) callBatch(ctx context.Context, endpoint, auth, path string, 
 	}
 	respBytes, err := io.ReadAll(io.LimitReader(res.Body, v1.MaxBatchBody+1))
 	if err != nil {
-		return errors.New("response_read_failed")
+		return errReadFailed
 	}
 	if len(respBytes) > v1.MaxBatchBody {
 		return errors.New("response_too_large")

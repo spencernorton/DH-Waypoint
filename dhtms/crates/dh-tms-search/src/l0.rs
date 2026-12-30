@@ -1,18 +1,22 @@
+use crate::{doc_term_impacts, file_term_hashes, MAX_FILE_TOKENS_PER_DOC};
 use ahash::{AHashMap, AHashSet};
 use crc32fast::Hasher as Crc32;
 use dh_tms_core::MetaRow;
-use dh_tms_grammar::{fold_accents_lowercase, parse_release_name, tokenize_alnum, EpisodeSpec};
+use dh_tms_grammar::{fold_accents_lowercase, parse_release_name, EpisodeSpec, ParsedRelease};
 use parking_lot::RwLock;
 use roaring::RoaringBitmap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 const L0_WAL_MAGIC: [u8; 4] = *b"L0WL";
 const L0_EXT_V2_MAGIC: [u8; 4] = *b"L0V2";
 const L0_EXT_V3_MAGIC: [u8; 4] = *b"L0V3";
+const L0_EXT_V4_MAGIC: [u8; 4] = *b"L0V4";
+
+/// Files kept per live document, in memory and in the WAL.
+pub const MAX_L0_FILES: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct L0Doc {
@@ -36,7 +40,10 @@ pub struct L0Doc {
     pub info_hash_v2: Option<[u8; 32]>,
     pub size_bytes: u64,
     pub files_count: u32,
+    /// At most `MAX_L0_FILES` files.
     pub files: Vec<(String, u64, String)>,
+    /// See `overflow_file_terms()`.
+    pub overflow_file_terms: Vec<(u64, u16)>,
     pub episodes_json: Option<String>,
     pub release_group: Option<String>,
     pub seeders_authoritative: bool,
@@ -50,6 +57,14 @@ impl L0Doc {
             dh_tms_grammar::CT_TV_SHOW | dh_tms_grammar::CT_UNKNOWN
         ) && doc_matches_episode(&self.episodes, season, episode)
     }
+}
+
+/// A live match with the fields that order equal scores.
+pub(crate) struct L0Hit {
+    pub doc_id: u32,
+    pub score: f32,
+    pub content_type: u8,
+    pub published_epoch: u32,
 }
 
 struct L0Inner {
@@ -343,17 +358,25 @@ impl L0Overlay {
         self.inner.read().docs.get(&doc_id).cloned()
     }
 
-    pub fn search_terms(&self, term_hashes: &[u64], and_mode: bool) -> Vec<(u32, f32)> {
+    /// Live documents matching any (or, with `and_mode`, all) of the distinct `term_hashes`.
+    /// `idf(term_hash, live_df, live_docs)` weighs each term.
+    pub(crate) fn search_terms(
+        &self,
+        term_hashes: &[u64],
+        and_mode: bool,
+        idf: impl Fn(u64, usize, usize) -> f32,
+    ) -> Vec<L0Hit> {
         let g = self.inner.read();
         if g.docs.is_empty() || term_hashes.is_empty() {
             return Vec::new();
         }
-        let mut acc: AHashMap<u32, (f32, usize)> = AHashMap::new();
+        let mut acc: AHashMap<u32, (f64, usize)> = AHashMap::new();
         for &th in term_hashes {
-            if let Some(list) = g.inv.get(&th) {
+            if let Some(list) = g.inv.get(&th).filter(|l| !l.is_empty()) {
+                let idf = f64::from(idf(th, list.len(), g.docs.len()));
                 for &(doc_id, imp) in list {
                     let e = acc.entry(doc_id).or_insert((0.0, 0));
-                    e.0 += imp as f32;
+                    e.0 += idf * f64::from(imp);
                     e.1 += 1;
                 }
             } else if and_mode {
@@ -363,7 +386,15 @@ impl L0Overlay {
         let need = term_hashes.len();
         acc.into_iter()
             .filter(|&(_, (_, cnt))| !and_mode || cnt == need)
-            .map(|(d, (sc, _))| (d, sc))
+            .filter_map(|(doc_id, (score, _))| {
+                let doc = g.docs.get(&doc_id)?;
+                Some(L0Hit {
+                    doc_id,
+                    score: score as f32,
+                    content_type: doc.content_type,
+                    published_epoch: doc.published_epoch,
+                })
+            })
             .collect()
     }
 
@@ -500,64 +531,93 @@ impl L0Overlay {
         &self.wal_path
     }
 
-    /// Return `(doc_id, entity_id)` for every L0 doc currently linked to a catalog entity.
-    pub fn doc_entities(&self) -> Vec<(u32, u32)> {
-        let g = self.inner.read();
-        g.docs
-            .values()
-            .filter(|d| d.entity_id != 0)
-            .map(|d| (d.doc_id, d.entity_id))
-            .collect()
+    /// Recompute the terms of every live document in one pass, for example after WAL replay
+    /// once the catalogue is open. `terms_for` returns `None` to keep a document's terms.
+    pub fn rebuild_terms<E>(
+        &self,
+        mut terms_for: impl FnMut(&L0Doc) -> Result<Option<Vec<(u64, u16)>>, E>,
+    ) -> Result<(), E> {
+        let mut g = self.inner.write();
+        let L0Inner { docs, inv, .. } = &mut *g;
+        for doc in docs.values_mut() {
+            if let Some(terms) = terms_for(doc)? {
+                Arc::make_mut(doc).terms = terms;
+            }
+        }
+        // Rebuilding the postings is linear. Replacing them per document would rescan the
+        // posting lists of common terms for each one.
+        inv.clear();
+        for doc in docs.values() {
+            for &(th, imp) in &doc.terms {
+                inv.entry(th).or_default().push((doc.doc_id, imp));
+            }
+        }
+        Ok(())
     }
 
-    /// Merge additional in-memory search terms (e.g. catalog title / original_title tokens
-    /// re-injected after `l0.wal` replay) into `doc_id` without rewriting the WAL.
-    pub fn add_extra_terms_mem(&self, doc_id: u32, extra_terms: &[(u64, u16)]) {
-        if extra_terms.is_empty() {
-            return;
-        }
+    /// Replace one live document's terms (unique by hash) without rewriting the WAL.
+    pub fn set_terms(&self, doc_id: u32, terms: Vec<(u64, u16)>) {
         let mut g = self.inner.write();
-        let Some(doc) = g.docs.get_mut(&doc_id) else {
+        let L0Inner { docs, inv, .. } = &mut *g;
+        let Some(doc) = docs.get_mut(&doc_id) else {
             return;
         };
-        let doc = Arc::make_mut(doc);
-        let mut existing: AHashMap<u64, usize> = AHashMap::with_capacity(doc.terms.len());
-        for (idx, &(th, _)) in doc.terms.iter().enumerate() {
-            existing.insert(th, idx);
-        }
-        let mut dedup: AHashMap<u64, u16> = AHashMap::with_capacity(extra_terms.len());
-        for &(th, imp) in extra_terms {
-            dedup
-                .entry(th)
-                .and_modify(|v| *v = (*v).max(imp))
-                .or_insert(imp);
-        }
-        let mut new_postings: Vec<(u64, u16)> = Vec::new();
-        let mut updated_postings: Vec<(u64, u16)> = Vec::new();
-        for (th, imp) in dedup {
-            if let Some(&idx) = existing.get(&th) {
-                if imp > doc.terms[idx].1 {
-                    doc.terms[idx].1 = imp;
-                    updated_postings.push((th, imp));
-                }
-            } else {
-                doc.terms.push((th, imp));
-                new_postings.push((th, imp));
+        let old: AHashMap<u64, u16> = doc.terms.iter().copied().collect();
+        let new: AHashMap<u64, u16> = terms.iter().copied().collect();
+        for th in old.keys().filter(|th| !new.contains_key(th)) {
+            if let Some(list) = inv.get_mut(th) {
+                list.retain(|&(d, _)| d != doc_id);
             }
         }
-        for (th, imp) in new_postings {
-            g.inv.entry(th).or_default().push((doc_id, imp));
-        }
-        for (th, imp) in updated_postings {
-            if let Some(list) = g.inv.get_mut(&th) {
-                for (d, cur_imp) in list.iter_mut() {
-                    if *d == doc_id {
-                        *cur_imp = (*cur_imp).max(imp);
-                    }
-                }
+        for (&th, &imp) in &new {
+            if old.get(&th) == Some(&imp) {
+                continue;
+            }
+            let list = inv.entry(th).or_default();
+            match list.iter_mut().find(|(d, _)| *d == doc_id) {
+                Some(posting) => posting.1 = imp,
+                None => list.push((doc_id, imp)),
             }
         }
+        Arc::make_mut(doc).terms = terms;
     }
+}
+
+/// Terms of file-path tokens that `L0Doc::files` is too short to hold, as `(hash, occurrences)`.
+/// Together with the stored files they cover the same tokens as a built generation.
+pub fn overflow_file_terms(paths: &[&str], term_seed: u64) -> Vec<(u64, u16)> {
+    if paths.len() <= MAX_L0_FILES {
+        return Vec::new();
+    }
+    let stored = file_term_hashes(paths[..MAX_L0_FILES].iter().copied(), term_seed).count();
+    let mut counts: AHashMap<u64, u16> = AHashMap::new();
+    for th in file_term_hashes(paths[MAX_L0_FILES..].iter().copied(), term_seed)
+        .take(MAX_FILE_TOKENS_PER_DOC - stored)
+    {
+        *counts.entry(th).or_insert(0) += 1;
+    }
+    counts.into_iter().collect()
+}
+
+/// Search terms of a live document, weighted exactly as a built generation weighs them.
+pub fn live_doc_terms<'a>(
+    term_seed: u64,
+    parsed: &ParsedRelease,
+    entity_tokens: &[String],
+    file_paths: impl IntoIterator<Item = &'a str>,
+    overflow: &[(u64, u16)],
+) -> Vec<(u64, u16)> {
+    let file_terms = file_term_hashes(file_paths, term_seed)
+        .map(|th| (th, 1))
+        .chain(overflow.iter().map(|&(th, n)| (th, u32::from(n))));
+    doc_term_impacts(
+        term_seed,
+        &parsed.title_tokens,
+        entity_tokens,
+        &parsed.raw_tokens,
+        file_terms,
+    )
+    .collect()
 }
 
 pub fn doc_matches_episode(episodes: &[EpisodeSpec], season: u16, episode: Option<u16>) -> bool {
@@ -644,7 +704,7 @@ fn encode_l0_payload(doc: &L0Doc) -> Vec<u8> {
     let ep_cnt = doc.episodes.len().min(u16::MAX as usize);
     let sth_cnt = doc.strict_title_hashes.len().min(u16::MAX as usize);
     let fam_cnt = doc.family_hashes.len().min(u16::MAX as usize);
-    let file_cnt = doc.files.len().min(256);
+    let file_cnt = doc.files.len().min(MAX_L0_FILES);
     let mut out =
         Vec::with_capacity(64 + nb.len() + ep_cnt * 5 + sth_cnt * 8 + fam_cnt * 8 + file_cnt * 48);
     out.extend_from_slice(&doc.doc_id.to_le_bytes());
@@ -765,6 +825,16 @@ fn encode_l0_payload(doc: &L0Doc) -> Vec<u8> {
             out.extend_from_slice(b);
         }
     }
+    // Trailing v4 extension: terms of files beyond the stored list. Older readers ignore it.
+    if !doc.overflow_file_terms.is_empty() {
+        let cnt = doc.overflow_file_terms.len().min(MAX_FILE_TOKENS_PER_DOC);
+        out.extend_from_slice(&L0_EXT_V4_MAGIC);
+        out.extend_from_slice(&(cnt as u16).to_le_bytes());
+        for &(th, n) in &doc.overflow_file_terms[..cnt] {
+            out.extend_from_slice(&th.to_le_bytes());
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+    }
     out
 }
 
@@ -785,11 +855,15 @@ fn decode_l0_payload(buf: &[u8], term_seed: u64) -> Option<L0Doc> {
         return None;
     }
     let name = String::from_utf8(buf[24..off].to_vec()).ok()?;
-    let pr = parse_release_name(&name);
+    let mut pr = parse_release_name(&name);
 
     let (episodes, strict_title_hashes, family_hashes) = if off == buf.len() {
         // Legacy v0 payload without trailing structured fields: reconstruct from parser.
-        (pr.episodes, pr.strict_title_hashes, pr.family_hashes)
+        (
+            std::mem::take(&mut pr.episodes),
+            std::mem::take(&mut pr.strict_title_hashes),
+            std::mem::take(&mut pr.family_hashes),
+        )
     } else {
         if off + 2 > buf.len() {
             return None;
@@ -960,21 +1034,31 @@ fn decode_l0_payload(buf: &[u8], term_seed: u64) -> Option<L0Doc> {
                 return None;
             }
             release_group = Some(String::from_utf8(buf[off..off + rlen].to_vec()).ok()?);
+            off += rlen;
         }
     }
 
-    let mut terms = Vec::with_capacity(pr.title_tokens.len() + pr.raw_tokens.len());
-    for t in &pr.title_tokens {
-        terms.push((xxh3_64_with_seed(t.as_bytes(), term_seed), 1500u16));
-    }
-    for t in &pr.raw_tokens {
-        terms.push((xxh3_64_with_seed(t.as_bytes(), term_seed), 600u16));
-    }
-    for (fp, _, _) in files.iter().take(64) {
-        for t in tokenize_alnum(fp) {
-            terms.push((xxh3_64_with_seed(t.as_bytes(), term_seed), 250u16));
+    let mut overflow_file_terms = Vec::new();
+    if off + 6 <= buf.len() && buf[off..off + 4] == L0_EXT_V4_MAGIC {
+        off += 4;
+        let cnt = u16::from_le_bytes(buf[off..off + 2].try_into().ok()?) as usize;
+        off += 2;
+        for rec in buf.get(off..off + cnt * 10)?.as_chunks::<10>().0 {
+            overflow_file_terms.push((
+                u64::from_le_bytes(rec[..8].try_into().ok()?),
+                u16::from_le_bytes(rec[8..].try_into().ok()?),
+            ));
         }
     }
+
+    // Catalogue titles are not in this WAL; the daemon adds them through `rebuild_terms`.
+    let terms = live_doc_terms(
+        term_seed,
+        &pr,
+        &[],
+        files.iter().map(|(fp, _, _)| fp.as_str()),
+        &overflow_file_terms,
+    );
 
     Some(L0Doc {
         doc_id,
@@ -998,6 +1082,7 @@ fn decode_l0_payload(buf: &[u8], term_seed: u64) -> Option<L0Doc> {
         size_bytes,
         files_count,
         files,
+        overflow_file_terms,
         episodes_json,
         release_group,
         seeders_authoritative,
@@ -1008,6 +1093,7 @@ fn decode_l0_payload(buf: &[u8], term_seed: u64) -> Option<L0Doc> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xxhash_rust::xxh3::xxh3_64_with_seed;
 
     #[test]
     fn test_l0_wal_roundtrip_strict_title_cleanup_and_midfile_corruption() {
@@ -1053,6 +1139,7 @@ mod tests {
                     size_bytes: 0,
                     files_count: 0,
                     files: vec![],
+                    overflow_file_terms: vec![],
                     episodes_json: None,
                     release_group: None,
                     seeders_authoritative: false,
@@ -1091,6 +1178,7 @@ mod tests {
                     size_bytes: 0,
                     files_count: 0,
                     files: vec![],
+                    overflow_file_terms: vec![],
                     episodes_json: None,
                     release_group: None,
                     seeders_authoritative: false,
@@ -1139,6 +1227,7 @@ mod tests {
                     size_bytes: 4_200_000_000,
                     files_count: 1,
                     files: vec![("Suits.S01E02.mkv".into(), 4_200_000_000, "mkv".into())],
+                    overflow_file_terms: vec![],
                     episodes_json: Some(r#"{"1":{"2":{},"3":{},"4":{}}}"#.into()),
                     release_group: Some("NTb".into()),
                     seeders_authoritative: true,
@@ -1187,5 +1276,38 @@ mod tests {
         assert!(L0Overlay::open(&wal, 7, seed).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overflow_file_terms_survive_the_wal_payload_and_reject_truncation() {
+        let seed = 9u64;
+        let paths: Vec<String> = (0..MAX_L0_FILES + 2)
+            .map(|i| format!("f{i} tail"))
+            .collect();
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        assert!(overflow_file_terms(&refs[..MAX_L0_FILES], seed).is_empty());
+        let overflow = overflow_file_terms(&refs, seed);
+        let tail = (crate::term_hash("tail", seed), 2);
+        assert_eq!(overflow.len(), 3);
+        assert!(overflow.contains(&tail));
+
+        let mut doc = decode_l0_payload(&encode_bare(b"Aster Hollow Falcon"), seed).unwrap();
+        let without = encode_l0_payload(&doc);
+        doc.overflow_file_terms = overflow.clone();
+        let with = encode_l0_payload(&doc);
+        assert!(with.starts_with(&without), "older readers see the same doc");
+
+        let back = decode_l0_payload(&with, seed).unwrap();
+        assert_eq!(back.overflow_file_terms, overflow);
+        assert!(back.terms.iter().any(|&(th, _)| th == tail.0));
+        assert!(decode_l0_payload(&with[..with.len() - 1], seed).is_none());
+    }
+
+    /// The oldest payload form: fixed fields and a name.
+    fn encode_bare(name: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; 20];
+        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        out.extend_from_slice(name);
+        out
     }
 }

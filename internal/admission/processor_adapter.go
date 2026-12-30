@@ -115,3 +115,24 @@ func (c *RegistryProcessorCaller) ProcessBatch(ctx context.Context, target Proce
 	}
 	return c.store.Transport().ProcessBatch(ctx, target.Endpoint, target.AuthEnv, jobs)
 }
+
+// A failed inference request alone cannot distinguish an outage from
+// one input that consistently breaks the processor.
+func (c *RegistryProcessorCaller) processorOffline(ctx context.Context, target ProcessorTarget) bool {
+	if c == nil || c.store == nil || c.store.Transport() == nil {
+		return true
+	}
+	return checkOffline(ctx, c.store.Transport(), target)
+}
+
+func checkOffline(ctx context.Context, tr *processors.Transport, target ProcessorTarget) bool {
+	probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	status, err := tr.Status(probe, target.Endpoint, target.AuthEnv)
+	if err != nil {
+		// Bad status responses and incompatible contracts cannot establish
+		// an outage. Only retry transport failures without charging the item.
+		return processors.IsTransportUnavailable(err)
+	}
+	return status.State != "ready"
+}

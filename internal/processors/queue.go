@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/serving"
 	v1 "github.com/spencernorton/DH-Waypoint/processorapi/v1"
 )
@@ -36,6 +35,8 @@ type Lease struct {
 	Step, StepAttempts              int
 	AvailableAt                     time.Time
 	CreatedAt                       time.Time
+	deadline                        time.Time      // local end of the lease; zero if unknown
+	pending                         *pendingFinish // result saved by an earlier lease
 }
 
 // Scan is a bounded, restartable catch-up sweep, independent of core queue_jobs.
@@ -1049,7 +1050,9 @@ func (s *Store) Claim(ctx context.Context) (*Lease, error) {
 		return nil, tx.Commit(ctx)
 	}
 	var l Lease
-	var ib, pb, rb []byte
+	var ib, pb, rb, saved []byte
+	duration := s.cfg.RequestTimeout + 5*time.Second
+	l.deadline = time.Now().Add(duration)
 	e = tx.QueryRow(ctx, `WITH preferred AS (
  SELECT job_id FROM processor_jobs WHERE job_id=ANY($3::text[]) AND epoch=$2
  AND state IN('queued','deferred') AND available_at<=statement_timestamp()
@@ -1058,7 +1061,7 @@ func (s *Store) Claim(ctx context.Context) (*Lease, error) {
  WHERE job_id=coalesce((SELECT job_id FROM preferred),
  (SELECT job_id FROM processor_jobs WHERE state IN('queued','deferred') AND available_at<=statement_timestamp() AND epoch=$2
  ORDER BY available_at,created_at,job_id LIMIT 1 FOR UPDATE SKIP LOCKED))
- RETURNING job_id,info_hash,input_revision,pipeline_revision,epoch,lease_generation,input,source,plan,results,step,step_attempts,available_at,publication_revision,created_at`, (s.cfg.RequestTimeout+5*time.Second).String(), epoch, preferred).Scan(&l.ID, &l.Hash, &l.InputRevision, &l.PipelineRevision, &l.Epoch, &l.Generation, &ib, &l.Source, &pb, &rb, &l.Step, &l.StepAttempts, &l.AvailableAt, &l.PublicationRevision, &l.CreatedAt)
+ RETURNING job_id,info_hash,input_revision,pipeline_revision,epoch,lease_generation,input,source,plan,results,step,step_attempts,available_at,publication_revision,created_at,prepared_job->'finish_pending'`, duration.String(), epoch, preferred).Scan(&l.ID, &l.Hash, &l.InputRevision, &l.PipelineRevision, &l.Epoch, &l.Generation, &ib, &l.Source, &pb, &rb, &l.Step, &l.StepAttempts, &l.AvailableAt, &l.PublicationRevision, &l.CreatedAt, &saved)
 	if errors.Is(e, pgx.ErrNoRows) {
 		s.dispatch.mapped = nil
 		return nil, tx.Commit(ctx)
@@ -1072,6 +1075,12 @@ func (s *Store) Claim(ctx context.Context) (*Lease, error) {
 	}{{ib, &l.Input}, {pb, &l.Plan}, {rb, &l.Results}} {
 		if e = json.Unmarshal(x.raw, x.out); e != nil {
 			return nil, e
+		}
+	}
+	if len(saved) > 0 {
+		var pending pendingFinish
+		if json.Unmarshal(saved, &pending) == nil {
+			l.pending = &pending
 		}
 	}
 	if e = tx.Commit(ctx); e != nil {
@@ -1112,7 +1121,9 @@ func (s *Store) reapExpiredLeases(ctx context.Context, tx pgx.Tx) error {
 	return err
 }
 
-func (s *Store) fresh(ctx context.Context, tx pgx.Tx, l Lease, lock bool) (source, error) {
+// fresh rechecks authority and source. A non-empty lockTimeout also freezes the
+// source, as in readSourceWait.
+func (s *Store) fresh(ctx context.Context, tx pgx.Tx, l Lease, lockTimeout string) (source, error) {
 	var epoch int64
 	if e := tx.QueryRow(ctx, `SELECT epoch FROM processor_control WHERE singleton FOR KEY SHARE`).Scan(&epoch); e != nil {
 		return source{}, e
@@ -1120,7 +1131,7 @@ func (s *Store) fresh(ctx context.Context, tx pgx.Tx, l Lease, lock bool) (sourc
 	if epoch != l.Epoch || l.Plan.CorePolicy != s.policy {
 		return source{}, ErrStale
 	}
-	src, raw, e := readSource(ctx, tx, l.Hash, lock)
+	src, raw, e := readSourceWait(ctx, tx, l.Hash, lockTimeout)
 	if errors.Is(e, errSourceTooLarge) {
 		return src, ErrStale
 	}
@@ -1158,7 +1169,7 @@ func (s *Store) Prepare(ctx context.Context, l Lease) (v1.Job, error) {
 		return v1.Job{}, e
 	}
 	defer rollback(tx)
-	if _, e = s.fresh(ctx, tx, l, false); e != nil {
+	if _, e = s.fresh(ctx, tx, l, ""); e != nil {
 		return v1.Job{}, e
 	}
 	var frozen []byte
@@ -1274,128 +1285,131 @@ func (s *Store) startAttempt(ctx context.Context, l Lease) error {
 	return nil
 }
 
-// Finish is a compare-and-swap on the still-valid lease. Terminal results are
-// applied once in this transaction, or not at all; duplicate/late responses lose.
-func (s *Store) Finish(ctx context.Context, l Lease, j v1.Job, r v1.Result, dispatched bool) error {
-	if e := validateResult(r, j); e != nil {
-		return e
+func (s *Store) retryWindow() time.Duration {
+	if s.cfg.PolicyMaxRetryWindow <= 0 {
+		return 2 * time.Hour
 	}
-	ctx, c := context.WithTimeout(ctx, 2*time.Second)
-	defer c()
-	tx, e := s.begin(ctx)
-	if e != nil {
-		return e
-	}
-	defer rollback(tx)
-	// Registry locks precede job locks everywhere to avoid upgrade deadlocks.
-	var epoch int64
-	if e = tx.QueryRow(ctx, `SELECT epoch FROM processor_control WHERE singleton FOR KEY SHARE`).Scan(&epoch); e != nil {
-		return e
-	}
-	var valid bool
-	e = tx.QueryRow(ctx, `SELECT state='leased' AND lease_generation=$2 AND lease_until>clock_timestamp() FROM processor_jobs WHERE job_id=$1 FOR UPDATE`, l.ID, l.Generation).Scan(&valid)
-	if e != nil {
-		return e
-	}
-	if !valid {
-		return ErrStale
-	}
-	if epoch != l.Epoch {
-		return ErrStale
-	}
-	if dispatched {
-		reason := ""
-		if len(r.Reasons) > 0 {
-			reason = r.Reasons[0]
-			if len(reason) > 128 {
-				runes := []rune(reason)
-				reason = string(runes[:min(128, len(runes))])
-			}
-		}
-		_, e = tx.Exec(ctx, `UPDATE processor_attempts SET finished_at=clock_timestamp(),outcome=$3,reason=$4,inference_ms=$5 WHERE job_id=$1 AND lease_generation=$2`, l.ID, l.Generation, string(r.Outcome), reason, r.Telemetry.InferenceMS)
-		if e != nil {
-			return e
-		}
+	return s.cfg.PolicyMaxRetryWindow
+}
+
+func (s *Store) withinRetryWindow(l Lease) bool {
+	return l.CreatedAt.IsZero() || time.Since(l.CreatedAt) < s.retryWindow()
+}
+
+// retryStep reports whether a failed or deferred result schedules another
+// service attempt, whether that starts a new attempt budget, and whether a
+// policy step has used up its retry window.
+func (s *Store) retryStep(l Lease, r v1.Result, dispatched bool) (retry, reset, expired bool) {
+	if r.Outcome != v1.Failed && r.Outcome != v1.Deferred {
+		return false, false, false
 	}
 	isPolicyStep := l.Step < len(l.Plan.Steps) && l.Plan.Steps[l.Step].Entry.Mode == "apply" && slices.Contains(l.Plan.Steps[l.Step].EffectiveCapabilities(), v1.Policy)
-	maxWindow := s.cfg.PolicyMaxRetryWindow
-	if maxWindow <= 0 {
-		maxWindow = 2 * time.Hour
+	policyRetry := isPolicyStep && s.withinRetryWindow(l)
+	spent := l.StepAttempts+1 >= s.cfg.MaxAttempts
+	retry = dispatched && (!spent || policyRetry)
+	return retry, retry && spent, !retry && isPolicyStep && !policyRetry
+}
+
+// recordAttempt stores the service's own outcome for this lease's attempt.
+func recordAttempt(ctx context.Context, tx pgx.Tx, l Lease, r v1.Result) error {
+	reason := ""
+	if len(r.Reasons) > 0 {
+		reason = r.Reasons[0]
+		if len(reason) > 128 {
+			runes := []rune(reason)
+			reason = string(runes[:min(128, len(runes))])
+		}
 	}
-	withinWindow := l.CreatedAt.IsZero() || time.Since(l.CreatedAt) < maxWindow
-	policyRetry := isPolicyStep && withinWindow
-	if (r.Outcome == v1.Failed || r.Outcome == v1.Deferred) && (l.StepAttempts+1 < s.cfg.MaxAttempts || policyRetry) && dispatched {
+	_, e := tx.Exec(ctx, `UPDATE processor_attempts SET finished_at=clock_timestamp(),outcome=$3,reason=$4,inference_ms=$5 WHERE job_id=$1 AND lease_generation=$2`, l.ID, l.Generation, string(r.Outcome), reason, r.Telemetry.InferenceMS)
+	return e
+}
+
+// finishOnce is one transaction of Finish. With an error, a non-nil
+// finishCommit means that the commit itself failed and may have landed.
+func (s *Store) finishOnce(ctx context.Context, l Lease, j v1.Job, r v1.Result, dispatched bool, doubt *finishCommit) (*finishCommit, error) {
+	tx, e := s.begin(ctx)
+	if e != nil {
+		return nil, e
+	}
+	defer rollback(tx)
+	xid, landed, e := lockFinish(ctx, tx, l, doubt)
+	if e != nil {
+		return nil, e
+	}
+	if landed {
+		return doubt, nil
+	}
+	done := &finishCommit{xid: xid}
+	if dispatched {
+		if e = recordAttempt(ctx, tx, l, r); e != nil {
+			return nil, e
+		}
+	}
+	retry, reset, expired := s.retryStep(l, r, dispatched)
+	if retry {
 		delay := max(time.Second*time.Duration(1<<l.StepAttempts), time.Duration(r.RetryAfterSeconds)*time.Second)
-		reset := policyRetry && l.StepAttempts+1 >= s.cfg.MaxAttempts
 		if reset {
 			delay = max(30*time.Second, time.Duration(r.RetryAfterSeconds)*time.Second)
 		}
 		_, e = tx.Exec(ctx, `UPDATE processor_jobs SET state='deferred',outcome=$3,reason='retry_scheduled',lease_until=NULL,step_attempts=CASE WHEN $5 THEN 0 ELSE step_attempts END,available_at=clock_timestamp()+$4::interval WHERE job_id=$1 AND lease_generation=$2`, l.ID, l.Generation, string(r.Outcome), delay.String(), reset)
 		if e != nil {
-			return e
+			return nil, e
 		}
-		return tx.Commit(ctx)
+		return done, tx.Commit(ctx)
 	}
-	if isPolicyStep && (r.Outcome == v1.Failed || r.Outcome == v1.Deferred) && !withinWindow {
-		s.metrics.policyExhausted.WithLabelValues(l.Plan.Steps[l.Step].Entry.ID).Inc()
+	if expired {
+		done.policyExhausted = l.Plan.Steps[l.Step].Entry.ID
 		_, e = tx.Exec(ctx, `UPDATE processor_jobs SET state='failed',outcome=$3,reason='policy_retry_exhausted',lease_until=NULL,finished_at=clock_timestamp() WHERE job_id=$1 AND lease_generation=$2`, l.ID, l.Generation, string(r.Outcome))
 		if e != nil {
-			return e
+			return nil, e
 		}
 		_, e = tx.Exec(ctx, `UPDATE processor_reprocess_requests SET state='failed',state_reason='policy_retry_exhausted',updated_at=clock_timestamp() WHERE result_job_id=$1 AND state='queued'`, l.ID)
 		if e != nil {
-			return e
+			return nil, e
 		}
-		return tx.Commit(ctx)
+		return done, tx.Commit(ctx)
 	}
-	l.Results = append(l.Results, Receipt{r, j.Input.Candidates})
+	l.Results = append(slices.Clip(l.Results), Receipt{r, j.Input.Candidates})
 	raw, e := json.Marshal(sanitizeReceiptsForStorage(l.Results))
 	if e != nil {
-		return e
+		return nil, e
 	}
 	if len(raw) > 900000 {
-		return errors.New("pipeline_result_limit")
+		return nil, errors.New("pipeline_result_limit")
 	}
 	state, reason := "queued", ""
-	var pendingCSAM []protocol.InfoHash
 	if l.Step+1 == len(l.Plan.Steps) {
-		src, err := s.fresh(ctx, tx, l, true)
+		src, err := s.fresh(ctx, tx, l, finishLockTimeout)
 		if err != nil {
 			if errors.Is(err, ErrStale) || errors.Is(err, pgx.ErrNoRows) {
 				state, reason = "stale", "source_changed"
 			} else {
-				return err
+				return nil, err
 			}
 		} else {
-			if pendingCSAM, err = s.applyTx(ctx, tx, l, src); err != nil {
-				return err
+			if done.effects, err = s.applyTx(ctx, tx, l, src); err != nil {
+				return nil, err
 			}
 			state = "completed"
 		}
 	}
 	_, e = tx.Exec(ctx, `UPDATE processor_jobs SET results=$3,prepared_job=NULL,step=step+1,step_attempts=0,state=$4,reason=$5,outcome=CASE WHEN $4='queued' THEN '' ELSE $6 END,lease_until=NULL,available_at=clock_timestamp(),finished_at=CASE WHEN $4 IN('completed','stale') THEN clock_timestamp() END WHERE job_id=$1 AND lease_generation=$2`, l.ID, l.Generation, string(raw), state, reason, string(r.Outcome))
 	if e != nil {
-		return e
+		return nil, e
 	}
 	if state == "stale" && s.publication.RequiredProcessor != "" {
 		if _, e = tx.Exec(ctx, requeueStaleSQL, l.Hash); e != nil {
-			return e
+			return nil, e
 		}
 	}
 	if state == "completed" || state == "stale" {
 		_, e = tx.Exec(ctx, `UPDATE processor_reprocess_requests SET state='settled',state_reason=$2,updated_at=clock_timestamp()
  WHERE result_job_id=$1 AND state='queued'`, l.ID, state+":"+string(r.Outcome))
 		if e != nil {
-			return e
+			return nil, e
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return err
-	}
-	if len(pendingCSAM) > 0 && s.csam != nil {
-		s.csam.Observe(ctx, "processor_exclusion", pendingCSAM...)
-	}
-	return nil
+	return done, tx.Commit(ctx)
 }
 
 // abandon marks a leased job stale and, in the same statement, puts its
@@ -1434,11 +1448,7 @@ func (s *Store) failPreparation(ctx context.Context, l Lease) error {
 	if epoch != l.Epoch {
 		return ErrStale
 	}
-	maxWindow := s.cfg.PolicyMaxRetryWindow
-	if maxWindow <= 0 {
-		maxWindow = 2 * time.Hour
-	}
-	if (l.CreatedAt.IsZero() || time.Since(l.CreatedAt) < maxWindow) && l.Step < len(l.Plan.Steps) && l.Plan.Steps[l.Step].Entry.Mode == "apply" && slices.Contains(l.Plan.Steps[l.Step].EffectiveCapabilities(), v1.Policy) {
+	if s.withinRetryWindow(l) && l.Step < len(l.Plan.Steps) && l.Plan.Steps[l.Step].Entry.Mode == "apply" && slices.Contains(l.Plan.Steps[l.Step].EffectiveCapabilities(), v1.Policy) {
 		tag, e := tx.Exec(ctx, `UPDATE processor_jobs SET preparation_failures=CASE WHEN preparation_failures+1 >= $3 THEN 0 ELSE preparation_failures+1 END,
  state='deferred',outcome='failed',reason='preparation_failed',lease_until=NULL,finished_at=NULL,
  available_at=clock_timestamp()+interval '30 seconds'
@@ -1482,6 +1492,14 @@ func (s *Store) RunOne(ctx context.Context) (bool, error) {
 			e = errors.Join(e, recordErr)
 		}
 		return true, fmt.Errorf("prepare processor job: %w", e)
+	}
+	// An earlier lease could not apply this answer. Prepare has rechecked the
+	// authority, and Finish rechecks it again under its locks.
+	if l.pending != nil {
+		if validateResult(l.pending.Result, j) == nil {
+			return true, s.Finish(ctx, *l, j, l.pending.Result, false)
+		}
+		l.pending = nil // this release cannot use it; ask the service again
 	}
 	if matched, selErr := s.matchesStepSelector(*l); selErr == nil && !matched {
 		skipRes := v1.Result{

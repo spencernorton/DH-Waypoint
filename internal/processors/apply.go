@@ -125,17 +125,35 @@ func (s *Store) candidates(ctx context.Context, tx pgx.Tx, in v1.Input, l Lease)
 // facts or eligibility grants. A match can attach only an offered, still-present
 // catalogue identity independently confirmed against the source title/year.
 func (s *Store) apply(ctx context.Context, tx pgx.Tx, l Lease, src source) error {
-	pendingCSAM, err := s.applyTx(ctx, tx, l, src)
+	effects, err := s.applyTx(ctx, tx, l, src)
 	if err != nil {
 		return err
 	}
-	if len(pendingCSAM) > 0 && s.csam != nil {
-		s.csam.Observe(ctx, "processor_exclusion", pendingCSAM...)
-	}
+	s.observeApplication(ctx, effects)
 	return nil
 }
 
-func (s *Store) applyTx(ctx context.Context, tx pgx.Tx, l Lease, src source) ([]protocol.InfoHash, error) {
+// Keep external effects local to the attempt until the transaction commits.
+type applyEffects struct {
+	csam          []protocol.InfoHash
+	disagreements [][2]string
+}
+
+func (s *Store) observeApplication(ctx context.Context, effects *applyEffects) {
+	if effects == nil {
+		return
+	}
+	for _, pair := range effects.disagreements {
+		s.metrics.typeDisagreement.WithLabelValues(pair[0], pair[1]).Inc()
+	}
+	if len(effects.csam) > 0 && s.csam != nil {
+		bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishAttemptTimeout)
+		defer cancel()
+		s.csam.Observe(bounded, "processor_exclusion", effects.csam...)
+	}
+}
+
+func (s *Store) applyTx(ctx context.Context, tx pgx.Tx, l Lease, src source) (*applyEffects, error) {
 	var tc model.TorrentContent
 	if e := decodeRow(src.Contents[0], &tc); e != nil {
 		return nil, e
@@ -143,12 +161,13 @@ func (s *Store) applyTx(ctx context.Context, tx pgx.Tx, l Lease, src source) ([]
 	tc.Torrent = src.torrent(hex.EncodeToString(l.Hash))
 	tc.InfoHash = tc.Torrent.InfoHash
 	originalID := tc.ID
+	alreadyLinked := tc.ContentID.Valid
 	changed := false
 	canEnrich := true
 	stepOutcomes := map[int]string{}
 	finalExcluded := false
 	csamExcluded := false
-	var pendingCSAM []protocol.InfoHash
+	var effects applyEffects
 	for i, r := range l.Results {
 		if i < len(l.Plan.Steps) && l.Plan.Steps[i].Entry.Mode == "apply" && (r.Result.Outcome == v1.Failed || r.Result.Outcome == v1.Deferred) {
 			canEnrich = false
@@ -179,7 +198,7 @@ func (s *Store) applyTx(ctx context.Context, tx pgx.Tx, l Lease, src source) ([]
 					ids.V2 = &v2
 				}
 				if parsed, parseErr := protocol.NewInfoHash(l.Hash); parseErr == nil {
-					pendingCSAM = append(pendingCSAM, csamblocklist.ExpandIdentities(ids, parsed)...)
+					effects.csam = append(effects.csam, csamblocklist.ExpandIdentities(ids, parsed)...)
 				}
 			} else {
 				binding, _ := json.Marshal(r.Binding)
@@ -198,7 +217,7 @@ func (s *Store) applyTx(ctx context.Context, tx pgx.Tx, l Lease, src source) ([]
 		}
 		appliedAny := false
 		if p.ContentType != "" && tc.ContentType.Valid && string(tc.ContentType.ContentType) != p.ContentType {
-			s.metrics.typeDisagreement.WithLabelValues(string(tc.ContentType.ContentType), p.ContentType).Inc()
+			effects.disagreements = append(effects.disagreements, [2]string{string(tc.ContentType.ContentType), p.ContentType})
 		}
 		if p.ContentType != "" && !tc.ContentType.Valid && src.HintIsEmpty() {
 			// Type output cannot overwrite any core or operator type. The normal
@@ -380,6 +399,21 @@ func (s *Store) applyTx(ctx context.Context, tx pgx.Tx, l Lease, src source) ([]
 		}
 	}
 	if changed {
+		if alreadyLinked {
+			// The source snapshot contains the release, not its joined catalogue
+			// vector. Rebuilding from the release alone loses aliases and IDs.
+			var vector string
+			err := tx.QueryRow(ctx, `SELECT COALESCE(tsv::text,'') FROM content
+				WHERE type=$1 AND source=$2 AND id=$3 FOR SHARE`,
+				tc.ContentType, tc.ContentSource, tc.ContentID).Scan(&vector)
+			if err != nil {
+				return nil, err
+			}
+			tc.Content.Tsv, err = fts.ParseTsvector(vector)
+			if err != nil {
+				return nil, err
+			}
+		}
 		tc.UpdateTsv()
 		episodes, _ := json.Marshal(tc.Episodes)
 		var attrs any
@@ -424,7 +458,7 @@ func (s *Store) applyTx(ctx context.Context, tx pgx.Tx, l Lease, src source) ([]
 			return nil, e
 		}
 	}
-	return pendingCSAM, nil
+	return &effects, nil
 }
 
 // sanitizeReceiptsForStorage replaces canonical CSAM exclusion reason strings

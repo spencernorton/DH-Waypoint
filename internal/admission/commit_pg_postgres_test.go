@@ -346,6 +346,9 @@ func TestPGCommitterDirectAudioGUCAndRollbackPostgres(t *testing.T) {
 			meta.Identities.Canonical().Bytes()).Scan(&pack).Error)
 		require.Equal(t, `{"2": {}} ["EAC3"] 5.1`, pack)
 
+		// A repeat fetch has no evidence to replace a tracker verdict.
+		require.NoError(t, gdb.Exec("UPDATE torrent_contents SET seeders=71,leechers=0 WHERE info_hash=?", meta.Identities.Canonical().Bytes()).Error)
+
 		// A repeat fetch refreshes what later matches are decided on.
 		for _, seasons := range []string{"2", "3"} {
 			mapped.Content.VoteCount = model.NewNullUint(40)
@@ -353,6 +356,9 @@ func TestPGCommitterDirectAudioGUCAndRollbackPostgres(t *testing.T) {
 			result.JobID = strings.Repeat("a", 63) + seasons
 			commitTV()
 		}
+		var preserved bool
+		require.NoError(t, gdb.Raw("SELECT seeders=71 AND leechers=0 AND release_granularity='season' FROM torrent_contents WHERE info_hash=?", meta.Identities.Canonical().Bytes()).Row().Scan(&preserved))
+		require.True(t, preserved)
 		var votes int
 		var seasons string
 		require.NoError(t, gdb.Raw(`SELECT vote_count, value FROM content JOIN content_attributes

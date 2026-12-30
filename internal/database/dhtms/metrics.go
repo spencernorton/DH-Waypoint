@@ -7,6 +7,7 @@ import (
 
 // Metrics exposes operational telemetry for DH-TMS sync and read serving.
 type Metrics struct {
+	capture         captureTimes
 	readsTotal      *prometheus.CounterVec
 	syncTotal       *prometheus.CounterVec
 	outboxApplied   prometheus.Counter
@@ -17,6 +18,7 @@ type Metrics struct {
 // NewMetrics constructs Prometheus collectors for DH-TMS.
 func NewMetrics() *Metrics {
 	return &Metrics{
+		capture: newCaptureTimes(),
 		readsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "dh_waypoint_dhtms_reads_total",
 			Help: "Read requests routed to DH-TMS by surface and outcome (hit, fallback_lease, fallback_error, bypass).",
@@ -50,7 +52,7 @@ func (m *Metrics) Collectors() []prometheus.Collector {
 		m.syncTotal,
 		m.outboxApplied,
 		m.generationGauge,
-		m.eligibleDocs,
+		m.eligibleDocs, m.capture.latency, m.capture.missed,
 	}
 }
 

@@ -48,7 +48,7 @@ func (c *crawler) runAnnouncedPeers(ctx context.Context) {
 			if !protocol.IsPublicAddr(ap.Addr.Addr()) || ap.Addr.Port() == 0 {
 				continue
 			}
-			if !c.acceptDiscoveredHash(ap.InfoHash, time.Now()) {
+			if !c.acceptDiscovery(ap.InfoHash, ap.Addr, time.Now()) {
 				continue
 			}
 			nodeAddr := ap.From

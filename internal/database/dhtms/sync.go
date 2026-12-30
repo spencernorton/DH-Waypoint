@@ -814,7 +814,8 @@ func swarmItem(docID uint32, rec exportedTorrentRow) (item SwarmUpdateItem, ok b
 	return item, item.Seeders != nil || item.Leechers != nil || rec.seedersAuthoritative
 }
 
-// l0Item is rec as a live-overlay document.
+// l0Item is rec as a live-overlay document. Its paths travel once, in Files:
+// every dh-tmsd that takes live inserts reads FilePaths only when Files is empty.
 func l0Item(rec exportedTorrentRow) L0UpsertItem {
 	return L0UpsertItem{
 		InfoHashV1:           rec.doc.InfoHashV1,
@@ -833,7 +834,6 @@ func l0Item(rec exportedTorrentRow) L0UpsertItem {
 		PublishedEpoch:       rec.doc.PublishedEpoch,
 		CreatedEpoch:         rec.doc.CreatedEpoch,
 		FilesCount:           uint32(len(rec.doc.Files)),
-		FilePaths:            rec.filePaths,
 		Files:                rec.doc.Files,
 		EpisodesJson:         rec.doc.EpisodesJson,
 		ReleaseGroup:         rec.doc.ReleaseGroup,
@@ -987,7 +987,6 @@ type exportedTorrentRow struct {
 	contentTypeStr       string
 	contentSource        string
 	contentID            string
-	filePaths            []string
 	seeders              int32
 	leechers             int32
 	seedersAuthoritative bool
@@ -1058,14 +1057,12 @@ func scanExportedRow(rows pgx.Rows, entityMap map[catalogDigest]uint32) (exporte
 		yr = uint16(releaseYear)
 	}
 
-	filePaths := make([]string, 0, len(rawFilePaths))
 	files := make([]BuildFileInput, 0, len(rawFilePaths))
 	for i, fpPtr := range rawFilePaths {
 		var fp string
 		if fpPtr != nil {
 			fp = *fpPtr
 		}
-		filePaths = append(filePaths, fp)
 		var fsz uint64
 		if i < len(rawFileSizes) && rawFileSizes[i] != nil && *rawFileSizes[i] > 0 {
 			fsz = uint64(*rawFileSizes[i])
@@ -1152,7 +1149,6 @@ func scanExportedRow(rows pgx.Rows, entityMap map[catalogDigest]uint32) (exporte
 		contentTypeStr:       contentType,
 		contentSource:        contentSource,
 		contentID:            contentID,
-		filePaths:            filePaths,
 		seeders:              seeders,
 		leechers:             leechers,
 		seedersAuthoritative: seedersAuth,
@@ -1302,12 +1298,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		nextLSN = s.lastLSN + 1
 	}
 
-	markRebuild := func() {
-		if !s.pendingRebuild {
-			s.pendingRebuild = true
-			s.firstNewHashAt = time.Now()
-		}
-	}
+	markRebuild := s.markRebuildLocked
 	if s.cfg.CompactWALBytes > 0 && health.L0WALBytes >= uint64(s.cfg.CompactWALBytes) {
 		markRebuild()
 	}
@@ -1395,6 +1386,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		s.audioCatchupThrough = -1
 		s.client.awaitPolicyBuild.Store(false)
 	}
+	s.metrics.captureLease(s.lastGenerationID, time.Now())
 	s.metrics.RecordSync("lease", "ok")
 	return nil
 }
@@ -1733,14 +1725,9 @@ func (s *Syncer) applyOutboxBatchLocked(
 		newRecords []exportedTorrentRow
 		swarmItems []SwarmUpdateItem
 		seenDocID  = make(map[uint32]struct{}, len(lookups))
-		seenNew    = make(map[string]struct{})
+		seenNew    = make(map[string]bool) // true once the daemon assigned a doc ID
 	)
-	markRebuild := func() {
-		if !s.pendingRebuild {
-			s.pendingRebuild = true
-			s.firstNewHashAt = time.Now()
-		}
-	}
+	markRebuild := s.markRebuildLocked
 	catalogUpsertUnsupported := false
 	nowUnix := uint32(time.Now().Unix())
 
@@ -1787,7 +1774,7 @@ func (s *Syncer) applyOutboxBatchLocked(
 			if _, dup := seenNew[canonicalKey]; dup {
 				continue
 			}
-			seenNew[canonicalKey] = struct{}{}
+			seenNew[canonicalKey] = false
 			newL0Items = append(newL0Items, l0Item(rec))
 			newRecords = append(newRecords, rec)
 			continue
@@ -1815,32 +1802,23 @@ func (s *Syncer) applyOutboxBatchLocked(
 
 	// 1. Insert brand-new torrents into live L0 first so we obtain their assigned dynamic doc_ids
 	// before applying policy grants/revocations and swarm counts in the same cycle.
-	if len(newL0Items) > 0 {
-		newResp, err := s.client.L0Upsert(ctx, L0UpsertRequest{
-			Docs: newL0Items,
-			Sync: true,
-		})
-		if err != nil {
-			// If dynamic L0 capacity is exhausted, schedule compaction rebuild cleanly.
-			if strings.Contains(err.Error(), "capacity exhausted") {
-				markRebuild()
-			} else {
-				return fmt.Errorf("dhtms sync: apply new l0 insert (%d docs): %w", len(newL0Items), err)
-			}
+	// A failure here must not hold back the revocations below, nor the policy and
+	// counts of inserts already confirmed: the retry finds those indexed. It is
+	// returned at the end, so the outbox rows stay queued and the lease unrenewed.
+	insertErr := s.upsertL0Locked(ctx, newL0Items, func(i int, docID uint32) {
+		seenNew[hex.EncodeToString(newRecords[i].infoHash)] = true
+		policy = append(policy, policyOps(docID, newRecords[i], true)...)
+		if item, known := swarmItem(docID, newRecords[i]); known {
+			swarmItems = append(swarmItems, item)
+		}
+	})
+	if insertErr != nil {
+		if strings.Contains(insertErr.Error(), "capacity exhausted") {
+			// Dynamic L0 capacity is exhausted: the rebuild takes the rest.
+			markRebuild()
+			insertErr = nil
 		} else {
-			if (s.cfg.CompactDocs > 0 && newResp.L0Count >= s.cfg.CompactDocs) ||
-				(s.cfg.CompactWALBytes > 0 && newResp.L0WALBytes >= uint64(s.cfg.CompactWALBytes)) {
-				markRebuild()
-			}
-			for i, assignedID := range newResp.DocIDs {
-				if i >= len(newRecords) {
-					break
-				}
-				policy = append(policy, policyOps(assignedID, newRecords[i], true)...)
-				if item, known := swarmItem(assignedID, newRecords[i]); known {
-					swarmItems = append(swarmItems, item)
-				}
-			}
+			insertErr = fmt.Errorf("dhtms sync: apply new l0 insert: %w", insertErr)
 		}
 	}
 
@@ -1854,7 +1832,17 @@ func (s *Syncer) applyOutboxBatchLocked(
 			RebuildSnapshot:      true,
 		})
 		if err != nil {
-			return fmt.Errorf("dhtms sync: apply policy batch (%d ops): %w", len(policy), err)
+			return errors.Join(insertErr, fmt.Errorf("dhtms sync: apply policy batch (%d ops): %w", len(policy), err))
+		}
+		if s.metrics != nil {
+			for _, key := range lookups {
+				_, indexed := docs[key]
+				if !(indexed && (changes[key].policy || changes[key].deleted)) && !seenNew[key] {
+					continue
+				}
+				rec, exists := present[key]
+				s.metrics.capturePolicy(key, s.lastGenerationID, exists && rec.baseOK && !rec.isPrivate && s.shouldIndexNewRecord(rec, nowUnix))
+			}
 		}
 		appliedLSN := pgLSN
 		if pbResp != nil && pbResp.PGLSN > appliedLSN {
@@ -1864,29 +1852,20 @@ func (s *Syncer) applyOutboxBatchLocked(
 			s.lastDurablePolicyLSN = appliedLSN
 		}
 	}
-	if len(l0Items) > 0 {
-		l0Resp, err := s.client.L0Upsert(ctx, L0UpsertRequest{
-			Docs: l0Items,
-			Sync: true,
-		})
-		if err != nil {
-			return fmt.Errorf("dhtms sync: apply l0 upsert (%d docs): %w", len(l0Items), err)
-		}
-		if (s.cfg.CompactDocs > 0 && l0Resp.L0Count >= s.cfg.CompactDocs) ||
-			(s.cfg.CompactWALBytes > 0 && l0Resp.L0WALBytes >= uint64(s.cfg.CompactWALBytes)) {
-			markRebuild()
-		}
+	editErr := s.upsertL0Locked(ctx, l0Items, nil)
+	if editErr != nil {
+		editErr = fmt.Errorf("dhtms sync: apply l0 upsert: %w", editErr)
 	}
 	if len(swarmItems) > 0 {
 		if _, err := s.client.SwarmUpdate(ctx, SwarmUpdateRequest{
 			Updates: swarmItems,
 			Sync:    false,
 		}); err != nil {
-			return fmt.Errorf("dhtms sync: apply swarm update (%d items): %w", len(swarmItems), err)
+			return errors.Join(insertErr, editErr, fmt.Errorf("dhtms sync: apply swarm update (%d items): %w", len(swarmItems), err))
 		}
 	}
 
-	return nil
+	return errors.Join(insertErr, editErr)
 }
 
 // SyncWorkerParams injects dependencies for the background dhtms_sync fx worker.

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo"
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo/metainforequester"
@@ -115,4 +116,22 @@ func TestDoRequestMetaInfo_BoundedParallelCancelsStalledPeer(t *testing.T) {
 	require.Equal(t, "Fast.Peer.Release.2026.1080p.mkv", res.Info.Name)
 	require.Less(t, elapsed, time.Second, "parallel metadata fetch must not block behind stalled first peer")
 	require.Eventually(t, req.cancelled.Load, time.Second, 10*time.Millisecond, "winning fast peer must cancel in-flight slow peer")
+}
+
+func TestFailedDirectAnnouncementObservation(t *testing.T) {
+	d := newDiscoveryController(newDiscoveryYieldMetric())
+	start := time.Now()
+	hash := protocol.ID{3}
+	first := netip.MustParseAddrPort("192.0.2.1:1234")
+	next := netip.MustParseAddrPort("192.0.2.2:1234")
+	d.directOutcome(hash, first, start)
+	d.observeDuplicateAnnounce(hash, first, start)
+	d.observeDuplicateAnnounce(hash, next, start)
+	d.observeDuplicateAnnounce(hash, next, start.Add(5*time.Minute))
+	d.observeDuplicateAnnounce(protocol.ID{4}, next, start)
+	d.directOutcome(hash, netip.AddrPort{}, start)
+	d.observeDuplicateAnnounce(hash, next, start)
+	for _, outcome := range []string{"same_endpoint", "different_endpoint"} {
+		require.Equal(t, 1.0, testutil.ToFloat64(d.yieldVec.WithLabelValues("duplicate_after_direct_failure", outcome)))
+	}
 }
