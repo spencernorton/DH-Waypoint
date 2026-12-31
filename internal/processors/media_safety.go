@@ -1,8 +1,13 @@
 package processors
 
 import (
+	"regexp"
+	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
+
+	"github.com/spencernorton/DH-Waypoint/internal/model"
 )
 
 const (
@@ -84,6 +89,26 @@ var (
 		"srt": {}, "ass": {}, "ssa": {}, "vtt": {}, "sub": {}, "idx": {},
 		"nfo": {}, "txt": {}, "sfv": {}, "md": {}, "jpg": {}, "jpeg": {},
 		"png": {}, "webp": {},
+	}
+	// Passive extras accepted only beside movie or TV video: a separate AC-3
+	// track, PGS and SAMI subtitles, and ReScene records.
+	videoExtraExts = map[string]struct{}{
+		"ac3": {}, "sup": {}, "smi": {}, "srr": {},
+	}
+	// DVD-Video navigation files have fixed names; nothing else ending in .ifo
+	// or .bup qualifies.
+	dvdNavigationRe = regexp.MustCompile(`^(?:video_ts|vts_(?:0[1-9]|[1-9][0-9])_0)\.(?:ifo|bup)$`)
+	// The records archive.org writes at the top level of every item.
+	archiveOrgRecordRe = regexp.MustCompile(`^([a-z0-9][a-z0-9._-]{0,99})_(?:files\.xml|meta\.xml|reviews\.xml|meta\.sqlite)$`)
+	archiveVolumeRe    = regexp.MustCompile(`^[rz][0-9]{2,3}$`)
+	// Active or container types the shared deny list leaves out because the
+	// strict families refuse them as unknown. They matter here only as a hidden
+	// inner extension of an extra.
+	hiddenActiveExts = map[string]struct{}{
+		"website": {}, "webloc": {}, "desktop": {}, "command": {}, "psm1": {},
+		"py": {}, "php": {}, "htm": {}, "html": {}, "xhtml": {}, "svg": {},
+		"swf": {}, "deb": {}, "rpm": {}, "msp": {}, "tar": {}, "tgz": {},
+		"cab": {}, "cbr": {}, "cbz": {}, "torrent": {},
 	}
 )
 
@@ -179,4 +204,74 @@ func IsDangerousMediaExt(ext string) bool {
 func IsAllowedMediaSidecarExt(ext string) bool {
 	_, ok := allowedMediaSidecarExts[ext]
 	return ok
+}
+
+// IsVideoExtraFile reports whether path names a passive extra that may sit
+// beside movie or TV video: .ac3, .sup, .smi, .srr, DVD-Video navigation files
+// and archive.org item records. It judges the name alone. Callers must also
+// establish that the release is movie or TV video and is mostly video by size.
+func IsVideoExtraFile(path string) bool {
+	base, ext, safe := ValidateMediaPath(path)
+	if !safe || !utf8.ValidString(path) || strings.Contains(path, "\\") ||
+		strings.ContainsFunc(path, func(r rune) bool { return !unicode.IsPrint(r) }) {
+		return false
+	}
+	parts := strings.Split(path, "/")
+	// ValidateMediaPath trims the base name. An extra must not need that.
+	if strings.ToLower(parts[len(parts)-1]) != base || model.HasPaddingMarker("", parts) {
+		return false
+	}
+	for _, dir := range parts[:len(parts)-1] {
+		if dot := strings.LastIndexByte(strings.TrimRight(dir, ". "), '.'); dot >= 0 && isActiveExt(innerExt(dir[dot+1:])) {
+			return false
+		}
+	}
+	var stem string
+	if m := archiveOrgRecordRe.FindStringSubmatch(base); m != nil {
+		if len(parts) != 1 {
+			return false
+		}
+		stem = m[1]
+	} else if dvdNavigationRe.MatchString(base) {
+		return true
+	} else if _, ok := videoExtraExts[ext]; ok {
+		stem = strings.TrimSuffix(base, "."+ext)
+	} else {
+		return false
+	}
+	return innerExt(stem) != "" && !hidesExtension(stem)
+}
+
+func innerExt(segment string) string {
+	return strings.ToLower(strings.TrimFunc(segment, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}))
+}
+
+// isActiveExt reports a program, script, link or archive extension.
+func isActiveExt(ext string) bool {
+	_, hidden := hiddenActiveExts[ext]
+	return hidden || IsDangerousMediaExt(ext) || IsHardDropperExt(ext) || IsHostCarrierExt(ext) || archiveVolumeRe.MatchString(ext)
+}
+
+// hidesExtension reports a second extension inside the name of an extra. An
+// active type is refused at every position, and right before the real
+// extension also with a suffix such as "exe-1". A passive file type is refused
+// only as the whole last segment, so a codec tag such as "AAC-GROUP" passes.
+func hidesExtension(stem string) bool {
+	segments := strings.Split(stem, ".")[1:]
+	if slices.ContainsFunc(segments, func(s string) bool { return isActiveExt(innerExt(s)) }) {
+		return true
+	}
+	if len(segments) == 0 {
+		return false
+	}
+	last := innerExt(segments[len(segments)-1])
+	if end := strings.IndexFunc(last, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }); end > 0 && isActiveExt(last[:end]) {
+		return true
+	}
+	_, extra := videoExtraExts[last]
+	return extra || last == "ifo" || last == "bup" || last == "xml" || last == "sqlite" ||
+		IsVideoMediaExt(last) || IsAudioMediaExt(last) || IsBookPayloadExt(last) ||
+		IsGamePCPayloadExt(last) || IsAllowedMediaSidecarExt(last)
 }

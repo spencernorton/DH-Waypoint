@@ -55,9 +55,10 @@ type familyTracker struct {
 	forbidDangerous    bool
 	isPrimary          func(string) bool
 	isSidecar          func(string) bool
+	isExtra            func(path string) bool // passive extras judged by full path; nil for families without any
 }
 
-func (ft *familyTracker) checkEntry(ext, rawExt string, hasDistinctRaw bool, size int64, countBytes, requirePrimary bool) {
+func (ft *familyTracker) checkEntry(path, rawPath, ext, rawExt string, hasDistinctRaw bool, size int64, countBytes, requirePrimary bool) {
 	if !ft.enabled || !ft.ok {
 		return
 	}
@@ -82,7 +83,10 @@ func (ft *familyTracker) checkEntry(ext, rawExt string, hasDistinctRaw bool, siz
 
 	bestPrimary := ft.isPrimary(ext)
 	bestSidecar := ft.isSidecar(ext)
-	if !bestPrimary && !bestSidecar {
+	// Extras never stand in for the media file itself.
+	allowsExtra := ft.isExtra != nil && !requirePrimary
+	bestExtra := allowsExtra && !bestPrimary && !bestSidecar && ft.isExtra(path)
+	if !bestPrimary && !bestSidecar && !bestExtra {
 		ft.ok = false
 		ft.sawUnsupportedSide = true
 		return
@@ -95,7 +99,10 @@ func (ft *familyTracker) checkEntry(ext, rawExt string, hasDistinctRaw bool, siz
 	if hasDistinctRaw {
 		rawPrimary := ft.isPrimary(rawExt)
 		rawSidecar := ft.isSidecar(rawExt)
-		if !rawPrimary && !rawSidecar {
+		rawExtra := allowsExtra && !rawPrimary && !rawSidecar && ft.isExtra(rawPath)
+		// Both names of an extra must describe the same kind of file.
+		if (!rawPrimary && !rawSidecar && !rawExtra) ||
+			((bestExtra || rawExtra) && (bestExtra != rawExtra || ext != rawExt)) {
 			ft.ok = false
 			ft.sawUnsupportedSide = true
 			return
@@ -222,6 +229,7 @@ func EvaluateStage0WithCuration(
 		forbidDangerous: true,
 		isPrimary:       processors.IsVideoMediaExt,
 		isSidecar:       processors.IsAllowedMediaSidecarExt,
+		isExtra:         processors.IsVideoExtraFile,
 	}
 	audioFam := &familyTracker{
 		name:            processors.FamilyAudio,
@@ -315,7 +323,7 @@ func EvaluateStage0WithCuration(
 		return processors.IsVideoMediaExt(ext) && !(ext == "ts" && size < minTSVideoBytes)
 	}
 
-	recordNonPaddingEntry := func(ext, rawExt string, hasDistinctRaw bool, size int64, countBytes, requirePrimary bool) {
+	recordNonPaddingEntry := func(path, rawPath, ext, rawExt string, hasDistinctRaw bool, size int64, countBytes, requirePrimary bool) {
 		hasDropper := processors.IsHardDropperExt(ext) || (hasDistinctRaw && processors.IsHardDropperExt(rawExt))
 		hasCarrier := processors.IsHostCarrierExt(ext) || (hasDistinctRaw && processors.IsHostCarrierExt(rawExt))
 		hasVideo := isCountedVideo(ext, size) || (hasDistinctRaw && isCountedVideo(rawExt, size))
@@ -355,7 +363,7 @@ func EvaluateStage0WithCuration(
 			}
 		}
 		for _, fam := range allFamilies {
-			fam.checkEntry(ext, rawExt, hasDistinctRaw, size, countBytes, requirePrimary)
+			fam.checkEntry(path, rawPath, ext, rawExt, hasDistinctRaw, size, countBytes, requirePrimary)
 		}
 	}
 
@@ -420,7 +428,7 @@ func EvaluateStage0WithCuration(
 			}
 		}
 		hashFileEntry("single", 0, bestName, rawAlias, info.Length, info.Attr, false)
-		recordNonPaddingEntry(ext, rawExt, hasDistinctRaw, info.Length, true, true)
+		recordNonPaddingEntry(bestName, rawAlias, ext, rawExt, hasDistinctRaw, info.Length, true, true)
 	} else {
 		realFilePaths = make([]string, 0, len(files))
 		var v1Offset int64
@@ -484,7 +492,7 @@ func EvaluateStage0WithCuration(
 				return failResult(negcache.ReasonUnsafePayload, "file_size_overflow", "")
 			}
 			totalSize += f.Length
-			recordNonPaddingEntry(ext, rawExt, hasDistinctRaw, f.Length, true, false)
+			recordNonPaddingEntry(p, rawJoined, ext, rawExt, hasDistinctRaw, f.Length, true, false)
 			if p != "" {
 				realFilePaths = append(realFilePaths, p)
 			}
@@ -545,7 +553,7 @@ func EvaluateStage0WithCuration(
 					paddingBytes += vf.Length
 					hashFileEntry("v1", v1Idx, vp, vRawJoined, vf.Length, vAttr, true)
 				} else {
-					recordNonPaddingEntry(vExt, vRawExt, vHasDistinctRaw, vf.Length, false, isSingleHybridV1)
+					recordNonPaddingEntry(vp, vRawJoined, vExt, vRawExt, vHasDistinctRaw, vf.Length, false, isSingleHybridV1)
 					hashFileEntry("v1", v1Idx, vp, vRawJoined, vf.Length, vAttr, false)
 				}
 				if vf.Length > 0 {

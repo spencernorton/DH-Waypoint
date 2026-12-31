@@ -93,6 +93,7 @@ func publicationPayloadReasonForFamily(src source, kind, family string) string {
 	switch kind {
 	case "movie", "tv_show", "xxx", "music", "audiobook":
 		mediaBytes := int64(0)
+		videoExtras := (kind == "movie" || kind == "tv_show") && src.FilesStatus == "multi"
 		for index, p := range paths {
 			base, ext, safe := ValidateMediaPath(p)
 			if !safe {
@@ -103,7 +104,7 @@ func publicationPayloadReasonForFamily(src source, kind, family string) string {
 			}
 			if format, _ := mediaProbeFormat(base, kind); format != "" {
 				mediaBytes += fileSize(index)
-			} else if !IsAllowedMediaSidecarExt(ext) {
+			} else if !IsAllowedMediaSidecarExt(ext) && !(videoExtras && IsVideoExtraFile(p)) {
 				return "unsupported_media_sidecar"
 			}
 		}
