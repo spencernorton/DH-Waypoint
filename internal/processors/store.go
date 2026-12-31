@@ -109,8 +109,7 @@ type Store struct {
 	// the scan loop that a worker found the queue empty.
 	wake, hungry chan struct{}
 	requests     *coalescer
-	slots        chan struct{} // see reserve
-	slotsOnce    sync.Once
+	slots        func() chan struct{} // see reserve
 }
 
 func NewStore(c Config, p lazy.Lazy[*pgxpool.Pool], policy string) (*Store, error) {
@@ -124,7 +123,15 @@ func NewStore(c Config, p lazy.Lazy[*pgxpool.Pool], policy string) (*Store, erro
 		metrics.strictFallback.WithLabelValues(endpoint).Inc()
 	}
 	return &Store{dispatch: dispatchOrder{gate: make(chan struct{}, 1)}, plugins: pluginState{gate: make(chan struct{}, 1)}, pool: p, cfg: c, policy: policy, transport: transport, metrics: metrics, payloadDrainBackoff: defaultPayloadDrainBackoff, scanHold: scanHoldBound,
-		wake: make(chan struct{}, c.Concurrency), hungry: make(chan struct{}, 1), requests: newCoalescer()}, nil
+		wake: make(chan struct{}, c.Concurrency), hungry: make(chan struct{}, 1), requests: newCoalescer(),
+		slots: sync.OnceValue(func() chan struct{} {
+			n := c.Concurrency
+			if pool, err := p.Get(); err == nil {
+				n = min(n, max(1, int(pool.Config().MaxConns)/2))
+			}
+			return make(chan struct{}, n)
+		}),
+	}, nil
 }
 
 // SetLogger attaches a logger for background work (plugin directory

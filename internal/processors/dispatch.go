@@ -116,16 +116,10 @@ func (s *Store) loadMappedJobs(ctx context.Context) error {
 // share with the rest of the process. The answers of a batch arrive together,
 // and applying them all at once must not leave searches without a connection.
 func (s *Store) reserve(ctx context.Context) (func(), error) {
-	s.slotsOnce.Do(func() {
-		n := s.cfg.Concurrency
-		if p, err := s.pool.Get(); err == nil {
-			n = min(n, max(2, int(p.Config().MaxConns)/2))
-		}
-		s.slots = make(chan struct{}, n)
-	})
+	slots := s.slots()
 	select {
-	case s.slots <- struct{}{}:
-		return func() { <-s.slots }, nil
+	case slots <- struct{}{}:
+		return func() { <-slots }, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
