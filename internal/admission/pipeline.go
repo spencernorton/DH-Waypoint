@@ -293,15 +293,17 @@ func (p *Pipeline) emitRefusal(v metainfo.ValidatedInfo, rec TelemetryRecord) {
 
 // sampleRefusal offers one final refusal to the opt-in refusal sampler only.
 func (p *Pipeline) sampleRefusal(v metainfo.ValidatedInfo, rec TelemetryRecord) {
-	p.refusals.Offer(v, rec, func() bool { return p.mayRetainRefusal(v) })
+	p.refusals.Offer(v, rec, func() bool { return p.mayRetainRefusal(v, rec.Stage) })
 }
 
 // mayRetainRefusal repeats the privacy checks right before a refusal is kept
 // with its file list. The local blocklists may have changed while the torrent
 // waited for the processor, and a stage 0 name refusal can stand for a hash
 // the operator excluded.
-func (p *Pipeline) mayRetainRefusal(v metainfo.ValidatedInfo) bool {
-	if EvaluateStage0(v, p.csam, p.banning, nil, p.cfg.AllowedMediaFamilies).PrivacyExcluded {
+func (p *Pipeline) mayRetainRefusal(v metainfo.ValidatedInfo, stage string) bool {
+	// Stage 0 offers the record synchronously just after the identical
+	// privacy gate. Only later stages have waited on external work.
+	if stage != "stage0" && EvaluateStage0(v, p.csam, p.banning, nil, p.cfg.AllowedMediaFamilies).PrivacyExcluded {
 		return false
 	}
 	return !slices.ContainsFunc(csamblocklist.ExpandIdentities(v.Identities, v.Identities.Canonical()), p.namePolicy.ExcludesHash)

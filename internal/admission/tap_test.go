@@ -495,3 +495,46 @@ func TestRefusalSamplerConcurrentOffersAndClose(t *testing.T) {
 	require.Zero(t, s.queuedBytes.Load())
 	require.Equal(t, float64(len(readSamples(t, dir))), testutil.ToFloat64(m.tapWritten))
 }
+
+func TestRefusalSamplerDoesNotAppendToSharedFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, refusalFileName(utcDay(time.Now())))
+	require.NoError(t, os.WriteFile(path, []byte("prior\n"), 0o600))
+	require.NoError(t, os.Chmod(path, 0o640))
+	m := NewMetrics()
+	s := newRefusalSampler(dir, 0, m, nil)
+	offer(s, 12, "shared")
+	s.Close()
+	require.Equal(t, 1.0, testutil.ToFloat64(m.tapDropped))
+	b, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "prior\n", string(b))
+}
+
+func TestRefusalTornLineCountsAgainstCap(t *testing.T) {
+	dir := t.TempDir()
+	day := utcDay(time.Now())
+	path := filepath.Join(dir, refusalFileName(day))
+	require.NoError(t, os.WriteFile(path, []byte("x"), 0o600))
+	r := refusalSample{Record: refusalSampleKind, SamplingStratum: stratumReasonQuota}
+	b, err := json.Marshal(r)
+	require.NoError(t, err)
+	s := &refusalSampler{dir: dir, maxBytes: int64(len(b) + 2), bytes: 1}
+	require.NoError(t, s.openRoot())
+	defer s.root.Close()
+	defer s.closeFile()
+	require.ErrorIs(t, s.write(r, day), errSinkFull)
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "x\n", string(data))
+}
+
+func TestRefusalFullQueueSkipsRescan(t *testing.T) {
+	s := &refusalSampler{metrics: NewMetrics(), ch: make(chan queuedRefusal, 2)}
+	s.ch <- queuedRefusal{}
+	s.ch <- queuedRefusal{}
+	called := false
+	s.Offer(metainfo.ValidatedInfo{}, TelemetryRecord{}, func() bool { called = true; return true })
+	require.False(t, called)
+	require.Zero(t, s.queuedBytes.Load())
+}

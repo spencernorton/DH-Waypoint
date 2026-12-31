@@ -149,9 +149,6 @@ func (s *refusalSampler) Offer(v metainfo.ValidatedInfo, rec TelemetryRecord, ma
 		s.metrics.ObserveTapDropped()
 		return
 	}
-	if !mayRetain() {
-		return
-	}
 	if len(v.Files) == 0 { // as in stage 0
 		v.Files = v.Info.Files
 	}
@@ -163,14 +160,22 @@ func (s *refusalSampler) Offer(v metainfo.ValidatedInfo, rec TelemetryRecord, ma
 		maxRecords, maxCost = maxRecords/2, maxCost/2
 		stratum = stratumReasonQuota
 	}
+	if len(s.ch) >= maxRecords || s.queuedBytes.Load() >= maxCost {
+		s.metrics.ObserveTapDropped()
+		return
+	}
 	cost := refusalCost(v, maxCost)
-	if len(s.ch) >= maxRecords || cost > maxCost {
+	if cost > maxCost {
 		s.metrics.ObserveTapDropped()
 		return
 	}
 	if s.queuedBytes.Add(cost) > maxCost {
 		s.queuedBytes.Add(-cost)
 		s.metrics.ObserveTapDropped()
+		return
+	}
+	if !mayRetain() {
+		s.queuedBytes.Add(-cost)
 		return
 	}
 	if rec.ObservedAt == "" {
@@ -399,6 +404,10 @@ func (s *refusalSampler) write(sample refusalSample, day int64) error {
 			return err
 		}
 	}
+	// Reopening may have added one byte to finish a torn record.
+	if int64(buf.Len()) > limit-s.bytes {
+		return errSinkFull
+	}
 	n, err := s.file.Write(buf.Bytes())
 	s.bytes += int64(n)
 	if err != nil {
@@ -451,7 +460,8 @@ func (s *refusalSampler) openPlain(name string, flag int) (*os.File, fs.FileInfo
 		named, err = s.root.Lstat(name)
 		if err == nil {
 			stat, ok := info.Sys().(*syscall.Stat_t)
-			if !info.Mode().IsRegular() || !ok || stat.Nlink != 1 || !os.SameFile(info, named) {
+			if !info.Mode().IsRegular() || !ok || stat.Nlink != 1 || !os.SameFile(info, named) ||
+				(flag&os.O_APPEND != 0 && (info.Mode().Perm()&0o077 != 0 || int(stat.Uid) != os.Geteuid())) {
 				err = errUnsafeSink
 			}
 		}
@@ -471,7 +481,8 @@ func (s *refusalSampler) openRoot() error {
 	if err != nil {
 		return err
 	}
-	if !named.IsDir() {
+	// Do not write samples where another user can replace the sink.
+	if !named.IsDir() || named.Mode().Perm()&0o022 != 0 {
 		return errUnsafeSink
 	}
 	root, err := os.OpenRoot(s.dir)
