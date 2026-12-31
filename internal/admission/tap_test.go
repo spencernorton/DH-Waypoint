@@ -120,6 +120,8 @@ func TestRefusalSamplingThroughThePipeline(t *testing.T) {
 	require.NoError(t, err)
 	proc := &stubProcessor{fn: func(j v1.Job) (v1.Result, error) {
 		res := englishMovieResult(0)
+		res.Trace = json.RawMessage(`{"plugins":{"admission":{"admitted":true,"outcome":"admitted"},"incomplete_input":false,"policy2_hold":false}}`)
+
 		switch {
 		case strings.Contains(j.Input.Name, "Late.Block"):
 			// The list changes while the processor answers.
@@ -127,11 +129,14 @@ func TestRefusalSamplingThroughThePipeline(t *testing.T) {
 			csam.blocked[lateBlocked.Identities.Canonical()] = true
 			csam.mu.Unlock()
 			res.Proposal.Language.Audio = []string{"fr"}
+		case strings.Contains(j.Input.Name, "Opaque"):
+			res = v1.Result{Outcome: v1.Excluded, Proposal: &v1.Proposal{Exclusion: &v1.Exclusion{Reason: "junk_or_malware"}}, Trace: json.RawMessage(`{"plugins":{"admission":{"admitted":false,"outcome":"excluded"},"incomplete_input":false,"policy2_hold":false}}`)}
 		case strings.Contains(j.Input.Name, "Sensitive"):
 			res = v1.Result{Outcome: v1.Excluded, Proposal: &v1.Proposal{Exclusion: &v1.Exclusion{Reason: "suspected_csam"}}}
 		case strings.Contains(j.Input.Name, "Foreign"):
 			res.Proposal.Language.Audio = []string{"fr"}
 		}
+		res.Binding = j.Binding
 		return res, nil
 	}}
 	committer := &stubCommitter{failErr: &ReleaseAudioRejectedError{Verdict: "foreign"}}
@@ -153,6 +158,7 @@ func TestRefusalSamplingThroughThePipeline(t *testing.T) {
 	for _, v := range []metainfo.ValidatedInfo{early, private, blocked, ownerExcluded, lateBlocked, sensitive, foreign, unmapped, retried, audio} {
 		batch = append(batch, IngestItem{Validated: v})
 	}
+	batch = append(batch, IngestItem{Validated: makeValidatedTorrent(9012, "Invented.Opaque.2020.mkv", false, nil, 1_000_000)})
 	outs := pipe.ProcessBatchImmediate(ctx, batch)
 	require.Equal(t, "unmapped_retry_queued", outs[8].Detail)
 	require.Equal(t, "release_audio_rejected", outs[9].Detail)
@@ -208,11 +214,13 @@ func TestRefusalSamplingLeavesOutTitlesTheOperatorBlocked(t *testing.T) {
 	_, err := store.SetInMemory(policy)
 	require.NoError(t, err)
 	refuse := func(id, language string) StageOutcome {
+		res := englishMovieResult(0)
+		res.Trace = json.RawMessage(`{"plugins":{"admission":{"admitted":true,"outcome":"admitted"},"incomplete_input":false,"policy2_hold":false}}`)
 		pipe := NewPipeline(PipelineParams{
 			Config:              Config{Mode: ModeMappedOnly, TelemetrySinkDir: dir, TelemetrySampleRefusals: true},
 			RequireEnglishAudio: true,
 			Curation:            store,
-			Processor:           curationStubProcCaller{res: englishMovieResult(0)},
+			Processor:           &stubProcessor{fn: func(j v1.Job) (v1.Result, error) { res.Binding = j.Binding; return res, nil }},
 			Mapper: curationStubMapper{content: model.Content{
 				Type: model.ContentTypeMovie, Source: model.SourceTmdb, ID: id, Title: "Invented Harbour",
 				OriginalLanguage: model.ParseLanguage(language), VoteCount: model.NewNullUint(1000),
@@ -537,4 +545,75 @@ func TestRefusalFullQueueSkipsRescan(t *testing.T) {
 	s.Offer(metainfo.ValidatedInfo{}, TelemetryRecord{}, func() bool { called = true; return true })
 	require.False(t, called)
 	require.Zero(t, s.queuedBytes.Load())
+}
+
+func TestRefusalRequiresPositiveInspectionEvidence(t *testing.T) {
+	const denied = `{"plugins":{"admission":{"admitted":false,"outcome":"excluded"},"incomplete_input":false,"policy2_hold":false}}`
+	const clean = `{"plugins":{"admission":{"admitted":true,"outcome":"admitted"},"incomplete_input":false,"policy2_hold":false}}`
+	const unknown = `{"plugins":{"admission":{"admitted":false,"outcome":"abstained"},"incomplete_input":false,"policy2_hold":false}}`
+	grant := strings.Replace(denied, `"plugins":{`, `"plugins":{"refusal_sample_allowed":true,`, 1)
+	for _, reason := range []string{"owner_scope_excluded", "adult_content", "junk_or_malware", "policy_excluded"} {
+		r := v1.Result{Outcome: v1.Excluded, Proposal: &v1.Proposal{Exclusion: &v1.Exclusion{Reason: reason}}}
+		for _, trace := range []string{"", "{}", "not valid", denied, clean, unknown} {
+			r.Trace = json.RawMessage(trace)
+			require.False(t, refusalInspectionComplete(&r))
+		}
+		r.Trace = json.RawMessage(grant)
+		require.True(t, refusalInspectionComplete(&r))
+	}
+	require.False(t, refusalInspectionComplete(nil))
+	for _, tc := range []struct {
+		outcome v1.Outcome
+		trace   string
+		want    bool
+	}{
+		{v1.Completed, clean, true}, {v1.Abstained, unknown, true},
+		{v1.Completed, unknown, false}, {v1.Abstained, denied, false},
+		{v1.Completed, denied, false}, {v1.Abstained, clean, false},
+		{v1.Failed, grant, false}, {v1.Deferred, grant, false},
+		{v1.Completed, strings.Replace(clean, `"incomplete_input":false`, `"incomplete_input":true`, 1), false},
+		{v1.Completed, strings.Replace(clean, `"policy2_hold":false`, `"policy2_hold":true`, 1), false},
+		{v1.Completed, strings.Replace(clean, `"policy2_hold":false`, `"policy2_hold":null`, 1), false},
+		{v1.Completed, strings.Replace(clean, `"plugins":{`, `"plugins":{"refusal_sample_allowed":false,`, 1), false},
+		{v1.Completed, strings.Replace(clean, `"plugins":{`, `"plugins":{"refusal_sample_allowed":null,`, 1), false},
+		{v1.Completed, strings.Replace(clean, `"plugins":{`, `"plugins":{"refusal_sample_allowed":"true",`, 1), false},
+	} {
+		require.Equal(t, tc.want, refusalInspectionComplete(&v1.Result{Outcome: tc.outcome, Trace: json.RawMessage(tc.trace)}))
+	}
+}
+
+func TestRefusalOmitsUninspectedFileListsAndMismatchedBindings(t *testing.T) {
+	dir := t.TempDir()
+	files := make([]mi.FileInfo, 257)
+	for i := range files {
+		files[i] = mi.FileInfo{Path: []string{fmt.Sprintf("Invented.Fjord.S01E%03d.mkv", i+1)}, Length: 90000000}
+	}
+	var inspected []bool
+	proc := &stubProcessor{target: ProcessorTarget{Features: []string{v1.FeatureFullFileSummaryV1}}, fn: func(j v1.Job) (v1.Result, error) {
+		inspected = append(inspected, j.Input.FilesComplete)
+		res := englishMovieResult(0)
+		res.Binding = j.Binding
+		if strings.Contains(j.Input.Name, "Misbound") {
+			res.Binding.JobID = "different"
+		}
+		res.Trace = json.RawMessage(`{"plugins":{"admission":{"admitted":true,"outcome":"admitted"},"incomplete_input":false,"policy2_hold":false}}`)
+		res.Proposal.Language.Audio = []string{"fr"}
+		return res, nil
+	}}
+	pipe := NewPipeline(PipelineParams{Config: Config{Mode: ModeMappedOnly, TelemetrySinkDir: dir, TelemetrySampleRefusals: true},
+		RequireEnglishAudio: true, SaveFilesThreshold: 256, Processor: proc, Metrics: NewMetrics()})
+	batch := []IngestItem{
+		{Validated: makeValidatedTorrent(9200, "Invented.Fjord.S01", false, files, 0)},
+		{Validated: makeValidatedTorrent(9201, "Invented.Misbound.2012.mkv", false, nil, 190000000)},
+		{Validated: makeValidatedTorrent(9202, "Invented.Complete.2014.mkv", false, nil, 170000000)},
+	}
+	outcomes := pipe.ProcessBatchImmediate(context.Background(), batch)
+	pipe.Stop()
+	require.Equal(t, []bool{false, true, true}, inspected)
+	for _, o := range outcomes {
+		require.Equal(t, "non_english_audio", o.Detail)
+	}
+	records := readSamples(t, dir)
+	require.Len(t, records, 1)
+	require.Equal(t, batch[2].Validated.Identities.Canonical().String(), records[0].InfoHash)
 }

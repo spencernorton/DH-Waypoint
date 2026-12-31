@@ -343,6 +343,8 @@ In `ADMISSION_MODE=mapped_only`, Torznab searches by IMDb, TMDB or TVDB ID requi
 
 ### Refusal samples
 
+Use version 7.9.1 or later for sampling. After processing, sampling requires a complete file list in the request and a matching reply with evidence of a complete inspection without a hold. A summary alone is insufficient. Without an explicit boolean `trace.plugins.refusal_sample_allowed`, the processor must have admitted the input or completed an inspection with a matching abstention. General exclusions never count as permission. Missing or malformed evidence skips collection. The per-reason target applies only to eligible cases. Use the aggregate counters for overall refusal rates.
+
 In mapped-only mode, set `ADMISSION_TELEMETRY_SINK_DIR` to a private, writable directory used only by this worker and set `ADMISSION_TELEMETRY_SAMPLE_REFUSALS=true`. Keep this directory away from public mounts, logs, backups and training inputs. Use a local filesystem that supports atomic renames. Each `ingest-YYYY-MM-DD.jsonl` file contains sensitive release metadata including names, hashes and ordered file paths. No file content is fetched.
 
 Each final refusal eligible for retention gets the same deterministic draw for its hash. The `background` stratum covers about 2% of hashes. Additional `reason_quota` rows fill gaps up to 300 distinct hashes per stage and reason when available. These extra examples favor early arrivals. Estimate shares from counters or the background stratum alone. Count each hash once when estimating unique titles. Skips include private metadata, blocked identities, accepted releases and deferred retries.

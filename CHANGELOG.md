@@ -1,5 +1,9 @@
 # Changelog
 
+## 7.9.1 — 2026-12-31
+
+- Require positive inspection evidence before retaining a processor-stage refusal. An ambiguous reason alone cannot authorize sampling. Leave refusal sampling off on 7.9.0. This change affects only the optional sample, with no change to admission, ordinary telemetry or storage schema.
+
 ## 7.9.0 — 2026-12-31
 
 - Add [optional sampling of final admission refusals](docs/configuration.md#refusal-samples). Use the random sample to estimate refusal rates and the extra examples to investigate uncommon reasons. Stored records include original file paths and sizes. Treat the directory as private.

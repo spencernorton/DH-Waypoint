@@ -286,14 +286,19 @@ func (p *Pipeline) Stop() {
 }
 
 // emitRefusal reports one final refusal to whichever telemetry sink is active.
-func (p *Pipeline) emitRefusal(v metainfo.ValidatedInfo, rec TelemetryRecord) {
+func (p *Pipeline) emitRefusal(v metainfo.ValidatedInfo, decision *v1.Result, rec TelemetryRecord) {
 	p.tap.Emit(rec)
-	p.sampleRefusal(v, rec)
+	p.sampleRefusal(v, decision, rec)
 }
 
 // sampleRefusal offers one final refusal to the opt-in refusal sampler only.
-func (p *Pipeline) sampleRefusal(v metainfo.ValidatedInfo, rec TelemetryRecord) {
-	p.refusals.Offer(v, rec, func() bool { return p.mayRetainRefusal(v, rec.Stage) })
+func (p *Pipeline) sampleRefusal(v metainfo.ValidatedInfo, decision *v1.Result, rec TelemetryRecord) {
+	p.refusals.Offer(v, rec, func() bool {
+		if rec.Stage != "stage0" && !refusalInspectionComplete(decision) {
+			return false
+		}
+		return p.mayRetainRefusal(v, rec.Stage)
+	})
 }
 
 // mayRetainRefusal repeats the privacy checks right before a refusal is kept
@@ -328,7 +333,7 @@ func (p *Pipeline) stage0(item *IngestItem) (protocol.InfoHash, Stage0Result) {
 			p.negCache.Put(id, s.Reason, p.negCacheTTL(s.Reason), time.Now())
 		}
 		if !s.PrivacyExcluded {
-			p.emitRefusal(v, TelemetryRecord{
+			p.emitRefusal(v, nil, TelemetryRecord{
 				Stage: "stage0", Outcome: "drop", Reason: s.Detail, InfoHash: id.String(),
 				Name: v.Info.BestName(), Size: s.TotalSize, FilesCount: s.FilesCount, PrimaryExt: s.PrimaryExt,
 			})
@@ -806,6 +811,12 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, round *
 		}
 
 		res := bo.Result
+		// A summary can support admission, but cannot authorize retaining paths
+		// the processor never inspected. Match the evidence to this exact job.
+		var inspected *v1.Result
+		if p.refusals != nil && jobs[i].Input.FilesComplete && jobs[i].Binding == res.Binding {
+			inspected = &res
+		}
 		// A valid batch can still contain transient item decisions. Never
 		// turn those into long-lived scope exclusions for the next crawl.
 		if res.Outcome == v1.Deferred || res.Outcome == v1.Failed {
@@ -914,7 +925,7 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, round *
 				p.negCache.Put(c.identity, rejReason, ttl, now)
 			}
 			if !suppressTap {
-				p.emitRefusal(c.item.Validated, TelemetryRecord{
+				p.emitRefusal(c.item.Validated, inspected, TelemetryRecord{
 					Stage:       "stage1",
 					Outcome:     "drop",
 					Reason:      rejDetail,
@@ -992,7 +1003,7 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, round *
 				}
 				p.tap.Emit(rec)
 				if detail != "unmapped_retry_queued" { // not final: the catalogue is asked again
-					p.sampleRefusal(c.item.Validated, rec)
+					p.sampleRefusal(c.item.Validated, inspected, rec)
 				}
 				outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage2", Reason: negcache.ReasonUnmapped, Detail: detail}
 			} else {
@@ -1020,7 +1031,7 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, round *
 		if mapped.Content.ID == "" || mapped.Content.Source == "" {
 			p.metrics.ObserveStage("stage2", "drop", "empty_content_id")
 			p.negCache.Put(c.identity, negcache.ReasonUnmapped, 0, time.Now())
-			p.sampleRefusal(c.item.Validated, mappedRefusal("stage2", "empty_content_id"))
+			p.sampleRefusal(c.item.Validated, inspected, mappedRefusal("stage2", "empty_content_id"))
 			outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage2", Reason: negcache.ReasonUnmapped, Detail: "empty_content_id"}
 			continue
 		}
@@ -1039,7 +1050,7 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, round *
 			p.negCache.Put(c.identity, negcache.ReasonNonEnglish, p.negCacheTTL(negcache.ReasonNonEnglish), time.Now())
 			rec := mappedRefusal("stage2", detail)
 			rec.Name = c.torrent.Name
-			p.emitRefusal(c.item.Validated, rec)
+			p.emitRefusal(c.item.Validated, inspected, rec)
 			outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage2", Reason: negcache.ReasonNonEnglish, Detail: detail}
 			continue
 		}
@@ -1057,7 +1068,7 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, round *
 				rec := mappedRefusal("stage2", detail)
 				p.tap.Emit(rec)
 				if dec.Reason != "blocked_tmdb_id" { // the operator blocked this title
-					p.sampleRefusal(c.item.Validated, rec)
+					p.sampleRefusal(c.item.Validated, inspected, rec)
 				}
 				outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage2", Reason: dec.NegCache, Detail: detail}
 				continue
@@ -1075,7 +1086,7 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, round *
 			if adultBlocked {
 				p.metrics.ObserveStage("stage2", "drop", adultDetail)
 				p.negCache.Put(c.identity, negcache.ReasonAdult, p.negCacheTTL(negcache.ReasonAdult), time.Now())
-				p.sampleRefusal(c.item.Validated, mappedRefusal("stage2", adultDetail))
+				p.sampleRefusal(c.item.Validated, inspected, mappedRefusal("stage2", adultDetail))
 				outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage2", Reason: negcache.ReasonAdult, Detail: adultDetail}
 				continue
 			}
@@ -1124,12 +1135,12 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, round *
 					p.metrics.ObserveStage3AudioReject("unknown")
 				}
 				p.negCache.Put(c.identity, negcache.ReasonNonEnglish, 0, time.Now())
-				p.sampleRefusal(c.item.Validated, mappedRefusal("stage3", "release_audio_rejected"))
+				p.sampleRefusal(c.item.Validated, inspected, mappedRefusal("stage3", "release_audio_rejected"))
 				outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage3", Reason: negcache.ReasonNonEnglish, Detail: "release_audio_rejected"}
 			} else if errors.Is(err, ErrReleaseTextLangRejected) {
 				p.metrics.ObserveStage("stage3", "drop", "release_text_lang_rejected")
 				p.negCache.Put(c.identity, negcache.ReasonNonEnglish, 0, time.Now())
-				p.sampleRefusal(c.item.Validated, mappedRefusal("stage3", "release_text_lang_rejected"))
+				p.sampleRefusal(c.item.Validated, inspected, mappedRefusal("stage3", "release_text_lang_rejected"))
 				outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage3", Reason: negcache.ReasonNonEnglish, Detail: "release_text_lang_rejected"}
 			} else {
 				p.metrics.ObserveStage("stage3", "defer", "commit_error")
