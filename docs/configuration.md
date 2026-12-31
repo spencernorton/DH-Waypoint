@@ -332,6 +332,7 @@ By default (`ADMISSION_MODE=legacy`), DH-Waypoint persists crawled torrents befo
 - Workers recheck policy, processor identity and deadlines after 1, 2, 4, 8, 16 and then every 30 seconds while waiting. Once the input queue fills, metadata producers wait for room. These buffers are volatile. A persistent outage can stall new admissions until the dependency recovers.
 - `ADMISSION_SKIP_APPLICATION_JSON`: when `true` (default), Stage 3 passes the bound processor receipt via transaction-local `SET LOCAL dh_waypoint.direct_audio_receipt` (migration `00107`) so `publication_release_audio_v1()` validates audio fail-closed without persisting multi-kilobyte `processor_applications` rows.
 - `ADMISSION_TELEMETRY_SINK_DIR` / `ADMISSION_TELEMETRY_MAX_BYTES`: optional directory for non-blocking rotating JSONL telemetry of privacy- and CSAM-excluded Stage 0–3 outcomes (empty disables).
+- `ADMISSION_TELEMETRY_SAMPLE_REFUSALS` (default `false`) replaces the normal stream with [refusal samples](#refusal-samples) when the sink is set.
 - `NEGCACHE_ENABLED`, `NEGCACHE_PATH`, `NEGCACHE_MAX_ENTRIES` (default `25000000`), `NEGCACHE_REJECT_TTL` (default `2160h` / 90d), `NEGCACHE_UNMAPPED_TTL` (default `336h` / 14d): configures the bounded mmap-backed negative infohash cache consulted before BEP-9 metadata retrieval. Use `dh-waypoint negcache seed` to pre-seed hashes from a newline-delimited hex file or stdin, and `dh-waypoint negcache stats` to inspect cache geometry.
 
 Mapped-only crawlers flush partial discovery batches every 250 ms and DHT scrape batches every second. Full batches still flush immediately. These intervals bound batching time only. Network delays and worker queues still affect time to publication.
@@ -339,6 +340,16 @@ Mapped-only crawlers flush partial discovery batches every 250 ms and DHT scrape
 DHT seed and peer counts are estimates. Within a batch the crawler combines Bloom filters for a hash before estimating its swarm size. A tracker measurement, including zero, wins over the estimate. If tracker quorum later clears that measurement, search returns to the remaining source counts or leaves them unknown.
 
 In `ADMISSION_MODE=mapped_only`, Torznab searches by IMDb, TMDB or TVDB ID require catalog links on both PostgreSQL and DH-TMS. Legacy mode retains the unlinked title fallback. Upgrade the core and companion together for the lookup and swarm updates. New PostgreSQL search terms apply as releases are indexed. An upgrade alone does not rewrite older rows or clear existing negative cache entries.
+
+### Refusal samples
+
+In mapped-only mode, set `ADMISSION_TELEMETRY_SINK_DIR` to a private, writable directory used only by this worker and set `ADMISSION_TELEMETRY_SAMPLE_REFUSALS=true`. Keep this directory away from public mounts, logs, backups and training inputs. Use a local filesystem that supports atomic renames. Each `ingest-YYYY-MM-DD.jsonl` file contains sensitive release metadata including names, hashes and ordered file paths. No file content is fetched.
+
+Each final refusal eligible for retention gets the same deterministic draw for its hash. The `background` stratum covers about 2% of hashes. Additional `reason_quota` rows fill gaps up to 300 distinct hashes per stage and reason when available. These extra examples favor early arrivals. Estimate shares from counters or the background stratum alone. Count each hash once when estimating unique titles. Skips include private metadata, blocked identities, accepted releases and deferred retries.
+
+A `refusal_sample_v1` row records the sampling stratum, stage, reason, observation time and the file list with sizes, including padding. A single-file release has one entry. Check `files_complete` before analysis. Paths are untrusted strings. Never open them or interpret them as commands.
+
+The writer keeps the current UTC day and 29 previous days. It expires only its sample records on startup and during operation, including idle periods. Switching the sampler off stops that cleanup. Remove remaining samples at expiry and apply the same retention to any private analysis copy. Capacity is bounded by `ADMISSION_TELEMETRY_MAX_BYTES` (default 2 GiB), with one eighth reserved for reason top-ups. Under memory or disk pressure the writer drops samples and increments `dh_waypoint_admission_telemetry_tap_dropped_total`. Check it alongside `dh_waypoint_admission_telemetry_tap_written_total`.
 
 ## See also
 

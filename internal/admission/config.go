@@ -74,6 +74,12 @@ type Config struct {
 	// TelemetryMaxBytes hard-caps total bytes written under TelemetrySinkDir.
 	TelemetryMaxBytes int64 `yaml:"telemetry_max_bytes"`
 
+	// TelemetrySampleRefusals replaces the tap's stream of all outcomes with a
+	// bounded 30-day sample of final refusals that keeps each complete file
+	// list. It needs TelemetrySinkDir and is off by default. Accepted, private
+	// and blocked torrents are never sampled.
+	TelemetrySampleRefusals bool `yaml:"telemetry_sample_refusals"`
+
 	// SkipApplicationJSON omits persisting processor_applications JSON rows on
 	// Stage 3 commits, computing release_audio_v1 via transaction-local receipt GUC.
 	SkipApplicationJSON bool `yaml:"skip_application_json"`
