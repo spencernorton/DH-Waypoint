@@ -521,22 +521,10 @@ func (t *Transport) ProcessBatch(ctx context.Context, endpoint, auth string, job
 		return outcomes, nil
 	}
 
-	reqBody := v1.BatchRequest{
-		Contract: v1.Contract,
-		Jobs:     validJobs,
-	}
-	var resp v1.BatchResponse
-	err := t.callBatch(ctx, endpoint, auth, "/v1/process_batch", reqBody, &resp)
+	sent, err := t.sendBatch(ctx, endpoint, auth, validJobs)
 	if errors.Is(err, errNotFound) {
-		t.strictEndpoints.Store(cacheKey, time.Now().Add(t.effectiveStrictTTL()))
-		fallback := t.processBatchSequential(ctx, endpoint, auth, validJobs)
-		for pos, idx := range validIdx {
-			outcomes[idx] = fallback[pos]
-		}
-		return outcomes, nil
-	}
-	if err == nil {
-		err = resp.Validate(len(validJobs))
+		t.noBatch(endpoint)
+		sent, err = t.processBatchSequential(ctx, endpoint, auth, validJobs), nil
 	}
 	if err != nil {
 		if !sentAlone {
@@ -547,30 +535,62 @@ func (t *Transport) ProcessBatch(ctx context.Context, endpoint, auth string, job
 		}
 		return outcomes, nil
 	}
-
 	for pos, idx := range validIdx {
-		item := resp.Results[pos]
+		outcomes[idx] = sent[pos]
+	}
+	return outcomes, nil
+}
+
+// sendBatch makes one batch call for valid v1 jobs. An error concerns the whole
+// call; errNotFound means that the endpoint has no batch call.
+func (t *Transport) sendBatch(ctx context.Context, endpoint, auth string, jobs []v1.Job) ([]BatchOutcome, error) {
+	var resp v1.BatchResponse
+	if err := t.callBatch(ctx, endpoint, auth, "/v1/process_batch", v1.BatchRequest{Contract: v1.Contract, Jobs: jobs}, &resp); err != nil {
+		return nil, err
+	}
+	if err := resp.Validate(len(jobs)); err != nil {
+		return nil, err
+	}
+	outcomes := make([]BatchOutcome, len(jobs))
+	for i, item := range resp.Results {
 		if item.Status == http.StatusBadRequest {
-			outcomes[idx].Err = errBadRequest
+			outcomes[i].Err = errBadRequest
 			continue
 		}
 		if item.Status != http.StatusOK {
-			outcomes[idx].Err = errors.New("service_unavailable")
+			outcomes[i].Err = errors.New("service_unavailable")
 			continue
 		}
 		var r v1.Result
 		if err := v1.Decode(item.Body, &r); err != nil {
-			outcomes[idx].Err = err
+			outcomes[i].Err = err
 			continue
 		}
-		r.FillDefaultBinding(validJobs[pos])
-		if err := validateResult(r, validJobs[pos]); err != nil {
-			outcomes[idx].Err = err
+		r.FillDefaultBinding(jobs[i])
+		if err := validateResult(r, jobs[i]); err != nil {
+			outcomes[i].Err = err
 			continue
 		}
-		outcomes[idx].Result = r
+		outcomes[i].Result = r
 	}
 	return outcomes, nil
+}
+
+func (t *Transport) noBatch(endpoint string) {
+	t.strictEndpoints.Store("nobatch:"+endpoint, time.Now().Add(t.effectiveStrictTTL()))
+}
+
+// sendsAlone reports whether endpoint is known to need single requests: it has
+// no batch call, or only takes the strict v1 form.
+func (t *Transport) sendsAlone(endpoint string) bool {
+	for _, key := range []string{"nobatch:" + endpoint, endpoint} {
+		if val, ok := t.strictEndpoints.Load(key); ok {
+			if until, ok := val.(time.Time); ok && time.Now().Before(until) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (t *Transport) processBatchSequential(ctx context.Context, endpoint, auth string, jobs []v1.Job) []BatchOutcome {

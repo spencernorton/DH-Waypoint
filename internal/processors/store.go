@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -101,6 +102,15 @@ type Store struct {
 	// the next lap may start. Only Scan uses them.
 	lap     string
 	lapRest time.Time
+	// Whether the workers need more than the last scan gave them, so that the
+	// next one reads its sources ahead. Only the scan loop uses it.
+	readAhead bool
+	// wake holds one token per queued job, up to one per worker. hungry tells
+	// the scan loop that a worker found the queue empty.
+	wake, hungry chan struct{}
+	requests     *coalescer
+	slots        chan struct{} // see reserve
+	slotsOnce    sync.Once
 }
 
 func NewStore(c Config, p lazy.Lazy[*pgxpool.Pool], policy string) (*Store, error) {
@@ -113,7 +123,8 @@ func NewStore(c Config, p lazy.Lazy[*pgxpool.Pool], policy string) (*Store, erro
 	transport.onStrictFallback = func(endpoint string) {
 		metrics.strictFallback.WithLabelValues(endpoint).Inc()
 	}
-	return &Store{dispatch: dispatchOrder{gate: make(chan struct{}, 1)}, plugins: pluginState{gate: make(chan struct{}, 1)}, pool: p, cfg: c, policy: policy, transport: transport, metrics: metrics, payloadDrainBackoff: defaultPayloadDrainBackoff, scanHold: scanHoldBound}, nil
+	return &Store{dispatch: dispatchOrder{gate: make(chan struct{}, 1)}, plugins: pluginState{gate: make(chan struct{}, 1)}, pool: p, cfg: c, policy: policy, transport: transport, metrics: metrics, payloadDrainBackoff: defaultPayloadDrainBackoff, scanHold: scanHoldBound,
+		wake: make(chan struct{}, c.Concurrency), hungry: make(chan struct{}, 1), requests: newCoalescer()}, nil
 }
 
 // SetLogger attaches a logger for background work (plugin directory
