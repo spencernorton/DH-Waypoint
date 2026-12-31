@@ -180,7 +180,8 @@ func (c *coalescer) Process(ctx context.Context, t *Transport, endpoint, auth st
 	// its own, and only while other requests are under way. Jobs that arrive
 	// meanwhile wait for the outcome.
 	slot := false
-	if item != nil && !time.Now().Before(q.aloneUntil) && (q.proven || q.probing || q.alone > 0) {
+	// Discovery can finish between encoding the job and acquiring the lock.
+	if item != nil && !t.sendsAlone(endpoint, j.Contract) && !time.Now().Before(q.aloneUntil) && (q.proven || q.probing || q.alone > 0) {
 		if !q.proven && !q.probing {
 			q.probing, q.limit = true, 1
 		}
@@ -371,22 +372,35 @@ func (q *coalesceQueue) again(err error) error {
 func (c *coalescer) record(q *coalesceQueue, n int, took time.Duration, clean bool, err error) []*coalesceItem {
 	q.batches--
 	q.probing = false
+	// A missing route or a v2 throttling response also applies to waiting
+	// jobs under other identities on the same endpoint. Settle them before
+	// offering that endpoint another batch. Already sent calls finish normally.
+	missing := errors.Is(err, errNotFound)
+	if missing || q.contract == v2.Contract && IsRateLimited(err) {
+		var refused []*coalesceItem
+		for _, other := range append(c.siblings(q), q) {
+			if (other.contract == v2.Contract) != (q.contract == v2.Contract) {
+				continue
+			}
+			if missing {
+				other.key.transport.noBatch(other.key.endpoint, other.contract)
+				other.proven = false
+			}
+			if other.batches == 0 {
+				other.probing = false
+			}
+			refused = append(refused, other.waiting...)
+			other.waiting = nil
+		}
+		return refused
+	}
 	for _, other := range c.siblings(q) {
 		c.start(other) // first, so that no queue keeps all calls to itself
 	}
 	switch {
-	case q.contract == v2.Contract && IsRateLimited(err):
-		// The waiting jobs would meet the same limit. Later ones still go in
-		// batches, which are fewer requests than single ones.
-		refused := q.waiting
-		q.waiting = nil
-		return refused
 	case err == nil && c.resize(q, n, took, clean), IsRateLimited(err):
 		c.start(q)
 		return nil
-	case errors.Is(err, errNotFound):
-		q.key.transport.noBatch(q.key.endpoint, q.contract)
-		q.aloneUntil = time.Now().Add(q.key.transport.effectiveStrictTTL())
 	default:
 		// The endpoint is slow, or it or one of the jobs breaks batches. For a
 		// while every job goes alone, so that a bad one cannot hold up others.

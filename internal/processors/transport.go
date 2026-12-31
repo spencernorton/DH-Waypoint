@@ -66,11 +66,13 @@ func (t *Transport) effectiveStrictTTL() time.Duration {
 	return defaultStrictFallbackTTL
 }
 
-// ClearStrictEndpoint removes any cached strict-v1 fallback entry for endpoint
-// so subsequent jobs immediately probe the multi-capability contract.
+// ClearStrictEndpoint clears the cached fallback modes for an endpoint
+// so a newly registered service can be probed for batch support.
 func (t *Transport) ClearStrictEndpoint(endpoint string) {
 	if endpoint != "" {
 		t.strictEndpoints.Delete(endpoint)
+		t.strictEndpoints.Delete(noBatchKey(endpoint, v1.Contract))
+		t.strictEndpoints.Delete(noBatchKey(endpoint, v2.Contract))
 	}
 }
 
