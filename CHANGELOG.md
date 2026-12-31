@@ -2,8 +2,9 @@
 
 ## 7.10.0 — 2026-12-31
 
-- Refill the publication review queue sooner and prefetch source data outside the control lock. Recheck source revisions before use.
+- Refill the publication review queue sooner and prefetch source data outside the control lock. Recheck source revisions before use and read unversioned rows under the lock.
 - Combine concurrent reviews through the optional v1 and v2 batch endpoints. Bound outstanding calls during discovery and keep each job's lease and result binding.
+- Keep canceled claims from costing workers a retry. Let slow reviews use the remaining finish budget.
 - Restore the original file order for stored processor inputs.
 - Allow passive DVD records, separate AC3 audio, SUP and SMI subtitles, SRR records and selected archive.org metadata beside movie and TV video. Active files, archives and links remain excluded.
 
