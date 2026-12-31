@@ -582,6 +582,8 @@ func TestColdStartHoldsJobsBehindTheProbe(t *testing.T) {
 func TestJobsBehindASlowProbeTakeASlotOrABatch(t *testing.T) {
 	s := newTC2Service(t)
 	tr, c := NewTransport(2*time.Second), newCoalescer() // quick is 500 ms
+	jobs := tc2Jobs(32)
+	q := tc2Queue(c, tr, s.URL, jobs[0])
 	probed := make(chan struct{})
 	release := sync.OnceFunc(func() { close(probed) })
 	t.Cleanup(release) // the server only closes without open requests
@@ -592,8 +594,16 @@ func TestJobsBehindASlowProbeTakeASlotOrABatch(t *testing.T) {
 			release()
 		}
 		<-probed
+		if path == "/v2/process" {
+			// Wait for the probe response to reach the queue. Otherwise the
+			// singles can win every slot before any batch is eligible.
+			tc2Until(t, "batch support is recorded", func() bool {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				return q.proven
+			})
+		}
 	}
-	jobs := tc2Jobs(32)
 	for i, a := range tcAll(t.Context(), jobs, func(ctx context.Context, j v1.Job) (v1.Result, error) {
 		return c.Process(ctx, tr, s.URL, "", j)
 	}) {
