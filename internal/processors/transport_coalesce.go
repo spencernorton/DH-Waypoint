@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,9 +16,16 @@ import (
 )
 
 const (
-	// coalesceRequests is how many batch calls one queue has under way at a
-	// time: one to work on and one ready to follow.
+	// coalesceRequests is how many batch calls of one contract an endpoint gets
+	// at a time: one to work on and one ready to follow.
 	coalesceRequests = 2
+	// coalesceSingles is how many single requests an endpoint gets at a time
+	// for both contracts together. With the batch calls that makes 13 at most,
+	// so a processor that takes 16 has room left for admission.
+	coalesceSingles = 9
+	// coalesceQueues is how many queues are kept. Beyond it, the queue that has
+	// been idle for longest makes room for a new one.
+	coalesceQueues = 32
 	// coalesceQuick bounds how long a batch should take and how long a job waits
 	// for one before it goes out alone. See quick.
 	coalesceQuick = time.Second
@@ -39,6 +48,9 @@ var errSendAlone = errors.New("send_alone")
 // Jobs of the v1 and v2 contracts have separate queues and batch calls. A
 // failed v2 batch is stricter, see again: only a refused one is sent again job
 // by job, not one that timed out, met a limit or got an unusable answer.
+//
+// All queues of an endpoint share its bounds. A step that cannot send yet
+// waits until its own deadline at most.
 type coalescer struct {
 	rest     time.Duration // coalesceRest outside tests
 	mu       sync.Mutex
@@ -60,10 +72,13 @@ type coalesceKeyV2 struct {
 
 type coalesceQueue struct {
 	key        coalesceKey
-	contract   string // of all jobs in the queue; v1 if empty
-	proven     bool   // the endpoint answers batch calls
-	probing    bool
-	alone      int           // single requests under way
+	contract   string        // of all jobs in the queue; v1 if empty
+	proven     bool          // the endpoint answers batch calls
+	probing    bool          // a first batch call is due or under way
+	users      int           // calls of Process
+	used       time.Time     // end of the last one
+	slots      chan struct{} // holds one value per single request to the endpoint
+	alone      int           // single requests under way or waiting for a slot
 	batches    int           // batch calls under way
 	limit      int           // jobs per batch
 	single     time.Duration // of the last single request
@@ -85,17 +100,63 @@ func newCoalescer() *coalescer {
 
 // queue returns the queue for jobs like j. The caller holds the lock.
 func (c *coalescer) queue(key coalesceKey, j v1.Job) *coalesceQueue {
+	k := coalesceKeyV2{key, j.Processor}
+	q := c.queues[key]
 	if j.Contract == v2.Contract {
-		k := coalesceKeyV2{key, j.Processor}
-		if c.queuesV2[k] == nil {
-			c.queuesV2[k] = &coalesceQueue{key: key, contract: v2.Contract}
+		q = c.queuesV2[k]
+	}
+	if q == nil {
+		c.evict()
+		if j.Contract == v2.Contract {
+			q = &coalesceQueue{key: key, contract: v2.Contract}
+			c.queuesV2[k] = q
+		} else {
+			q = &coalesceQueue{key: key, contract: v1.Contract}
+			c.queues[key] = q
 		}
-		return c.queuesV2[k]
 	}
-	if c.queues[key] == nil {
-		c.queues[key] = &coalesceQueue{key: key, contract: v1.Contract}
+	if q.slots == nil {
+		for _, other := range c.siblings(q) {
+			if other.slots != nil {
+				q.slots = other.slots
+			}
+		}
+		if q.slots == nil {
+			q.slots = make(chan struct{}, coalesceSingles)
+		}
 	}
-	return c.queues[key]
+	return q
+}
+
+func (c *coalescer) all() []*coalesceQueue {
+	return slices.AppendSeq(slices.Collect(maps.Values(c.queues)), maps.Values(c.queuesV2))
+}
+
+// siblings returns the other queues of the same endpoint.
+func (c *coalescer) siblings(q *coalesceQueue) []*coalesceQueue {
+	return slices.DeleteFunc(c.all(), func(other *coalesceQueue) bool {
+		return other == q || other.key.transport != q.key.transport ||
+			strings.TrimRight(other.key.endpoint, "/") != strings.TrimRight(q.key.endpoint, "/")
+	})
+}
+
+// evict makes room for a new queue. A processor that registers again and again
+// with new artifacts would otherwise leave a queue behind each time.
+func (c *coalescer) evict() {
+	all := c.all()
+	slices.SortFunc(all, func(a, b *coalesceQueue) int { return a.used.Compare(b.used) })
+	left := len(all)
+	for _, q := range all {
+		if left < coalesceQueues {
+			return
+		}
+		if q.users > 0 || q.batches > 0 {
+			continue
+		}
+		maps.DeleteFunc(c.queues, func(_ coalesceKey, other *coalesceQueue) bool { return other == q })
+		maps.DeleteFunc(c.queuesV2, func(_ coalesceKeyV2, other *coalesceQueue) bool { return other == q })
+		left--
+	}
 }
 
 // Process returns what Transport.Process returns for this job.
@@ -108,30 +169,52 @@ func (c *coalescer) Process(ctx context.Context, t *Transport, endpoint, auth st
 	}
 	c.mu.Lock()
 	q := c.queue(coalesceKey{t, endpoint, auth}, j)
+	q.users++
+	defer func() {
+		c.mu.Lock()
+		q.users--
+		q.used = time.Now()
+		c.mu.Unlock()
+	}()
 	// Until a batch call has worked, one job at a time tries it, in a batch of
-	// its own, and only while other requests are under way.
-	probe := !q.proven && !q.probing && q.alone > 0
-	if item != nil && !time.Now().Before(q.aloneUntil) && (q.proven || probe) {
-		if probe {
+	// its own, and only while other requests are under way. Jobs that arrive
+	// meanwhile wait for the outcome.
+	slot := false
+	if item != nil && !time.Now().Before(q.aloneUntil) && (q.proven || q.probing || q.alone > 0) {
+		if !q.proven && !q.probing {
 			q.probing, q.limit = true, 1
 		}
 		q.waiting = append(q.waiting, item)
 		c.start(q)
 		c.mu.Unlock()
-		if out := c.wait(ctx, q, item); !errors.Is(out.Err, errSendAlone) {
+		var out BatchOutcome
+		if out, slot = c.wait(ctx, q, item); !errors.Is(out.Err, errSendAlone) {
 			return out.Result, out.Err
 		}
 		c.mu.Lock()
 	}
 	q.alone++
 	c.mu.Unlock()
-	start := time.Now()
+	var start time.Time
 	defer func() {
 		c.mu.Lock()
 		q.alone--
-		q.single = time.Since(start)
+		if slot {
+			q.single = time.Since(start)
+			<-q.slots
+		}
 		c.mu.Unlock()
 	}()
+	if !slot {
+		select {
+		case q.slots <- struct{}{}:
+			slot = true
+		case <-ctx.Done():
+			// The same as for a request that ran out of time.
+			return v1.Result{}, errTransportFailed
+		}
+	}
+	start = time.Now()
 	return t.Process(ctx, endpoint, auth, j)
 }
 
@@ -143,25 +226,35 @@ func (q *coalesceQueue) quick() time.Duration {
 	return coalesceQuick
 }
 
-func (c *coalescer) wait(ctx context.Context, q *coalesceQueue, item *coalesceItem) BatchOutcome {
+// wait returns the answer to the job, or errSendAlone if the step has to send
+// its own request. The step then may already have a slot for it.
+func (c *coalescer) wait(ctx context.Context, q *coalesceQueue, item *coalesceItem) (out BatchOutcome, slot bool) {
 	patience := time.NewTimer(q.quick())
 	defer patience.Stop()
 	select {
 	case out := <-item.done:
-		return out
+		return out, false
 	case <-patience.C:
-		if c.withdraw(q, item) {
-			return BatchOutcome{Err: errSendAlone}
+		// Take whatever comes first, a slot or a batch.
+		select {
+		case out := <-item.done:
+			return out, false
+		case q.slots <- struct{}{}:
+			if c.withdraw(q, item) {
+				return BatchOutcome{Err: errSendAlone}, true
+			}
+			<-q.slots // a batch has the job
+		case <-ctx.Done():
 		}
 	case <-ctx.Done():
 	}
 	select {
 	case out := <-item.done:
-		return out
+		return out, false
 	case <-ctx.Done():
 		c.withdraw(q, item)
 		// The same as for a single request that ran out of time.
-		return BatchOutcome{Err: errTransportFailed}
+		return BatchOutcome{Err: errTransportFailed}, false
 	}
 }
 
@@ -172,6 +265,9 @@ func (c *coalescer) withdraw(q *coalesceQueue, item *coalesceItem) bool {
 	i := slices.Index(q.waiting, item)
 	if i >= 0 {
 		q.waiting = slices.Delete(q.waiting, i, i+1)
+		if len(q.waiting) == 0 && q.batches == 0 {
+			q.probing = false // it never got its turn
+		}
 	}
 	return i >= 0
 }
@@ -179,7 +275,19 @@ func (c *coalescer) withdraw(q *coalesceQueue, item *coalesceItem) bool {
 // start sends waiting jobs while a call is free. What arrives while all are
 // busy forms the next batch, so nothing waits for a batch to fill up.
 func (c *coalescer) start(q *coalesceQueue) {
-	for q.batches < coalesceRequests && len(q.waiting) > 0 {
+	if len(q.waiting) == 0 {
+		return
+	}
+	free := coalesceRequests - q.batches
+	for _, other := range c.siblings(q) {
+		if (other.contract == v2.Contract) == (q.contract == v2.Contract) {
+			free -= other.batches
+		}
+	}
+	if q.probing {
+		free = min(free, 1-q.batches)
+	}
+	for ; free > 0 && len(q.waiting) > 0; free-- {
 		n, size := 0, 0
 		for n < min(q.limit, len(q.waiting)) && (n == 0 || size+q.waiting[n].size <= coalesceBody) {
 			size += q.waiting[n].size
@@ -215,6 +323,7 @@ func (c *coalescer) send(q *coalesceQueue, items []*coalesceItem, clean bool) {
 	outcomes, err := sendBatch(ctx, q.key.endpoint, q.key.auth, jobs)
 
 	c.mu.Lock()
+	probe := q.probing
 	refused := c.record(q, len(items), time.Since(start), clean, err)
 	c.mu.Unlock()
 	for i, item := range items {
@@ -229,8 +338,9 @@ func (c *coalescer) send(q *coalesceQueue, items []*coalesceItem, clean bool) {
 		}
 	}
 	unsent := errSendAlone
-	if q.contract == v2.Contract && IsTransportUnavailable(err) {
-		// All of them at once would hit an endpoint that is down or throttling.
+	if q.contract == v2.Contract && (IsRateLimited(err) || IsTransportUnavailable(err) && !probe) {
+		// They would meet the same limit or outage. But one failed job of a
+		// probe says little about the others: they still get their own request.
 		unsent = err
 	}
 	for _, item := range refused {
@@ -261,6 +371,9 @@ func (q *coalesceQueue) again(err error) error {
 func (c *coalescer) record(q *coalesceQueue, n int, took time.Duration, clean bool, err error) []*coalesceItem {
 	q.batches--
 	q.probing = false
+	for _, other := range c.siblings(q) {
+		c.start(other) // first, so that no queue keeps all calls to itself
+	}
 	switch {
 	case q.contract == v2.Contract && IsRateLimited(err):
 		// The waiting jobs would meet the same limit. Later ones still go in

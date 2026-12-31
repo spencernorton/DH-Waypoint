@@ -7,8 +7,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,20 +23,21 @@ import (
 // that reach the wrong one.
 type tc2Service struct {
 	*httptest.Server
-	mu      sync.Mutex
-	calls   map[string]int // by path
-	jobs    map[string]int // by path
-	widest  int
-	hashes  map[string]bool                                                       // of batched v2 jobs
-	before  func(path string, jobs int)                                           // runs before each answer
-	refuse  func(path string) int                                                 // HTTP status of a call, 0 to answer it
-	answer  func(path string, j v1.Job) (int, any)                                // one result
-	rewrite func(v1.BatchResponse, []v1.Job) any                                  // a v2 batch response
-	hang    func(w http.ResponseWriter, r *http.Request, path string) (done bool) // instead of an answer
+	mu           sync.Mutex
+	calls        map[string]int // by path
+	jobs         map[string]int // by path
+	widest       int
+	hashes       map[string]bool                                                       // of batched v2 jobs
+	active, peak map[string]int                                                        // requests under way, by path, "single" and "all"
+	before       func(path string, jobs int)                                           // runs before each answer
+	refuse       func(path string) int                                                 // HTTP status of a call, 0 to answer it
+	answer       func(path string, j v1.Job) (int, any)                                // one result
+	rewrite      func(v1.BatchResponse, []v1.Job) any                                  // a v2 batch response
+	hang         func(w http.ResponseWriter, r *http.Request, path string) (done bool) // instead of an answer
 }
 
 func newTC2Service(t *testing.T) *tc2Service {
-	s := &tc2Service{calls: map[string]int{}, jobs: map[string]int{}, hashes: map[string]bool{}}
+	s := &tc2Service{calls: map[string]int{}, jobs: map[string]int{}, hashes: map[string]bool{}, active: map[string]int{}, peak: map[string]int{}}
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
 		raw, _ := io.ReadAll(r.Body)
@@ -53,7 +56,22 @@ func newTC2Service(t *testing.T) *tc2Service {
 		if err != nil || req.Contract != contract || len(req.Jobs) == 0 || len(req.Jobs) > v2.MaxBatchJobs || len(raw) > v2.MaxBatchBody {
 			t.Errorf("%s: bad request: %v", path, err)
 		}
+		kinds := []string{path, "all"}
+		if !batch {
+			kinds = append(kinds, "single")
+		}
+		defer func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			for _, kind := range kinds {
+				s.active[kind]--
+			}
+		}()
 		s.mu.Lock()
+		for _, kind := range kinds {
+			s.active[kind]++
+			s.peak[kind] = max(s.peak[kind], s.active[kind])
+		}
 		s.calls[path]++
 		s.jobs[path] += len(req.Jobs)
 		for _, j := range req.Jobs {
@@ -111,6 +129,18 @@ func (s *tc2Service) count(path string) (calls, jobs int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.calls[path], s.jobs[path]
+}
+
+func (s *tc2Service) highest(kind string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.peak[kind]
+}
+
+func (s *tc2Service) underWay(kind string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active[kind]
 }
 
 // tc2Job is a v2 job with a full SHA-256, or a SHA-1 for every third.
@@ -254,6 +284,9 @@ func TestV1AndV2JobsNeverShareABatch(t *testing.T) {
 		require.Equal(t, want, single+batched, "every job is sent once")
 		require.Greater(t, batched, want/2, contract)
 	}
+	require.LessOrEqual(t, s.highest("/v2/process_batch"), coalesceRequests, "also with two processors")
+	require.LessOrEqual(t, s.highest("/v1/process_batch"), coalesceRequests)
+	require.LessOrEqual(t, s.highest("single"), coalesceSingles)
 	require.Greater(t, s.widest, 4)
 	require.LessOrEqual(t, s.widest, v2.MaxBatchJobs)
 }
@@ -444,4 +477,259 @@ func TestV2BatchRefusedAsAWholeGoesOutOneByOne(t *testing.T) {
 	calls, _ = s.count("/v2/process")
 	require.Equal(t, 12, calls)
 	require.False(t, tr.sendsAlone(s.URL, v2.Contract), "a refusal is not a missing endpoint")
+}
+
+func tc2Until(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !done(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Error("never happened: " + what)
+			return
+		}
+	}
+}
+
+// tc2Idle checks that nothing is left of the calls of a coalescer.
+func tc2Idle(t *testing.T, c *coalescer) {
+	t.Helper()
+	tc2Until(t, "all batch calls end", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return !slices.ContainsFunc(c.all(), func(q *coalesceQueue) bool { return q.batches > 0 })
+	})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, q := range c.all() {
+		require.Zero(t, q.users)
+		require.Zero(t, q.alone)
+		require.Empty(t, q.waiting)
+		require.Empty(t, q.slots)
+		require.False(t, q.probing)
+	}
+}
+
+// The first jobs after a start arrive together, before it is known whether the
+// endpoint has a batch call.
+func TestColdStartHoldsJobsBehindTheProbe(t *testing.T) {
+	const wave = 32
+	for status, want := range map[int]struct{ failed, single, batches int }{
+		http.StatusOK:                 {failed: 0, single: 1},
+		http.StatusNotFound:           {failed: 0, single: wave, batches: 1},
+		http.StatusTooManyRequests:    {failed: wave - 1, single: 1, batches: 1},
+		http.StatusServiceUnavailable: {failed: 1, single: wave - 1, batches: 1},
+	} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			s := newTC2Service(t)
+			tr, c := NewTransport(10*time.Second), newCoalescer()
+			jobs := tc2Jobs(wave)
+			q := tc2Queue(c, tr, s.URL, jobs[0])
+			held := make(chan struct{})
+			s.before = func(string, int) {
+				<-held
+				time.Sleep(10 * time.Millisecond)
+			}
+			s.refuse = func(path string) int {
+				if path == "/v2/process_batch" && status != http.StatusOK {
+					return status
+				}
+				return 0
+			}
+			go func() {
+				defer close(held)
+				tc2Until(t, "the others wait", func() bool {
+					c.mu.Lock()
+					waiting := len(q.waiting)
+					c.mu.Unlock()
+					return waiting == wave-2 && s.underWay("all") == 2
+				})
+				calls, probed := s.count("/v2/process_batch")
+				if calls != 1 || probed != 1 {
+					t.Errorf("%d probes with %d jobs", calls, probed)
+				}
+			}()
+			var failed atomic.Int32
+			tcAll(t.Context(), jobs, func(ctx context.Context, j v1.Job) (v1.Result, error) {
+				r, err := c.Process(ctx, tr, s.URL, "", j)
+				if err != nil {
+					failed.Add(1)
+					if !IsTransportUnavailable(err) || IsRateLimited(err) != (status == http.StatusTooManyRequests) {
+						t.Errorf("error %v", err)
+					}
+				} else if r.Binding != j.Binding {
+					t.Error("another binding")
+				}
+				return r, err
+			})
+			require.EqualValues(t, want.failed, failed.Load())
+			calls, batched := s.count("/v2/process_batch")
+			_, single := s.count("/v2/process")
+			require.Equal(t, want.single, single)
+			if status == http.StatusOK {
+				require.Equal(t, wave-1, batched, "every job is sent once")
+			} else {
+				require.Equal(t, want.batches, calls)
+			}
+			require.LessOrEqual(t, s.highest("single"), coalesceSingles)
+			require.LessOrEqual(t, s.highest("all"), coalesceSingles+coalesceRequests)
+			if want.single > coalesceSingles {
+				require.Equal(t, coalesceSingles, s.highest("single"), "single requests still run at the same time")
+			}
+			tc2Idle(t, c)
+		})
+	}
+}
+
+func TestJobsBehindASlowProbeTakeASlotOrABatch(t *testing.T) {
+	s := newTC2Service(t)
+	tr, c := NewTransport(2*time.Second), newCoalescer() // quick is 500 ms
+	probed := make(chan struct{})
+	release := sync.OnceFunc(func() { close(probed) })
+	t.Cleanup(release) // the server only closes without open requests
+	s.before = func(path string, _ int) {
+		if calls, _ := s.count("/v2/process_batch"); path == "/v2/process_batch" && calls == 1 {
+			tc2Until(t, "all slots are taken", func() bool { return s.underWay("single") == coalesceSingles })
+			time.Sleep(50 * time.Millisecond) // more would show up now
+			release()
+		}
+		<-probed
+	}
+	jobs := tc2Jobs(32)
+	for i, a := range tcAll(t.Context(), jobs, func(ctx context.Context, j v1.Job) (v1.Result, error) {
+		return c.Process(ctx, tr, s.URL, "", j)
+	}) {
+		require.Empty(t, a.err)
+		require.Equal(t, jobs[i].Binding, a.result.Binding)
+	}
+	_, single := s.count("/v2/process")
+	_, batched := s.count("/v2/process_batch")
+	require.Equal(t, 32, single+batched, "every job is sent once")
+	require.Greater(t, batched, 1, "jobs without a slot still get into a batch")
+	require.Equal(t, coalesceSingles, s.highest("single"))
+	require.LessOrEqual(t, s.highest("all"), coalesceSingles+coalesceRequests)
+	tc2Idle(t, c)
+}
+
+func TestBothContractsShareTheSingleRequestsOfAnEndpoint(t *testing.T) {
+	s := newTC2Service(t)
+	s.before = func(string, int) { time.Sleep(10 * time.Millisecond) }
+	s.refuse = func(path string) int {
+		if strings.HasSuffix(path, "_batch") {
+			return http.StatusNotFound
+		}
+		return 0
+	}
+	tr, c := NewTransport(10*time.Second), newCoalescer()
+	var jobs []v1.Job
+	for i := range 32 {
+		jobs = append(jobs, tcJob(i, "Completed"), tc2Job(i, "Completed"))
+	}
+	for i, a := range tcAll(t.Context(), jobs, func(ctx context.Context, j v1.Job) (v1.Result, error) {
+		return c.Process(ctx, tr, s.URL+strings.Repeat("/", int(j.JobID[0])%2), "", j)
+	}) {
+		require.Empty(t, a.err)
+		require.Equal(t, jobs[i].Binding, a.result.Binding)
+	}
+	require.Equal(t, coalesceSingles, s.highest("single"))
+	require.LessOrEqual(t, s.highest("all"), coalesceSingles+2*coalesceRequests)
+	tc2Idle(t, c)
+}
+
+func TestWaitingJobsKeepTheirDeadlines(t *testing.T) {
+	s := newTC2Service(t)
+	held := make(chan struct{})
+	release := sync.OnceFunc(func() { close(held) })
+	t.Cleanup(release) // the server only closes without open requests
+	s.before = func(string, int) { <-held }
+	tr, c := NewTransport(10*time.Second), newCoalescer()
+	expire := func(j v1.Job) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, err := c.Process(ctx, tr, s.URL, "", j)
+		require.ErrorIs(t, err, errTransportFailed)
+		require.Less(t, time.Since(start), 900*time.Millisecond)
+	}
+	var wg sync.WaitGroup
+	send := func(j v1.Job) {
+		wg.Go(func() {
+			if _, err := c.Process(t.Context(), tr, s.URL, "", j); err != nil {
+				t.Errorf("job %s: %v", j.JobID, err)
+			}
+		})
+	}
+	total := func() int {
+		all := 0
+		for _, path := range []string{"/v1/process", "/v2/process", "/v1/process_batch", "/v2/process_batch"} {
+			calls, _ := s.count(path)
+			all += calls
+		}
+		return all
+	}
+	send(tc2Job(0, "Completed"))
+	tc2Until(t, "the first request", func() bool { return total() == 1 })
+	send(tc2Job(1, "Completed"))
+	tc2Until(t, "the probe", func() bool { return total() == 2 })
+	expire(tc2Job(2, "Behind")) // waits for the probe
+
+	// A processor of its own has its own probe, but the two batch calls of the
+	// contract are taken.
+	q := tc2Queue(c, tr, s.URL, tc2Job(1, "Completed"))
+	c.mu.Lock()
+	q.batches++
+	c.mu.Unlock()
+	other := func(n int) v1.Job {
+		j := tc2Job(n, "Other")
+		j.Processor.Version = "2.0.0"
+		return j
+	}
+	send(other(3))
+	tc2Until(t, "the other processor", func() bool { return total() == 3 })
+	expire(other(4))
+	require.False(t, tc2Queue(c, tr, s.URL, other(4)).probing, "a later job may still probe")
+	c.mu.Lock()
+	q.batches--
+	c.mu.Unlock()
+
+	// Take the remaining slots.
+	oq := tc2Queue(c, tr, s.URL, other(5))
+	for i := 2; i < coalesceSingles; i++ {
+		oq.slots <- struct{}{}
+	}
+	expire(tcJob(6, "Slotless")) // of the other contract
+	require.Equal(t, 3, total(), "an expired job sends nothing")
+	for i := 2; i < coalesceSingles; i++ {
+		<-oq.slots
+	}
+	release()
+	wg.Wait()
+	tc2Idle(t, c)
+	send(tcJob(7, "Completed"))
+	wg.Wait()
+	require.Equal(t, 4, total())
+}
+
+func TestCoalescerForgetsIdleQueues(t *testing.T) {
+	s := newTC2Service(t)
+	tr, c := NewTransport(10*time.Second), newCoalescer()
+	artifact := func(n int) v1.Job {
+		j := tc2Job(n, "Completed")
+		j.Processor.ArtifactDigest = digest([]any{"synthetic-artifact", n})
+		return j
+	}
+	busy := tc2Queue(c, tr, s.URL, artifact(0))
+	c.mu.Lock()
+	busy.users++
+	c.mu.Unlock()
+	busy.slots <- struct{}{}
+	for n := 1; n <= 5*coalesceQueues; n++ {
+		_, err := c.Process(t.Context(), tr, s.URL, "", artifact(n))
+		require.NoError(t, err)
+		require.LessOrEqual(t, len(c.all()), coalesceQueues)
+	}
+	last := tc2Queue(c, tr, s.URL, artifact(5*coalesceQueues))
+	require.False(t, last.used.IsZero(), "the latest queue is kept")
+	require.Same(t, busy, tc2Queue(c, tr, s.URL, artifact(0)), "a queue in use is kept")
+	require.Len(t, last.slots, 1, "all artifacts share the slots of the endpoint")
+	require.NotEqual(t, busy.slots, tc2Queue(c, tr, "http://synthetic.invalid", artifact(0)).slots)
 }
