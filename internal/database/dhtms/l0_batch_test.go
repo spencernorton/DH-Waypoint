@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -90,9 +91,10 @@ func (db *fileTreeDB) queue(op string, i int) {
 	db.outbox = append(db.outbox, fakeOutboxEntry{Seq: int64(len(db.outbox) + 1), Op: op, InfoHash: syntheticHash(i)})
 }
 
-// cappedDaemon is a stand-in for dh-tmsd that enforces its body cap. It is
-// driven from one goroutine, one request at a time.
+// cappedDaemon is a stand-in for dh-tmsd that enforces its body cap. HTTP handlers
+// can overlap during health checks and generation rebuilds.
 type cappedDaemon struct {
+	mu      sync.Mutex
 	t       *testing.T
 	gen     uint64
 	wal     uint64
@@ -131,6 +133,8 @@ func (d *cappedDaemon) index(key string, docID uint32) {
 }
 
 func (d *cappedDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
 		d.t.Errorf("read %s: %v", r.URL.Path, err)

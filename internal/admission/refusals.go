@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/spencernorton/DH-Waypoint/internal/protocol/metainfo"
+	v1 "github.com/spencernorton/DH-Waypoint/processorapi/v1"
 	"go.uber.org/zap"
 )
 
@@ -696,4 +697,58 @@ func scanRefusalFile(r io.Reader, keep io.Writer, sample func(head []byte)) (sam
 			return samples, others, rerr
 		}
 	}
+}
+
+// A general refusal reason can cover multiple findings. Never treat the
+// reason or the lack of a specific finding as proof of eligibility. Older
+// processors can establish a complete inspection through their admission
+// trace. A refusal with an opaque exclusion requires explicit permission.
+func refusalInspectionComplete(result *v1.Result) bool {
+	if result == nil || len(result.Trace) == 0 {
+		return false
+	}
+	switch result.Outcome {
+	case v1.Completed, v1.Abstained, v1.Excluded:
+	default:
+		return false
+	}
+	if result.Proposal != nil && result.Proposal.Exclusion != nil {
+		if result.Outcome != v1.Excluded || isCSAMTelemetrySensitive(result.Proposal.Exclusion.Reason) {
+			return false
+		}
+	}
+	var trace struct {
+		Plugins struct {
+			Incomplete *bool           `json:"incomplete_input"`
+			Hold       *bool           `json:"policy2_hold"`
+			Eligible   json.RawMessage `json:"refusal_sample_allowed"`
+			Admission  struct {
+				Admitted *bool  `json:"admitted"`
+				Outcome  string `json:"outcome"`
+			} `json:"admission"`
+		} `json:"plugins"`
+	}
+	if json.Unmarshal(result.Trace, &trace) != nil {
+		return false
+	}
+	p := trace.Plugins
+	if p.Incomplete == nil || *p.Incomplete || p.Hold == nil || *p.Hold || p.Admission.Admitted == nil {
+		return false
+	}
+	if len(p.Eligible) != 0 {
+		// Reject nulls and strings as well as an explicit denial.
+		if !bytes.Equal(p.Eligible, []byte("true")) {
+			return false
+		}
+		if result.Outcome == v1.Excluded {
+			return result.Proposal != nil && result.Proposal.Exclusion != nil && result.Proposal.Exclusion.Reason != "" && p.Admission.Outcome == "excluded" && !*p.Admission.Admitted
+		}
+	}
+	switch result.Outcome {
+	case v1.Completed:
+		return *p.Admission.Admitted && p.Admission.Outcome == "admitted"
+	case v1.Abstained:
+		return !*p.Admission.Admitted && p.Admission.Outcome == "abstained"
+	}
+	return false
 }
