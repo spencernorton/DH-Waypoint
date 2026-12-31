@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -16,6 +17,9 @@ const (
 	prefetchTimeout = time.Second
 	// prefetchReaders is how many connections those reads use at once.
 	prefetchReaders = 4
+	// prefetchTurn is the most sources a reader reads before it gives its slot
+	// back, so that waiting workers get their turn in between.
+	prefetchTurn = 8
 )
 
 const (
@@ -34,11 +38,13 @@ const (
  ORDER BY p.enqueued_at,p.info_hash LIMIT $1`
 	// sourceStampSQL identifies the version of everything a source snapshot
 	// reads. Triggers raise the revision for each table except the core
-	// receipt and the reprocess request, which are named here.
-	sourceStampSQL = `SELECT t.info_hash,COALESCE(s.revision,1),concat_ws('/',r.recorded_at,
+	// receipt and the reprocess request, which are named here. A torrent without
+	// a revision row has no stamp: the first change gives it revision 1, which
+	// is also what readSource reports for it before that change.
+	sourceStampSQL = `SELECT t.info_hash,s.revision,concat_ws('/',r.recorded_at,
  (SELECT q.request_id FROM processor_reprocess_requests q WHERE q.info_hash=t.info_hash AND q.state IN('ready','queued','settled','core_only') ORDER BY q.created_at DESC,q.request_id DESC LIMIT 1))
- FROM torrents t LEFT JOIN processor_publication_sources s USING(info_hash) LEFT JOIN processor_core_receipts r USING(info_hash)
- WHERE t.info_hash=ANY($1)`
+ FROM torrents t JOIN processor_publication_sources s USING(info_hash) LEFT JOIN processor_core_receipts r USING(info_hash)
+ WHERE t.info_hash=ANY($1) AND s.revision>0`
 )
 
 type sourceStamp struct {
@@ -76,6 +82,9 @@ func sourceStamps(ctx context.Context, tx pgx.Tx, hashes [][]byte) (map[string]s
 // it takes the control row, because those reads are the longest part of its
 // hold. The choice of torrents is only a guess: the scan selects its own, uses
 // a source whose stamp is still the same, and reads any other itself.
+//
+// Each transaction holds one of the slots that the workers use, see reserve,
+// and nothing waits for a slot while it holds a slot or a connection.
 func (s *Store) prefetchSources(ctx context.Context, disc *payloadDiscovery) map[string]sourceRead {
 	ctx, cancel := context.WithTimeout(ctx, prefetchTimeout)
 	defer cancel()
@@ -85,32 +94,55 @@ func (s *Store) prefetchSources(ctx context.Context, disc *payloadDiscovery) map
 	}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
+	var next atomic.Int64
 	out := make(map[string]sourceRead, len(hashes))
-	for reader := range min(prefetchReaders, len(hashes)) {
-		wg.Go(func() {
-			tx, err := s.begin(ctx)
-			if err != nil {
-				return
+	turn := min(prefetchTurn, (len(hashes)+prefetchReaders-1)/prefetchReaders)
+	// Once every hash is taken, nobody needs to wait for a slot any more.
+	waiting, taken := context.WithCancel(ctx)
+	defer taken()
+	// read takes the next hashes and reports whether to go on.
+	read := func() bool {
+		release, err := s.reserve(waiting)
+		if err != nil {
+			return false
+		}
+		defer release()
+		end := int(next.Add(int64(turn)))
+		if end >= len(hashes) {
+			taken()
+		}
+		if end-turn >= len(hashes) {
+			return false
+		}
+		tx, err := s.begin(ctx)
+		if err != nil {
+			return false
+		}
+		defer rollback(tx)
+		for _, h := range hashes[end-turn : min(end, len(hashes))] {
+			key := string(h)
+			stamp, ok := stamps[key]
+			if !ok {
+				continue
 			}
-			defer rollback(tx)
-			for i := reader; i < len(hashes); i += prefetchReaders {
-				key := string(hashes[i])
-				stamp, ok := stamps[key]
-				if !ok {
-					continue
-				}
-				src, raw, err := readSource(ctx, tx, hashes[i], false)
-				if err != nil && !errors.Is(err, errSourceTooLarge) {
-					if errors.Is(err, pgx.ErrNoRows) {
-						continue
-					}
-					return
-				}
-				if src.PublicationRevision == stamp.revision {
-					mu.Lock()
-					out[key] = sourceRead{src, raw, err, stamp}
-					mu.Unlock()
-				}
+			src, raw, err := readSource(ctx, tx, h, false)
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue
+			}
+			if err != nil && !errors.Is(err, errSourceTooLarge) {
+				return false
+			}
+			if src.PublicationRevision == stamp.revision {
+				mu.Lock()
+				out[key] = sourceRead{src, raw, err, stamp}
+				mu.Unlock()
+			}
+		}
+		return end < len(hashes)
+	}
+	for range min(prefetchReaders, len(hashes)) {
+		wg.Go(func() {
+			for read() {
 			}
 		})
 	}
@@ -119,6 +151,11 @@ func (s *Store) prefetchSources(ctx context.Context, disc *payloadDiscovery) map
 }
 
 func (s *Store) prefetchHashes(ctx context.Context, disc *payloadDiscovery) ([][]byte, map[string]sourceStamp) {
+	release, err := s.reserve(ctx)
+	if err != nil {
+		return nil, nil
+	}
+	defer release()
 	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, nil
@@ -184,8 +221,9 @@ func (s *Store) prefetchHashes(ctx context.Context, disc *payloadDiscovery) ([][
 	return hashes, stamps
 }
 
-// currentSources keeps the reads whose stamp is unchanged. It runs under the
-// control row, right before the scan uses them.
+// currentSources keeps the reads whose stamp is unchanged. A torrent that is
+// gone or has no revision row has no stamp, so its read is dropped. It runs
+// under the control row, right before the scan uses them.
 func currentSources(ctx context.Context, tx pgx.Tx, reads map[string]sourceRead, hashes [][]byte) (map[string]sourceRead, error) {
 	var wanted [][]byte
 	for _, h := range hashes {
@@ -202,7 +240,8 @@ func currentSources(ctx context.Context, tx pgx.Tx, reads map[string]sourceRead,
 	}
 	out := make(map[string]sourceRead, len(wanted))
 	for _, h := range wanted {
-		if read := reads[string(h)]; now[string(h)] == read.stamp {
+		read := reads[string(h)]
+		if stamp, ok := now[string(h)]; ok && stamp.revision > 0 && stamp == read.stamp {
 			out[string(h)] = read
 		}
 	}
