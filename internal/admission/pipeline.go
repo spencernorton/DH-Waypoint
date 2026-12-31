@@ -152,6 +152,7 @@ type Pipeline struct {
 	committer               AdmitCommitter
 	seedQueuer              ImmediateSeedQueuer
 	tap                     *TelemetryTap
+	refusals                *refusalSampler
 	metrics                 *Metrics
 	logger                  *zap.SugaredLogger
 	savePieces              bool
@@ -203,6 +204,17 @@ func NewPipeline(p PipelineParams) *Pipeline {
 	if saveFilesThreshold == 0 {
 		saveFilesThreshold = 256
 	}
+	// Refusal sampling replaces the ordinary tap, so accepted torrents never
+	// reach the sink in that mode.
+	var (
+		tap      *TelemetryTap
+		refusals *refusalSampler
+	)
+	if p.Config.TelemetrySampleRefusals {
+		refusals = newRefusalSampler(p.Config.TelemetrySinkDir, p.Config.TelemetryMaxBytes, p.Metrics, log)
+	} else {
+		tap = NewTelemetryTap(p.Config.TelemetrySinkDir, p.Config.TelemetryMaxBytes, p.Metrics)
+	}
 	return &Pipeline{
 		cfg:                     p.Config,
 		requireEnglishAudio:     p.RequireEnglishAudio,
@@ -217,7 +229,8 @@ func NewPipeline(p PipelineParams) *Pipeline {
 		mapper:                  p.Mapper,
 		committer:               p.Committer,
 		seedQueuer:              p.SeedQueuer,
-		tap:                     NewTelemetryTap(p.Config.TelemetrySinkDir, p.Config.TelemetryMaxBytes, p.Metrics),
+		tap:                     tap,
+		refusals:                refusals,
 		metrics:                 p.Metrics,
 		logger:                  log,
 		savePieces:              p.SavePieces,
@@ -260,18 +273,40 @@ func (p *Pipeline) Stop() {
 	p.mu.Lock()
 	if !p.started {
 		p.mu.Unlock()
-		if p.tap != nil {
-			p.tap.Close()
-		}
+		p.tap.Close()
+		p.refusals.Close()
 		return
 	}
 	p.started = false
 	close(p.stopCh)
 	p.mu.Unlock()
 	p.wg.Wait()
-	if p.tap != nil {
-		p.tap.Close()
+	p.tap.Close()
+	p.refusals.Close()
+}
+
+// emitRefusal reports one final refusal to whichever telemetry sink is active.
+func (p *Pipeline) emitRefusal(v metainfo.ValidatedInfo, rec TelemetryRecord) {
+	p.tap.Emit(rec)
+	p.sampleRefusal(v, rec)
+}
+
+// sampleRefusal offers one final refusal to the opt-in refusal sampler only.
+func (p *Pipeline) sampleRefusal(v metainfo.ValidatedInfo, rec TelemetryRecord) {
+	p.refusals.Offer(v, rec, func() bool { return p.mayRetainRefusal(v, rec.Stage) })
+}
+
+// mayRetainRefusal repeats the privacy checks right before a refusal is kept
+// with its file list. The local blocklists may have changed while the torrent
+// waited for the processor, and a stage 0 name refusal can stand for a hash
+// the operator excluded.
+func (p *Pipeline) mayRetainRefusal(v metainfo.ValidatedInfo, stage string) bool {
+	// Stage 0 offers the record synchronously just after the identical
+	// privacy gate. Only later stages have waited on external work.
+	if stage != "stage0" && EvaluateStage0(v, p.csam, p.banning, nil, p.cfg.AllowedMediaFamilies).PrivacyExcluded {
+		return false
 	}
+	return !slices.ContainsFunc(csamblocklist.ExpandIdentities(v.Identities, v.Identities.Canonical()), p.namePolicy.ExcludesHash)
 }
 
 // Recheck policy at dispatch, including retries and directly submitted batches.
@@ -293,7 +328,7 @@ func (p *Pipeline) stage0(item *IngestItem) (protocol.InfoHash, Stage0Result) {
 			p.negCache.Put(id, s.Reason, p.negCacheTTL(s.Reason), time.Now())
 		}
 		if !s.PrivacyExcluded {
-			p.tap.Emit(TelemetryRecord{
+			p.emitRefusal(v, TelemetryRecord{
 				Stage: "stage0", Outcome: "drop", Reason: s.Detail, InfoHash: id.String(),
 				Name: v.Info.BestName(), Size: s.TotalSize, FilesCount: s.FilesCount, PrimaryExt: s.PrimaryExt,
 			})
@@ -879,7 +914,7 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, round *
 				p.negCache.Put(c.identity, rejReason, ttl, now)
 			}
 			if !suppressTap {
-				p.tap.Emit(TelemetryRecord{
+				p.emitRefusal(c.item.Validated, TelemetryRecord{
 					Stage:       "stage1",
 					Outcome:     "drop",
 					Reason:      rejDetail,
@@ -944,7 +979,7 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, round *
 				}
 				p.metrics.ObserveStage("stage2", "drop", detail)
 				p.negCache.Put(c.identity, negcache.ReasonUnmapped, negTTL, time.Now())
-				p.tap.Emit(TelemetryRecord{
+				rec := TelemetryRecord{
 					Stage:       "stage2",
 					Outcome:     "drop",
 					Reason:      detail,
@@ -954,7 +989,11 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, round *
 					FilesCount:  c.s0.FilesCount,
 					PrimaryExt:  c.s0.PrimaryExt,
 					ContentType: string(ct),
-				})
+				}
+				p.tap.Emit(rec)
+				if detail != "unmapped_retry_queued" { // not final: the catalogue is asked again
+					p.sampleRefusal(c.item.Validated, rec)
+				}
 				outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage2", Reason: negcache.ReasonUnmapped, Detail: detail}
 			} else {
 				p.metrics.ObserveStage("stage2", "defer", "mapper_error")
@@ -963,9 +1002,25 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, round *
 			}
 			continue
 		}
+		mappedRefusal := func(stage, reason string) TelemetryRecord {
+			return TelemetryRecord{
+				Stage:        stage,
+				Outcome:      "drop",
+				Reason:       reason,
+				InfoHash:     c.identity.String(),
+				Name:         commitTorrent.Name,
+				Size:         c.s0.TotalSize,
+				FilesCount:   c.s0.FilesCount,
+				PrimaryExt:   c.s0.PrimaryExt,
+				ContentType:  string(mapped.Content.Type),
+				MappedSource: mapped.Content.Source,
+				MappedID:     mapped.Content.ID,
+			}
+		}
 		if mapped.Content.ID == "" || mapped.Content.Source == "" {
 			p.metrics.ObserveStage("stage2", "drop", "empty_content_id")
 			p.negCache.Put(c.identity, negcache.ReasonUnmapped, 0, time.Now())
+			p.sampleRefusal(c.item.Validated, mappedRefusal("stage2", "empty_content_id"))
 			outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage2", Reason: negcache.ReasonUnmapped, Detail: "empty_content_id"}
 			continue
 		}
@@ -982,19 +1037,9 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, round *
 			}
 			p.metrics.ObserveStage("stage2", "drop", detail)
 			p.negCache.Put(c.identity, negcache.ReasonNonEnglish, p.negCacheTTL(negcache.ReasonNonEnglish), time.Now())
-			p.tap.Emit(TelemetryRecord{
-				Stage:        "stage2",
-				Outcome:      "drop",
-				Reason:       detail,
-				InfoHash:     c.identity.String(),
-				Name:         c.torrent.Name,
-				Size:         c.s0.TotalSize,
-				FilesCount:   c.s0.FilesCount,
-				PrimaryExt:   c.s0.PrimaryExt,
-				ContentType:  string(mapped.Content.Type),
-				MappedSource: mapped.Content.Source,
-				MappedID:     mapped.Content.ID,
-			})
+			rec := mappedRefusal("stage2", detail)
+			rec.Name = c.torrent.Name
+			p.emitRefusal(c.item.Validated, rec)
 			outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage2", Reason: negcache.ReasonNonEnglish, Detail: detail}
 			continue
 		}
@@ -1009,19 +1054,11 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, round *
 				detail := "curation_" + dec.Reason
 				p.metrics.ObserveStage("stage2", "drop", detail)
 				p.negCache.Put(c.identity, dec.NegCache, p.negCacheTTL(dec.NegCache), time.Now())
-				p.tap.Emit(TelemetryRecord{
-					Stage:        "stage2",
-					Outcome:      "drop",
-					Reason:       detail,
-					InfoHash:     c.identity.String(),
-					Name:         commitTorrent.Name,
-					Size:         c.s0.TotalSize,
-					FilesCount:   c.s0.FilesCount,
-					PrimaryExt:   c.s0.PrimaryExt,
-					ContentType:  string(mapped.Content.Type),
-					MappedSource: mapped.Content.Source,
-					MappedID:     mapped.Content.ID,
-				})
+				rec := mappedRefusal("stage2", detail)
+				p.tap.Emit(rec)
+				if dec.Reason != "blocked_tmdb_id" { // the operator blocked this title
+					p.sampleRefusal(c.item.Validated, rec)
+				}
 				outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage2", Reason: dec.NegCache, Detail: detail}
 				continue
 			}
@@ -1038,6 +1075,7 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, round *
 			if adultBlocked {
 				p.metrics.ObserveStage("stage2", "drop", adultDetail)
 				p.negCache.Put(c.identity, negcache.ReasonAdult, p.negCacheTTL(negcache.ReasonAdult), time.Now())
+				p.sampleRefusal(c.item.Validated, mappedRefusal("stage2", adultDetail))
 				outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage2", Reason: negcache.ReasonAdult, Detail: adultDetail}
 				continue
 			}
@@ -1086,10 +1124,12 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, round *
 					p.metrics.ObserveStage3AudioReject("unknown")
 				}
 				p.negCache.Put(c.identity, negcache.ReasonNonEnglish, 0, time.Now())
+				p.sampleRefusal(c.item.Validated, mappedRefusal("stage3", "release_audio_rejected"))
 				outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage3", Reason: negcache.ReasonNonEnglish, Detail: "release_audio_rejected"}
 			} else if errors.Is(err, ErrReleaseTextLangRejected) {
 				p.metrics.ObserveStage("stage3", "drop", "release_text_lang_rejected")
 				p.negCache.Put(c.identity, negcache.ReasonNonEnglish, 0, time.Now())
+				p.sampleRefusal(c.item.Validated, mappedRefusal("stage3", "release_text_lang_rejected"))
 				outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage3", Reason: negcache.ReasonNonEnglish, Detail: "release_text_lang_rejected"}
 			} else {
 				p.metrics.ObserveStage("stage3", "defer", "commit_error")

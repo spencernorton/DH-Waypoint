@@ -1,5 +1,10 @@
 # Changelog
 
+## 7.9.0 — 2026-12-31
+
+- Add [optional sampling of final admission refusals](docs/configuration.md#refusal-samples). Use the random sample to estimate refusal rates and the extra examples to investigate uncommon reasons. Stored records include original file paths and sizes. Treat the directory as private.
+- Sampling is off by default. The ordinary telemetry stream, admission decisions and database schema are unchanged. Upgrade the backend and search service together.
+
 ## 7.8.5 — 2026-12-30
 
 - Keep completed processor reviews through temporary database lock conflicts. Preserve catalogue terms and external IDs when a processor fills missing release details.
