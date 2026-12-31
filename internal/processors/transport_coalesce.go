@@ -10,11 +10,12 @@ import (
 	"time"
 
 	v1 "github.com/spencernorton/DH-Waypoint/processorapi/v1"
+	v2 "github.com/spencernorton/DH-Waypoint/processorapi/v2"
 )
 
 const (
-	// coalesceRequests is how many batch calls one endpoint gets at a time:
-	// one to work on and one ready to follow.
+	// coalesceRequests is how many batch calls one queue has under way at a
+	// time: one to work on and one ready to follow.
 	coalesceRequests = 2
 	// coalesceQuick bounds how long a batch should take and how long a job waits
 	// for one before it goes out alone. See quick.
@@ -34,10 +35,15 @@ var errSendAlone = errors.New("send_alone")
 // batch calls. Every step keeps its own lease, deadline, attempt and result: if
 // a batch fails as a whole or refuses an item, the step sends its own request.
 // An endpoint without the batch call gets the same requests as before.
+//
+// Jobs of the v1 and v2 contracts have separate queues and batch calls. A
+// failed v2 batch is stricter, see again: only a refused one is sent again job
+// by job, not one that timed out, met a limit or got an unusable answer.
 type coalescer struct {
-	rest   time.Duration // coalesceRest outside tests
-	mu     sync.Mutex
-	queues map[coalesceKey]*coalesceQueue
+	rest     time.Duration // coalesceRest outside tests
+	mu       sync.Mutex
+	queues   map[coalesceKey]*coalesceQueue // v1
+	queuesV2 map[coalesceKeyV2]*coalesceQueue
 }
 
 type coalesceKey struct {
@@ -45,9 +51,17 @@ type coalesceKey struct {
 	endpoint, auth string
 }
 
+// coalesceKeyV2 has the processor too, because the response to a v2 batch names
+// one processor for all of its jobs.
+type coalesceKeyV2 struct {
+	coalesceKey
+	processor v1.Identity
+}
+
 type coalesceQueue struct {
 	key        coalesceKey
-	proven     bool // the endpoint answers batch calls
+	contract   string // of all jobs in the queue; v1 if empty
+	proven     bool   // the endpoint answers batch calls
 	probing    bool
 	alone      int           // single requests under way
 	batches    int           // batch calls under way
@@ -66,24 +80,34 @@ type coalesceItem struct {
 }
 
 func newCoalescer() *coalescer {
-	return &coalescer{rest: coalesceRest, queues: map[coalesceKey]*coalesceQueue{}}
+	return &coalescer{rest: coalesceRest, queues: map[coalesceKey]*coalesceQueue{}, queuesV2: map[coalesceKeyV2]*coalesceQueue{}}
+}
+
+// queue returns the queue for jobs like j. The caller holds the lock.
+func (c *coalescer) queue(key coalesceKey, j v1.Job) *coalesceQueue {
+	if j.Contract == v2.Contract {
+		k := coalesceKeyV2{key, j.Processor}
+		if c.queuesV2[k] == nil {
+			c.queuesV2[k] = &coalesceQueue{key: key, contract: v2.Contract}
+		}
+		return c.queuesV2[k]
+	}
+	if c.queues[key] == nil {
+		c.queues[key] = &coalesceQueue{key: key, contract: v1.Contract}
+	}
+	return c.queues[key]
 }
 
 // Process returns what Transport.Process returns for this job.
 func (c *coalescer) Process(ctx context.Context, t *Transport, endpoint, auth string, j v1.Job) (v1.Result, error) {
 	var item *coalesceItem
-	if j.Contract == v1.Contract && !t.sendsAlone(endpoint) && validateJob(j) == nil {
+	if !t.sendsAlone(endpoint, j.Contract) && validateJob(j) == nil {
 		if raw, err := json.Marshal(j); err == nil && len(raw) <= v1.MaxBody {
 			item = &coalesceItem{ctx: ctx, job: j, size: len(raw) + 1, done: make(chan BatchOutcome, 1)}
 		}
 	}
-	key := coalesceKey{t, endpoint, auth}
 	c.mu.Lock()
-	q := c.queues[key]
-	if q == nil {
-		q = &coalesceQueue{key: key}
-		c.queues[key] = q
-	}
+	q := c.queue(coalesceKey{t, endpoint, auth}, j)
 	// Until a batch call has worked, one job at a time tries it, in a batch of
 	// its own, and only while other requests are under way.
 	probe := !q.proven && !q.probing && q.alone > 0
@@ -184,40 +208,71 @@ func (c *coalescer) send(q *coalesceQueue, items []*coalesceItem, clean bool) {
 		})()
 	}
 	start := time.Now()
-	outcomes, err := q.key.transport.sendBatch(ctx, q.key.endpoint, q.key.auth, jobs)
+	sendBatch := q.key.transport.sendBatch
+	if q.contract == v2.Contract {
+		sendBatch = q.key.transport.sendBatchV2
+	}
+	outcomes, err := sendBatch(ctx, q.key.endpoint, q.key.auth, jobs)
 
 	c.mu.Lock()
 	refused := c.record(q, len(items), time.Since(start), clean, err)
 	c.mu.Unlock()
 	for i, item := range items {
 		switch {
-		case err == nil && !errors.Is(outcomes[i].Err, errBadRequest):
-			item.done <- outcomes[i]
-		case IsRateLimited(err):
-			// Sending the jobs again one by one would ignore the limit.
-			item.done <- BatchOutcome{Err: err}
-		default:
-			// A job refused with 400 may need the strict v1 form.
+		case err != nil:
+			item.done <- BatchOutcome{Err: q.again(err)}
+		case q.contract != v2.Contract && errors.Is(outcomes[i].Err, errBadRequest):
+			// A v1 job refused with 400 may need the strict v1 form.
 			item.done <- BatchOutcome{Err: errSendAlone}
+		default:
+			item.done <- outcomes[i]
 		}
 	}
+	unsent := errSendAlone
+	if q.contract == v2.Contract && IsTransportUnavailable(err) {
+		// All of them at once would hit an endpoint that is down or throttling.
+		unsent = err
+	}
 	for _, item := range refused {
-		item.done <- BatchOutcome{Err: errSendAlone}
+		item.done <- BatchOutcome{Err: unsent}
 	}
 }
 
+// again returns errSendAlone if the jobs of a batch that failed with err should
+// go out one by one, or else the error for their steps.
+func (q *coalesceQueue) again(err error) error {
+	if q.contract == v2.Contract {
+		// Only if the endpoint has no batch call or refused this one.
+		if errors.Is(err, errNotFound) || errors.Is(err, errBadRequest) {
+			return errSendAlone
+		}
+		return err
+	}
+	if IsRateLimited(err) {
+		// Sending the jobs again one by one would ignore the limit.
+		return err
+	}
+	return errSendAlone
+}
+
 // record updates the queue after a batch call of n jobs and starts the next.
-// It returns the waiting jobs if they have to go out one by one. clean means
-// that no single request was under way that could have delayed the call.
+// It returns the waiting jobs if no batch is to take them. clean means that no
+// single request was under way that could have delayed the call.
 func (c *coalescer) record(q *coalesceQueue, n int, took time.Duration, clean bool, err error) []*coalesceItem {
 	q.batches--
 	q.probing = false
 	switch {
+	case q.contract == v2.Contract && IsRateLimited(err):
+		// The waiting jobs would meet the same limit. Later ones still go in
+		// batches, which are fewer requests than single ones.
+		refused := q.waiting
+		q.waiting = nil
+		return refused
 	case err == nil && c.resize(q, n, took, clean), IsRateLimited(err):
 		c.start(q)
 		return nil
 	case errors.Is(err, errNotFound):
-		q.key.transport.noBatch(q.key.endpoint)
+		q.key.transport.noBatch(q.key.endpoint, q.contract)
 		q.aloneUntil = time.Now().Add(q.key.transport.effectiveStrictTTL())
 	default:
 		// The endpoint is slow, or it or one of the jobs breaks batches. For a

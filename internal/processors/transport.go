@@ -469,7 +469,7 @@ type BatchOutcome struct {
 // If the processor endpoint does not implement /v1/process_batch (HTTP 404),
 // the unsupported status is cached for the strict fallback TTL and jobs fall
 // back transparently to sequential Transport.Process calls. Jobs of the v2
-// contract, which has no batch call, are sent one by one.
+// contract are sent one by one; only the coalescer uses the v2 batch call.
 func (t *Transport) ProcessBatch(ctx context.Context, endpoint, auth string, jobs []v1.Job) ([]BatchOutcome, error) {
 	if len(jobs) == 0 {
 		return nil, nil
@@ -484,7 +484,7 @@ func (t *Transport) ProcessBatch(ctx context.Context, endpoint, auth string, job
 
 	outcomes := make([]BatchOutcome, len(jobs))
 	// Fast-path fallback if we recently saw 404 on /v1/process_batch for this endpoint.
-	cacheKey := "nobatch:" + endpoint
+	cacheKey := noBatchKey(endpoint, v1.Contract)
 	if val, ok := t.strictEndpoints.Load(cacheKey); ok {
 		if until, ok := val.(time.Time); ok && time.Now().Before(until) {
 			return t.processBatchSequential(ctx, endpoint, auth, jobs), nil
@@ -523,7 +523,7 @@ func (t *Transport) ProcessBatch(ctx context.Context, endpoint, auth string, job
 
 	sent, err := t.sendBatch(ctx, endpoint, auth, validJobs)
 	if errors.Is(err, errNotFound) {
-		t.noBatch(endpoint)
+		t.noBatch(endpoint, v1.Contract)
 		sent, err = t.processBatchSequential(ctx, endpoint, auth, validJobs), nil
 	}
 	if err != nil {
@@ -576,14 +576,71 @@ func (t *Transport) sendBatch(ctx context.Context, endpoint, auth string, jobs [
 	return outcomes, nil
 }
 
-func (t *Transport) noBatch(endpoint string) {
-	t.strictEndpoints.Store("nobatch:"+endpoint, time.Now().Add(t.effectiveStrictTTL()))
+// sendBatchV2 is sendBatch for valid v2 jobs of one processor. Every result has
+// to state the binding of the job in its place. One that does not makes the
+// whole response unusable, because it answers other jobs than those sent.
+func (t *Transport) sendBatchV2(ctx context.Context, endpoint, auth string, jobs []v1.Job) ([]BatchOutcome, error) {
+	var resp v2.BatchResponse
+	if err := t.callBatch(ctx, endpoint, auth, "/v2/process_batch", v2.BatchRequest{Contract: v2.Contract, Jobs: jobs}, &resp); err != nil {
+		return nil, err
+	}
+	if err := resp.Validate(jobs); err != nil {
+		return nil, err
+	}
+	outcomes := make([]BatchOutcome, len(jobs))
+	for i, item := range resp.Results {
+		// The same errors as for a single request with this status.
+		if err := transientStatus(item.Status); err != nil {
+			outcomes[i].Err = err
+			continue
+		}
+		if item.Status == http.StatusBadRequest {
+			outcomes[i].Err = errBadRequest
+			continue
+		}
+		if item.Status != http.StatusOK {
+			outcomes[i].Err = errors.New("service_unavailable")
+			continue
+		}
+		var r v1.Result
+		if err := v1.Decode(item.Body, &r); err != nil {
+			outcomes[i].Err = err
+			continue
+		}
+		if r.Binding != jobs[i].Binding {
+			return nil, errors.New("binding_mismatch")
+		}
+		r.FillDefaultBinding(jobs[i]) // only reasons and evidence are left to fill
+		if err := validateResult(r, jobs[i]); err != nil {
+			outcomes[i].Err = err
+			continue
+		}
+		outcomes[i].Result = r
+	}
+	return outcomes, nil
 }
 
-// sendsAlone reports whether endpoint is known to need single requests: it has
-// no batch call, or only takes the strict v1 form.
-func (t *Transport) sendsAlone(endpoint string) bool {
-	for _, key := range []string{"nobatch:" + endpoint, endpoint} {
+// noBatchKey keeps the batch calls of the two contracts apart: an endpoint may
+// have either without the other.
+func noBatchKey(endpoint, contract string) string {
+	if contract == v2.Contract {
+		return "nobatch:v2:" + endpoint
+	}
+	return "nobatch:" + endpoint
+}
+
+func (t *Transport) noBatch(endpoint, contract string) {
+	t.strictEndpoints.Store(noBatchKey(endpoint, contract), time.Now().Add(t.effectiveStrictTTL()))
+}
+
+// sendsAlone reports whether endpoint is known to need single requests for jobs
+// of this contract: it has no batch call, or only takes the strict v1 form.
+func (t *Transport) sendsAlone(endpoint, contract string) bool {
+	keys := []string{noBatchKey(endpoint, contract)}
+	if contract == v1.Contract {
+		keys = append(keys, endpoint)
+	}
+	for _, key := range keys {
 		if val, ok := t.strictEndpoints.Load(key); ok {
 			if until, ok := val.(time.Time); ok && time.Now().Before(until) {
 				return true
