@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -101,6 +102,14 @@ type Store struct {
 	// the next lap may start. Only Scan uses them.
 	lap     string
 	lapRest time.Time
+	// Whether the workers need more than the last scan gave them, so that the
+	// next one reads its sources ahead. Only the scan loop uses it.
+	readAhead bool
+	// wake holds one token per queued job, up to one per worker. hungry tells
+	// the scan loop that a worker found the queue empty.
+	wake, hungry chan struct{}
+	requests     *coalescer
+	slots        func() chan struct{} // see reserve
 }
 
 func NewStore(c Config, p lazy.Lazy[*pgxpool.Pool], policy string) (*Store, error) {
@@ -113,7 +122,16 @@ func NewStore(c Config, p lazy.Lazy[*pgxpool.Pool], policy string) (*Store, erro
 	transport.onStrictFallback = func(endpoint string) {
 		metrics.strictFallback.WithLabelValues(endpoint).Inc()
 	}
-	return &Store{dispatch: dispatchOrder{gate: make(chan struct{}, 1)}, plugins: pluginState{gate: make(chan struct{}, 1)}, pool: p, cfg: c, policy: policy, transport: transport, metrics: metrics, payloadDrainBackoff: defaultPayloadDrainBackoff, scanHold: scanHoldBound}, nil
+	return &Store{dispatch: dispatchOrder{gate: make(chan struct{}, 1)}, plugins: pluginState{gate: make(chan struct{}, 1)}, pool: p, cfg: c, policy: policy, transport: transport, metrics: metrics, payloadDrainBackoff: defaultPayloadDrainBackoff, scanHold: scanHoldBound,
+		wake: make(chan struct{}, c.Concurrency), hungry: make(chan struct{}, 1), requests: newCoalescer(),
+		slots: sync.OnceValue(func() chan struct{} {
+			n := c.Concurrency
+			if pool, err := p.Get(); err == nil {
+				n = min(n, max(1, int(pool.Config().MaxConns)/2))
+			}
+			return make(chan struct{}, n)
+		}),
+	}, nil
 }
 
 // SetLogger attaches a logger for background work (plugin directory
@@ -667,14 +685,6 @@ func (s *Store) Cancel(ctx context.Context, id string) (string, error) {
 	var state string
 	e = p.QueryRow(ctx, `SELECT state FROM processor_jobs WHERE job_id=$1`, id).Scan(&state)
 	return state, e
-}
-func sortFiles(files []v1.File) {
-	sort.Slice(files, func(i, j int) bool {
-		if files[i].Path == files[j].Path {
-			return files[i].Size < files[j].Size
-		}
-		return files[i].Path < files[j].Path
-	})
 }
 func (s *Store) String() string {
 	return fmt.Sprintf("optional processors (capacity %d)", s.cfg.QueueCapacity)

@@ -34,11 +34,7 @@ func (s *Store) Worker() worker.Worker {
 				}
 			}()
 		}
-		launch(s.cfg.PollInterval, func(ctx context.Context) {
-			if _, err := s.Scan(ctx); err != nil {
-				s.metrics.admission.WithLabelValues("unavailable").Inc()
-			}
-		})
+		wg.Go(func() { s.scanLoop(ctx, s.scan) })
 		launch(pluginSyncInterval, func(ctx context.Context) {
 			_ = s.Refresh(ctx)
 			if err := s.SyncPluginDir(ctx); err != nil {
@@ -49,12 +45,7 @@ func (s *Store) Worker() worker.Worker {
 			s.updateGauges(ctx)
 		})
 		for range s.cfg.Concurrency {
-			var failures stepFailures
-			launch(s.cfg.PollInterval, func(ctx context.Context) {
-				if err := drain(ctx, s.RunOne); err != nil {
-					failures.note(s.log(), err, time.Now())
-				}
-			})
+			wg.Go(func() { s.stepLoop(ctx, s.RunOne) })
 		}
 		return nil
 	}, OnStop: func(ctx context.Context) error {
@@ -71,6 +62,89 @@ func (s *Store) Worker() worker.Worker {
 			return ctx.Err()
 		}
 	}})
+}
+
+// shortQueue is the number of open jobs below which scans hurry. A longer queue
+// than the workers need would only make new torrents wait behind old ones.
+func (s *Store) shortQueue() int {
+	return min(2*s.cfg.ScanBatch, 8*s.cfg.Concurrency)
+}
+
+// scanLoop scans once per poll interval. A scan that queued work and left some
+// behind is followed early: after a pause while the queue is short, and once a
+// worker has emptied it while it is a little longer. Otherwise the tick decides.
+func (s *Store) scanLoop(ctx context.Context, scan func(context.Context, *scanReport) (int, error)) {
+	tick := time.NewTicker(s.cfg.PollInterval)
+	defer tick.Stop()
+	for {
+		var report scanReport
+		admitted, err := scan(ctx, &report)
+		if err != nil {
+			s.metrics.admission.WithLabelValues("unavailable").Inc()
+		}
+		backlog := err == nil && admitted > 0 && report.more
+		if !backlog || report.open >= s.shortQueue() {
+			var hungry <-chan struct{}
+			if backlog && report.open < 4*s.cfg.ScanBatch {
+				select {
+				case <-s.hungry: // from before this scan
+				default:
+				}
+				hungry = s.hungry
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				continue
+			case <-hungry:
+				s.readAhead = true
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(report.pause()):
+		}
+		tick.Reset(s.cfg.PollInterval)
+	}
+}
+
+// stepLoop runs ready steps, then waits for newly queued jobs or the tick,
+// which also finds due retries and work queued by other processes. After a
+// failed step only the tick counts, so failing work keeps its pace.
+func (s *Store) stepLoop(ctx context.Context, step func(context.Context) (bool, error)) {
+	tick := time.NewTicker(s.cfg.PollInterval)
+	defer tick.Stop()
+	var failures stepFailures
+	for {
+		wake := s.wake
+		if err := drain(ctx, step); err != nil {
+			failures.note(s.log(), err, time.Now())
+			wake = nil
+		} else {
+			select {
+			case s.hungry <- struct{}{}:
+			default:
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		case <-wake:
+		}
+	}
+}
+
+func (s *Store) wakeWorkers(jobs int) {
+	for range min(jobs, cap(s.wake)) {
+		select {
+		case s.wake <- struct{}{}:
+		default:
+			return
+		}
+	}
 }
 
 // drain runs ready steps back to back while they succeed, so a full queue is

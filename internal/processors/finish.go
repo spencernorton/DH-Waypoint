@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	// finishAttemptTimeout bounds one transaction, and with it how long the
-	// registry and job locks are held.
+	// finishAttemptTimeout is the initial transaction budget. After a local
+	// timeout the worker may use the rest of finishWindow on its next try.
 	finishAttemptTimeout = 2 * time.Second
 	// finishLockTimeout bounds the wait for each source row lock. It ends a
 	// blocked attempt with a server error, which releases the registry lock
@@ -74,6 +74,7 @@ func (s *Store) Finish(ctx context.Context, l Lease, j v1.Job, r v1.Result, disp
 	for pause := finishPause; ; pause = min(2*pause, finishPauseMax) {
 		bounded, cancel := context.WithDeadline(ctx, limit)
 		commit, err := s.finishOnce(bounded, l, j, r, dispatched, doubt)
+		timedOut := errors.Is(bounded.Err(), context.DeadlineExceeded)
 		cancel()
 		if err == nil {
 			s.finished(ctx, l, commit, commit == doubt)
@@ -90,7 +91,11 @@ func (s *Store) Finish(ctx context.Context, l Lease, j v1.Job, r v1.Result, disp
 			select {
 			case <-ctx.Done():
 			case <-time.After(pause):
-				if limit = time.Now().Add(finishAttemptTimeout); limit.After(deadline) {
+				// Repeating a fixed two-second deadline can starve a large
+				// release forever. The next attempt still takes fresh locks
+				// and rechecks authority. Leave the lock timeout and the
+				// original lease reserve and total retry window intact.
+				if limit = time.Now().Add(finishAttemptTimeout); timedOut || limit.After(deadline) {
 					limit = deadline
 				}
 				continue

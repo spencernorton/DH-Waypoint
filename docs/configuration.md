@@ -137,7 +137,7 @@ own inference runtimes, prompts, credentials, caches and budgets. See
 | `PROCESSORS_RETAINED_JOBS` | `10000` | Maximum retained optional jobs. Oldest terminal history is evicted within bounded admission to make room; live jobs are retained. |
 | `PROCESSORS_REQUEST_TIMEOUT` | `10s` | Hard request deadline; allowed 100ms–60s. |
 | `PROCESSORS_MAX_ATTEMPTS` | `3` | Per-step dispatch limit, at most 5. Apply-mode policy failures remain deferred after each bounded retry group with a 30s cooldown. |
-| `PROCESSORS_POLL_INTERVAL` | `1s` | Optional admission/worker cadence. A worker runs ready steps back to back while they succeed, settles stale leases without waiting, and waits one interval when the queue is empty or a step fails. |
+| `PROCESSORS_POLL_INTERVAL` | `1s` | Idle admission and worker cadence. A low queue can trigger an earlier catch-up scan. A worker runs ready steps back to back while they succeed, settles stale leases without waiting, and waits one interval when the queue is empty or a step fails. |
 | `PROCESSORS_SCAN_BATCH` | `32` | Maximum existing torrents one catch-up scan queues, at most 256. Each scan checks up to 500. |
 | `PROCESSORS_RETENTION` | `168h` | Terminal job retention, at most 30 days. |
 
@@ -146,6 +146,24 @@ must include it once when migrating the core. Registrations are stored in
 PostgreSQL and discovered without a subsequent restart. The core and optional
 queues have independent worker slots. Transport authentication references
 `DH_WAYPOINT_PROCESSOR_TOKEN_*`; no credential value is returned by the registry.
+
+### Concurrent review
+
+A processor may implement `POST /v1/process_batch` or `POST /v2/process_batch`
+for its contract. Each request contains up to 32 jobs. A v2 response must echo
+the processor identity and each full job binding in request order. The first
+batch tests the endpoint with one job. An unsupported endpoint receives
+individual calls. The worker remembers a missing route for 15 minutes.
+
+Concurrency is a limit across workers. It includes time waiting for requests
+at busy services. Monitor request deadlines, retry counts and search latency
+when raising it. At most half the database pool is used for long worker
+transactions. The default is unchanged.
+
+Stored review inputs use the file indices from the torrent. File checks see
+the full list in its original order. Only movies and TV shows can carry the
+additional passive DVD, subtitle, audio, reconstruction and archive.org
+metadata files accepted by publication review.
 
 ## Required publication review
 

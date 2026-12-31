@@ -43,8 +43,18 @@ type Lease struct {
 // The control row serializes admission across replicas. With no enabled service
 // it performs no catalogue scan and makes no network request.
 func (s *Store) Scan(ctx context.Context) (int, error) {
+	return s.scan(ctx, &scanReport{})
+}
+
+func (s *Store) scan(ctx context.Context, report *scanReport) (int, error) {
 	s.pruneOutbox(ctx)
 	payloadDisc := s.discoverPayloadPriority(ctx)
+	// Reading ahead admits more, so it is only for workers that need more.
+	var reads map[string]sourceRead
+	if s.readAhead {
+		reads = s.prefetchSources(ctx, payloadDisc)
+	}
+	s.readAhead = false
 	ctx, c := context.WithTimeout(ctx, 2*time.Second)
 	defer c()
 	tx, e := s.begin(ctx)
@@ -57,6 +67,7 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 		return 0, e
 	}
 	locked := time.Now()
+	defer func() { report.held = time.Since(locked) }()
 	if s.publication.RequiredProcessor != "" {
 		var configured string
 		if e = tx.QueryRow(ctx, `SELECT publication_policy FROM processor_control WHERE singleton`).Scan(&configured); e != nil {
@@ -109,7 +120,7 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 	// without moving the catalogue catch-up cursor past unrelated torrents.
 	priority := map[string]bool{}
 	var hashes [][]byte
-	rows, e := tx.Query(ctx, `SELECT info_hash FROM processor_reprocess_requests WHERE state='ready' ORDER BY created_at LIMIT $1`, min(16, capacity))
+	rows, e := tx.Query(ctx, scanRequestedSQL, min(16, capacity))
 	if e != nil {
 		return 0, e
 	}
@@ -127,16 +138,13 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 		return 0, e
 	}
 	requested := len(hashes)
+	report.more = requested == min(16, capacity)
 	// Freshly crawled (<24h) pending releases get true priority newest-first
 	// and can claim up to the full available capacity (including reserved fresh
 	// headroom) without an artificial 50% cap.
 	if freshLimit := max(0, capacity-len(hashes)); freshLimit > 0 {
-		rows, e = tx.Query(ctx, `SELECT p.info_hash FROM processor_publication_pending p
- JOIN torrents t ON t.info_hash=p.info_hash
- WHERE t.created_at>now()-interval '24 hours'
- AND EXISTS(SELECT 1 FROM torrent_contents c WHERE c.info_hash=p.info_hash)
- AND NOT EXISTS(SELECT 1 FROM processor_reprocess_requests r WHERE r.info_hash=p.info_hash AND r.state='waiting_core')
- ORDER BY p.enqueued_at DESC,p.info_hash DESC LIMIT $1`, freshLimit)
+		found := 0
+		rows, e = tx.Query(ctx, scanFreshSQL, freshLimit)
 		if e != nil {
 			return 0, e
 		}
@@ -146,6 +154,7 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 				rows.Close()
 				return 0, e
 			}
+			found++
 			if !priority[string(h)] {
 				hashes = append(hashes, h)
 				priority[string(h)] = true
@@ -155,18 +164,15 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 		if e = rows.Err(); e != nil {
 			return 0, e
 		}
+		report.more = report.more || found == freshLimit
 	}
 	freshChanged := len(hashes)
 	// Older (>=24h) pending source changes precede linear hash-order catch-up
 	// while respecting the reserved fresh headroom and keeping half of
 	// remaining backfill budget for catch-up.
 	if olderLimit := min(16, max(0, (backfillCap-len(hashes)+1)/2)); olderLimit > 0 {
-		rows, e = tx.Query(ctx, `SELECT p.info_hash FROM processor_publication_pending p
- JOIN torrents t ON t.info_hash=p.info_hash
- WHERE t.created_at<=now()-interval '24 hours'
- AND EXISTS(SELECT 1 FROM torrent_contents c WHERE c.info_hash=p.info_hash)
- AND NOT EXISTS(SELECT 1 FROM processor_reprocess_requests r WHERE r.info_hash=p.info_hash AND r.state='waiting_core')
- ORDER BY p.enqueued_at,p.info_hash LIMIT $1`, olderLimit)
+		found := 0
+		rows, e = tx.Query(ctx, scanOlderSQL, olderLimit)
 		if e != nil {
 			return 0, e
 		}
@@ -176,6 +182,7 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 				rows.Close()
 				return 0, e
 			}
+			found++
 			if !priority[string(h)] {
 				hashes = append(hashes, h)
 				priority[string(h)] = true
@@ -185,6 +192,7 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 		if e = rows.Err(); e != nil {
 			return 0, e
 		}
+		report.more = report.more || found == olderLimit
 	}
 	changed := len(hashes)
 	// Torrents that already hold a valid, unexpired approved PayloadProof but
@@ -225,6 +233,7 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 					payloadAdded++
 				}
 			}
+			report.more = report.more || payloadAdded == payloadLimit
 		}
 	}
 	payloadEnd := len(hashes)
@@ -243,11 +252,15 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 		if due, next, e = s.catchUp(ctx, tx, plan, after, catchUpLimit); e != nil {
 			return 0, e
 		}
+		report.more = report.more || len(due) == catchUpLimit
 		for _, h := range due {
 			if !priority[string(h)] {
 				hashes = append(hashes, h)
 			}
 		}
+	}
+	if reads, e = currentSources(ctx, tx, reads, hashes); e != nil {
+		return 0, e
 	}
 	admitted, bounded, resume := 0, false, after
 	for i := 0; i < len(hashes); i++ {
@@ -298,7 +311,11 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 			}
 			continue
 		}
-		src, raw, err := readSource(ctx, tx, h, false)
+		read, ok := reads[string(h)]
+		if !ok {
+			read.src, read.raw, read.err = readSource(ctx, tx, h, false)
+		}
+		src, raw, err := read.src, read.raw, read.err
 		if errors.Is(err, errSourceTooLarge) {
 			s.metrics.admission.WithLabelValues("oversize").Inc()
 			if _, err = tx.Exec(ctx, `DELETE FROM processor_publication_pending WHERE info_hash=$1 AND source_revision<=$2`, h, src.PublicationRevision); err != nil {
@@ -450,7 +467,11 @@ func (s *Store) Scan(ctx context.Context) (int, error) {
 		}
 	}
 	e = tx.Commit(ctx)
+	report.open = pending + admitted
+	report.more = report.more || bounded || admitted >= min(capacity, backfillCap)
 	if e == nil {
+		s.readAhead = (admitted > 0 || bounded) && report.open < s.shortQueue()
+		s.wakeWorkers(admitted)
 		if ranCatchUp && len(next) == 0 && s.lap == lap {
 			s.lapRest = time.Now().Add(s.catchUpRest())
 		}
@@ -991,25 +1012,193 @@ func (s *Store) discoverPayloadPriority(ctx context.Context) *payloadDiscovery {
 	return disc
 }
 
+var errClaimTrimmed = errors.New("claim_waiters_trimmed")
+
+// Claim leases the next due job, or returns nil if there is none or the
+// capacity is used up.
 func (s *Store) Claim(ctx context.Context) (*Lease, error) {
-	ctx, c := context.WithTimeout(ctx, time.Second)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	turn, c := context.WithTimeout(ctx, time.Second)
 	defer c()
 	// Only the lease reservation is serialized. Other local workers can prepare,
 	// dispatch and apply their own leases without consuming a connection here.
+	// The worker whose turn it is also claims for those that already wait.
+	self := s.dispatch.wait(ctx)
 	select {
 	case s.dispatch.gate <- struct{}{}:
 		defer func() { <-s.dispatch.gate }()
-	case <-ctx.Done():
+	case got := <-self.ch:
+		return s.acceptClaimed(ctx, got)
+	case <-turn.Done():
+		if s.dispatch.leave(self) {
+			return nil, turn.Err()
+		}
+		// Another worker's claim includes this one and ends within its own
+		// second. Wait for its answer so a committed lease is never stranded,
+		// then hand off or requeue it if this caller's context was canceled.
+		got := <-self.ch
+		return s.acceptClaimed(ctx, got)
+	}
+	others, taken := s.dispatch.take(self)
+	if taken {
+		// Another worker's claim includes this one and ends within its own
+		// second. Wait for its answer so a committed lease is never stranded,
+		// then hand off or requeue it if this caller's context was canceled.
+		got := <-self.ch
+		return s.acceptClaimed(ctx, got)
+	}
+	// A cancellation after take must not strand any selected followers.
+	// claimForWaiters filters out canceled members of the batch.
+	batch := make([]*claimWaiter, 1+len(others))
+	batch[0] = self
+	copy(batch[1:], others)
+	leases, e := s.claimForWaiters(batch)
+	return s.distributeClaimed(ctx, others, leases, e)
+}
+
+func (s *Store) acceptClaimed(ctx context.Context, got claimed) (*Lease, error) {
+	if got.lease != nil && errors.Is(ctx.Err(), context.Canceled) {
+		if !s.dispatch.deliver(got.lease) {
+			_ = s.requeueUnusedLease(ctx, *got.lease)
+		}
 		return nil, ctx.Err()
 	}
-	var preferred []string
-	if s.cfg.PreferMappedMedia && s.dispatch.mappedTurn {
+	if got.lease == nil && got.err == nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return got.lease, got.err
+}
+
+func (s *Store) claimForWaiters(batch []*claimWaiter) ([]*Lease, error) {
+	bounded, cancel := batchClaimContext(batch, time.Second)
+	defer cancel()
+	live := func() int {
+		n := 0
+		for _, w := range batch {
+			if w.ctx.Err() == nil {
+				n++
+			}
+		}
+		return n
+	}
+	leases, err := s.claimBatch(bounded, len(batch), live, true)
+	if errors.Is(err, errClaimTrimmed) {
+		n := live()
+		if n == 0 {
+			if cerr := bounded.Err(); cerr != nil {
+				return nil, cerr
+			}
+			return nil, context.Canceled
+		}
+		return s.claimBatch(bounded, n, live, false)
+	}
+	return leases, err
+}
+
+func (s *Store) distributeClaimed(ctx context.Context, others []*claimWaiter, leases []*Lease, e error) (*Lease, error) {
+	if e != nil {
+		for _, other := range others {
+			err := e
+			if cerr := other.ctx.Err(); cerr != nil {
+				err = cerr
+			}
+			other.ch <- claimed{err: err}
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		return nil, e
+	}
+	idx := 0
+	var selfLease *Lease
+	var selfErr error
+	otherLeases := make([]*Lease, len(others))
+	// First satisfy callers whose outer context is still live.
+	if ctx.Err() == nil && idx < len(leases) {
+		selfLease = leases[idx]
+		idx++
+	}
+	for i, other := range others {
+		if other.ctx.Err() == nil && idx < len(leases) {
+			otherLeases[i] = leases[idx]
+			idx++
+		}
+	}
+	// Next hand any surplus committed leases to live waiters already queued.
+	var surplus []*Lease
+	for ; idx < len(leases); idx++ {
+		if !s.dispatch.deliver(leases[idx]) {
+			surplus = append(surplus, leases[idx])
+		}
+	}
+	// A lease already committed before a claim turn's deadline expired (rather
+	// than explicit cancellation) can still be handed to that caller when no
+	// live waiter is queued; RunOne requeues it if its outer context ended,
+	// while direct Claim callers keep committed leases in order.
+	sIdx := 0
+	if selfLease == nil && sIdx < len(surplus) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		selfLease = surplus[sIdx]
+		sIdx++
+	}
+	for i, other := range others {
+		if otherLeases[i] == nil && sIdx < len(surplus) && errors.Is(other.ctx.Err(), context.DeadlineExceeded) {
+			otherLeases[i] = surplus[sIdx]
+			sIdx++
+		}
+	}
+	var unused []*Lease
+	if sIdx < len(surplus) {
+		unused = append(unused, surplus[sIdx:]...)
+	}
+	if selfLease != nil && errors.Is(ctx.Err(), context.Canceled) {
+		if !s.dispatch.deliver(selfLease) {
+			unused = append(unused, selfLease)
+		}
+		selfLease = nil
+	}
+	if selfLease == nil {
+		selfErr = ctx.Err()
+	}
+	for i, other := range others {
+		if otherLeases[i] != nil {
+			other.ch <- claimed{lease: otherLeases[i]}
+		} else {
+			other.ch <- claimed{err: other.ctx.Err()}
+		}
+	}
+	if len(unused) > 0 {
+		s.requeueUnusedLeases(ctx, unused)
+	}
+	return selfLease, selfErr
+}
+
+// claim leases up to n jobs in one transaction, each in the order and under the
+// conditions of a claim of its own.
+func (s *Store) claim(ctx context.Context, n int) ([]*Lease, error) {
+	live := func() int {
+		if ctx.Err() != nil {
+			return 0
+		}
+		return n
+	}
+	return s.claimBatch(ctx, n, live, false)
+}
+
+func (s *Store) claimBatch(ctx context.Context, n int, live func() int, trimOnCancel bool) ([]*Lease, error) {
+	if live() == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, context.Canceled
+	}
+	if s.cfg.PreferMappedMedia && (s.dispatch.mappedTurn || n > 1) {
 		if err := s.loadMappedJobs(ctx); err != nil {
 			// Failure to look up an ordering hint must not stop ordinary review.
 			s.dispatch.mapped = nil
 			s.dispatch.retryAfter = time.Now().Add(max(time.Second, s.cfg.PollInterval))
 		}
-		preferred = s.dispatch.mapped
 	}
 	tx, e := s.begin(ctx)
 	if e != nil {
@@ -1049,11 +1238,72 @@ func (s *Store) Claim(ctx context.Context) (*Lease, error) {
 	if busy >= s.cfg.Concurrency {
 		return nil, tx.Commit(ctx)
 	}
+	// The turns and hints change for good only if the leases are committed.
+	order := s.dispatch.turns
+	order.mapped = slices.Clone(order.mapped)
+	var leases []*Lease
+	limit := min(n, s.cfg.Concurrency-busy)
+	for len(leases) < limit {
+		if len(leases) >= live() {
+			break
+		}
+		l, err := s.claimNext(ctx, tx, epoch, order)
+		if errors.Is(err, pgx.ErrNoRows) {
+			order.mapped = nil
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		leases = append(leases, l)
+		if s.cfg.PreferMappedMedia {
+			order.claimed(l.ID)
+		}
+	}
+	want := live()
+	if len(leases) == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if want == 0 {
+			return nil, context.Canceled
+		}
+		if e = tx.Commit(ctx); e != nil {
+			return nil, e
+		}
+		s.dispatch.turns = order
+		return nil, nil
+	}
+	// Never commit leases if every caller in this claim already canceled.
+	if want == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, context.Canceled
+	}
+	if trimOnCancel && want+s.dispatch.liveWaiting() < len(leases) {
+		return nil, errClaimTrimmed
+	}
+	// Ending the wait for this commit would leave leases that nobody holds.
+	commit, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	if e = tx.Commit(commit); e != nil {
+		return nil, e
+	}
+	s.dispatch.turns = order
+	return leases, nil
+}
+
+func (s *Store) claimNext(ctx context.Context, tx pgx.Tx, epoch int64, order turns) (*Lease, error) {
+	var preferred []string
+	if s.cfg.PreferMappedMedia && order.mappedTurn {
+		preferred = order.mapped
+	}
 	var l Lease
 	var ib, pb, rb, saved []byte
 	duration := s.cfg.RequestTimeout + 5*time.Second
 	l.deadline = time.Now().Add(duration)
-	e = tx.QueryRow(ctx, `WITH preferred AS (
+	e := tx.QueryRow(ctx, `WITH preferred AS (
  SELECT job_id FROM processor_jobs WHERE job_id=ANY($3::text[]) AND epoch=$2
  AND state IN('queued','deferred') AND available_at<=statement_timestamp()
  ORDER BY available_at,created_at,job_id LIMIT 1 FOR UPDATE SKIP LOCKED
@@ -1062,10 +1312,6 @@ func (s *Store) Claim(ctx context.Context) (*Lease, error) {
  (SELECT job_id FROM processor_jobs WHERE state IN('queued','deferred') AND available_at<=statement_timestamp() AND epoch=$2
  ORDER BY available_at,created_at,job_id LIMIT 1 FOR UPDATE SKIP LOCKED))
  RETURNING job_id,info_hash,input_revision,pipeline_revision,epoch,lease_generation,input,source,plan,results,step,step_attempts,available_at,publication_revision,created_at,prepared_job->'finish_pending'`, duration.String(), epoch, preferred).Scan(&l.ID, &l.Hash, &l.InputRevision, &l.PipelineRevision, &l.Epoch, &l.Generation, &ib, &l.Source, &pb, &rb, &l.Step, &l.StepAttempts, &l.AvailableAt, &l.PublicationRevision, &l.CreatedAt, &saved)
-	if errors.Is(e, pgx.ErrNoRows) {
-		s.dispatch.mapped = nil
-		return nil, tx.Commit(ctx)
-	}
 	if e != nil {
 		return nil, e
 	}
@@ -1082,12 +1328,6 @@ func (s *Store) Claim(ctx context.Context) (*Lease, error) {
 		if json.Unmarshal(saved, &pending) == nil {
 			l.pending = &pending
 		}
-	}
-	if e = tx.Commit(ctx); e != nil {
-		return nil, e
-	}
-	if s.cfg.PreferMappedMedia {
-		s.dispatch.claimed(l.ID)
 	}
 	return &l, nil
 }
@@ -1164,6 +1404,11 @@ func (s *Store) matchesStepSelector(l Lease) (bool, error) {
 // held across the service call. Stable step IDs are reused on every retry.
 func (s *Store) Prepare(ctx context.Context, l Lease) (v1.Job, error) {
 	step := l.Plan.Steps[l.Step]
+	release, e := s.reserve(ctx)
+	if e != nil {
+		return v1.Job{}, e
+	}
+	defer release()
 	tx, e := s.begin(ctx)
 	if e != nil {
 		return v1.Job{}, e
@@ -1257,6 +1502,11 @@ func (s *Store) Prepare(ctx context.Context, l Lease) (v1.Job, error) {
 	return j, tx.Commit(ctx)
 }
 func (s *Store) startAttempt(ctx context.Context, l Lease) error {
+	release, e := s.reserve(ctx)
+	if e != nil {
+		return e
+	}
+	defer release()
 	tx, e := s.begin(ctx)
 	if e != nil {
 		return e
@@ -1327,6 +1577,11 @@ func recordAttempt(ctx context.Context, tx pgx.Tx, l Lease, r v1.Result) error {
 // finishOnce is one transaction of Finish. With an error, a non-nil
 // finishCommit means that the commit itself failed and may have landed.
 func (s *Store) finishOnce(ctx context.Context, l Lease, j v1.Job, r v1.Result, dispatched bool, doubt *finishCommit) (*finishCommit, error) {
+	release, e := s.reserve(ctx)
+	if e != nil {
+		return nil, e
+	}
+	defer release()
 	tx, e := s.begin(ctx)
 	if e != nil {
 		return nil, e
@@ -1477,10 +1732,79 @@ func (s *Store) failPreparation(ctx context.Context, l Lease) error {
 	return tx.Commit(ctx)
 }
 
+const requeueUnusedLeaseSQL = `UPDATE processor_jobs SET
+ state=CASE WHEN COALESCE(prepared_job ? 'finish_pending', false) THEN 'deferred' ELSE 'queued' END,
+ reason=CASE WHEN COALESCE(prepared_job ? 'finish_pending', false) THEN 'finish_pending' ELSE reason END,
+ outcome=CASE WHEN COALESCE(prepared_job ? 'finish_pending', false) THEN '' ELSE outcome END,
+ lease_until=NULL
+ WHERE job_id=$1 AND epoch=$2 AND state='leased' AND lease_generation=$3 AND lease_until>clock_timestamp()
+ AND NOT EXISTS(SELECT 1 FROM processor_attempts a WHERE a.job_id=processor_jobs.job_id AND a.lease_generation=processor_jobs.lease_generation)`
+
+// requeueUnusedLease returns a still-valid unused lease to the queue without
+// charging an attempt or preparation failure. It respects epoch, lease
+// generation and expiry fences, refuses to release a lease with a recorded
+// attempt, and preserves any saved finish_pending payload and deferred state.
+func (s *Store) requeueUnusedLease(ctx context.Context, l Lease) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer rollback(tx)
+	var epoch int64
+	if err = tx.QueryRow(ctx, `SELECT epoch FROM processor_control WHERE singleton FOR KEY SHARE`).Scan(&epoch); err != nil {
+		return err
+	}
+	if epoch != l.Epoch {
+		return ErrStale
+	}
+	tag, err := tx.Exec(ctx, requeueUnusedLeaseSQL, l.ID, l.Epoch, l.Generation)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrStale
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) requeueUnusedLeases(ctx context.Context, leases []*Lease) {
+	if len(leases) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return
+	}
+	defer rollback(tx)
+	var epoch int64
+	if err = tx.QueryRow(ctx, `SELECT epoch FROM processor_control WHERE singleton FOR KEY SHARE`).Scan(&epoch); err != nil {
+		return
+	}
+	for _, l := range leases {
+		if l == nil || l.Epoch != epoch {
+			continue
+		}
+		if _, err = tx.Exec(ctx, requeueUnusedLeaseSQL, l.ID, l.Epoch, l.Generation); err != nil {
+			return
+		}
+	}
+	_ = tx.Commit(ctx)
+}
+
 func (s *Store) RunOne(ctx context.Context) (bool, error) {
 	l, e := s.Claim(ctx)
 	if e != nil || l == nil {
 		return false, e
+	}
+	if err := ctx.Err(); err != nil {
+		if requeueErr := s.requeueUnusedLease(ctx, *l); requeueErr != nil && !errors.Is(requeueErr, ErrStale) {
+			err = errors.Join(err, requeueErr)
+		}
+		return false, err
 	}
 	bounded, c := context.WithTimeout(ctx, s.cfg.RequestTimeout)
 	defer c()
@@ -1488,10 +1812,20 @@ func (s *Store) RunOne(ctx context.Context) (bool, error) {
 	if e != nil {
 		if errors.Is(e, ErrStale) || errors.Is(e, pgx.ErrNoRows) {
 			s.abandon(ctx, *l, "source_changed")
+		} else if ctx.Err() != nil {
+			if requeueErr := s.requeueUnusedLease(ctx, *l); requeueErr != nil && !errors.Is(requeueErr, ErrStale) {
+				e = errors.Join(e, requeueErr)
+			}
 		} else if recordErr := s.failPreparation(ctx, *l); recordErr != nil {
 			e = errors.Join(e, recordErr)
 		}
 		return true, fmt.Errorf("prepare processor job: %w", e)
+	}
+	if err := ctx.Err(); err != nil {
+		if requeueErr := s.requeueUnusedLease(ctx, *l); requeueErr != nil && !errors.Is(requeueErr, ErrStale) {
+			err = errors.Join(err, requeueErr)
+		}
+		return true, err
 	}
 	// An earlier lease could not apply this answer. Prepare has rechecked the
 	// authority, and Finish rechecks it again under its locks.
@@ -1514,6 +1848,11 @@ func (s *Store) RunOne(ctx context.Context) (bool, error) {
 	dispatched := l.StepAttempts < s.cfg.MaxAttempts
 	if dispatched {
 		if e = s.startAttempt(bounded, *l); e != nil {
+			if ctx.Err() != nil && !errors.Is(e, ErrStale) {
+				if requeueErr := s.requeueUnusedLease(ctx, *l); requeueErr != nil && !errors.Is(requeueErr, ErrStale) {
+					e = errors.Join(e, requeueErr)
+				}
+			}
 			return true, e
 		}
 		st := l.Plan.Steps[l.Step]
@@ -1523,7 +1862,7 @@ func (s *Store) RunOne(ctx context.Context) (bool, error) {
 		if st.Entry.Driver != "" && st.Entry.Driver != v1.DriverHTTP {
 			result, err = s.processBuiltin(bounded, st.Entry, j)
 		} else {
-			result, err = s.transport.Process(bounded, st.Entry.Endpoint, st.Entry.AuthEnv, j)
+			result, err = s.requests.Process(bounded, s.transport, st.Entry.Endpoint, st.Entry.AuthEnv, j)
 		}
 		if err == nil {
 			cumulative, _ := json.Marshal(append(l.Results, Receipt{Result: result, Candidates: j.Input.Candidates}))

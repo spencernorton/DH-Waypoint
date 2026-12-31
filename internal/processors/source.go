@@ -1,6 +1,7 @@
 package processors
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -283,7 +284,11 @@ func (s source) admittedByNames(p *namepolicy.Policy, hash []byte) bool {
 }
 func (s source) input(hash []byte, policy string, noiseV2 bool) v1.Input {
 	in := v1.Input{InfoHash: hex.EncodeToString(hash), Name: s.Name, Size: s.Size, FileCount: s.FileCount, Extension: s.Extension, Files: []v1.File{}, Candidates: []v1.Candidate{}, PriorResults: []v1.Result{}}
-	for _, f := range s.realFiles() {
+	// The stored source is canonicalized by path. Restore the original
+	// metainfo sequence on a copy before handing it to any processor.
+	files := slices.Clone(s.realFiles())
+	slices.SortStableFunc(files, func(a, b sourceFile) int { return cmp.Compare(a.Index, b.Index) })
+	for _, f := range files {
 		in.Files = append(in.Files, v1.File{Path: f.Path, Size: f.Size})
 	}
 	if s.FilesStatus == "single" && len(in.Files) == 0 {
@@ -291,7 +296,6 @@ func (s source) input(hash []byte, policy string, noiseV2 bool) v1.Input {
 		// name of the file. Send it as for a new find.
 		in.Files = append(in.Files, v1.File{Path: s.Name, Size: s.Size})
 	}
-	sortFiles(in.Files)
 	in.FilesComplete = s.filesComplete()
 	if in.FilesComplete && len(in.Files) != len(s.Files) {
 		// Count what is sent, as for a new find.
