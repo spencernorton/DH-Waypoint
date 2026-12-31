@@ -686,14 +686,6 @@ func (s *Store) Cancel(ctx context.Context, id string) (string, error) {
 	e = p.QueryRow(ctx, `SELECT state FROM processor_jobs WHERE job_id=$1`, id).Scan(&state)
 	return state, e
 }
-func sortFiles(files []v1.File) {
-	sort.Slice(files, func(i, j int) bool {
-		if files[i].Path == files[j].Path {
-			return files[i].Size < files[j].Size
-		}
-		return files[i].Path < files[j].Path
-	})
-}
 func (s *Store) String() string {
 	return fmt.Sprintf("optional processors (capacity %d)", s.cfg.QueueCapacity)
 }
