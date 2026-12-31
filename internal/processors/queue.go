@@ -1012,51 +1012,187 @@ func (s *Store) discoverPayloadPriority(ctx context.Context) *payloadDiscovery {
 	return disc
 }
 
+var errClaimTrimmed = errors.New("claim_waiters_trimmed")
+
 // Claim leases the next due job, or returns nil if there is none or the
 // capacity is used up.
 func (s *Store) Claim(ctx context.Context) (*Lease, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	turn, c := context.WithTimeout(ctx, time.Second)
 	defer c()
 	// Only the lease reservation is serialized. Other local workers can prepare,
 	// dispatch and apply their own leases without consuming a connection here.
 	// The worker whose turn it is also claims for those that already wait.
-	self := s.dispatch.wait()
+	self := s.dispatch.wait(ctx)
 	select {
 	case s.dispatch.gate <- struct{}{}:
 		defer func() { <-s.dispatch.gate }()
-	case got := <-self:
-		return got.lease, got.err
+	case got := <-self.ch:
+		return s.acceptClaimed(ctx, got)
 	case <-turn.Done():
 		if s.dispatch.leave(self) {
 			return nil, turn.Err()
 		}
+		// Another worker's claim includes this one and ends within its own
+		// second. Wait for its answer so a committed lease is never stranded,
+		// then hand off or requeue it if this caller's context was canceled.
+		got := <-self.ch
+		return s.acceptClaimed(ctx, got)
 	}
 	others, taken := s.dispatch.take(self)
 	if taken {
 		// Another worker's claim includes this one and ends within its own
-		// second. Its lease must not be lost, even if this turn has ended.
-		got := <-self
-		return got.lease, got.err
+		// second. Wait for its answer so a committed lease is never stranded,
+		// then hand off or requeue it if this caller's context was canceled.
+		got := <-self.ch
+		return s.acceptClaimed(ctx, got)
 	}
-	bounded, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	leases, e := s.claim(bounded, 1+len(others))
-	for i, other := range others {
-		got := claimed{err: e}
-		if i+1 < len(leases) {
-			got.lease = leases[i+1]
+	// A cancellation after take must not strand any selected followers.
+	// claimForWaiters filters out canceled members of the batch.
+	batch := make([]*claimWaiter, 1+len(others))
+	batch[0] = self
+	copy(batch[1:], others)
+	leases, e := s.claimForWaiters(batch)
+	return s.distributeClaimed(ctx, others, leases, e)
+}
+
+func (s *Store) acceptClaimed(ctx context.Context, got claimed) (*Lease, error) {
+	if got.lease != nil && errors.Is(ctx.Err(), context.Canceled) {
+		if !s.dispatch.deliver(got.lease) {
+			_ = s.requeueUnusedLease(ctx, *got.lease)
 		}
-		other <- got
+		return nil, ctx.Err()
 	}
-	if e != nil || len(leases) == 0 {
+	if got.lease == nil && got.err == nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return got.lease, got.err
+}
+
+func (s *Store) claimForWaiters(batch []*claimWaiter) ([]*Lease, error) {
+	bounded, cancel := batchClaimContext(batch, time.Second)
+	defer cancel()
+	live := func() int {
+		n := 0
+		for _, w := range batch {
+			if w.ctx.Err() == nil {
+				n++
+			}
+		}
+		return n
+	}
+	leases, err := s.claimBatch(bounded, len(batch), live, true)
+	if errors.Is(err, errClaimTrimmed) {
+		n := live()
+		if n == 0 {
+			if cerr := bounded.Err(); cerr != nil {
+				return nil, cerr
+			}
+			return nil, context.Canceled
+		}
+		return s.claimBatch(bounded, n, live, false)
+	}
+	return leases, err
+}
+
+func (s *Store) distributeClaimed(ctx context.Context, others []*claimWaiter, leases []*Lease, e error) (*Lease, error) {
+	if e != nil {
+		for _, other := range others {
+			err := e
+			if cerr := other.ctx.Err(); cerr != nil {
+				err = cerr
+			}
+			other.ch <- claimed{err: err}
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
 		return nil, e
 	}
-	return leases[0], nil
+	idx := 0
+	var selfLease *Lease
+	var selfErr error
+	otherLeases := make([]*Lease, len(others))
+	// First satisfy callers whose outer context is still live.
+	if ctx.Err() == nil && idx < len(leases) {
+		selfLease = leases[idx]
+		idx++
+	}
+	for i, other := range others {
+		if other.ctx.Err() == nil && idx < len(leases) {
+			otherLeases[i] = leases[idx]
+			idx++
+		}
+	}
+	// Next hand any surplus committed leases to live waiters already queued.
+	var surplus []*Lease
+	for ; idx < len(leases); idx++ {
+		if !s.dispatch.deliver(leases[idx]) {
+			surplus = append(surplus, leases[idx])
+		}
+	}
+	// A lease already committed before a claim turn's deadline expired (rather
+	// than explicit cancellation) can still be handed to that caller when no
+	// live waiter is queued; RunOne requeues it if its outer context ended,
+	// while direct Claim callers keep committed leases in order.
+	sIdx := 0
+	if selfLease == nil && sIdx < len(surplus) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		selfLease = surplus[sIdx]
+		sIdx++
+	}
+	for i, other := range others {
+		if otherLeases[i] == nil && sIdx < len(surplus) && errors.Is(other.ctx.Err(), context.DeadlineExceeded) {
+			otherLeases[i] = surplus[sIdx]
+			sIdx++
+		}
+	}
+	var unused []*Lease
+	if sIdx < len(surplus) {
+		unused = append(unused, surplus[sIdx:]...)
+	}
+	if selfLease != nil && errors.Is(ctx.Err(), context.Canceled) {
+		if !s.dispatch.deliver(selfLease) {
+			unused = append(unused, selfLease)
+		}
+		selfLease = nil
+	}
+	if selfLease == nil {
+		selfErr = ctx.Err()
+	}
+	for i, other := range others {
+		if otherLeases[i] != nil {
+			other.ch <- claimed{lease: otherLeases[i]}
+		} else {
+			other.ch <- claimed{err: other.ctx.Err()}
+		}
+	}
+	if len(unused) > 0 {
+		s.requeueUnusedLeases(ctx, unused)
+	}
+	return selfLease, selfErr
 }
 
 // claim leases up to n jobs in one transaction, each in the order and under the
 // conditions of a claim of its own.
 func (s *Store) claim(ctx context.Context, n int) ([]*Lease, error) {
+	live := func() int {
+		if ctx.Err() != nil {
+			return 0
+		}
+		return n
+	}
+	return s.claimBatch(ctx, n, live, false)
+}
+
+func (s *Store) claimBatch(ctx context.Context, n int, live func() int, trimOnCancel bool) ([]*Lease, error) {
+	if live() == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, context.Canceled
+	}
 	if s.cfg.PreferMappedMedia && (s.dispatch.mappedTurn || n > 1) {
 		if err := s.loadMappedJobs(ctx); err != nil {
 			// Failure to look up an ordering hint must not stop ordinary review.
@@ -1106,7 +1242,11 @@ func (s *Store) claim(ctx context.Context, n int) ([]*Lease, error) {
 	order := s.dispatch.turns
 	order.mapped = slices.Clone(order.mapped)
 	var leases []*Lease
-	for range min(n, s.cfg.Concurrency-busy) {
+	limit := min(n, s.cfg.Concurrency-busy)
+	for len(leases) < limit {
+		if len(leases) >= live() {
+			break
+		}
 		l, err := s.claimNext(ctx, tx, epoch, order)
 		if errors.Is(err, pgx.ErrNoRows) {
 			order.mapped = nil
@@ -1119,6 +1259,30 @@ func (s *Store) claim(ctx context.Context, n int) ([]*Lease, error) {
 		if s.cfg.PreferMappedMedia {
 			order.claimed(l.ID)
 		}
+	}
+	want := live()
+	if len(leases) == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if want == 0 {
+			return nil, context.Canceled
+		}
+		if e = tx.Commit(ctx); e != nil {
+			return nil, e
+		}
+		s.dispatch.turns = order
+		return nil, nil
+	}
+	// Never commit leases if every caller in this claim already canceled.
+	if want == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, context.Canceled
+	}
+	if trimOnCancel && want+s.dispatch.liveWaiting() < len(leases) {
+		return nil, errClaimTrimmed
 	}
 	// Ending the wait for this commit would leave leases that nobody holds.
 	commit, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
@@ -1568,10 +1732,79 @@ func (s *Store) failPreparation(ctx context.Context, l Lease) error {
 	return tx.Commit(ctx)
 }
 
+const requeueUnusedLeaseSQL = `UPDATE processor_jobs SET
+ state=CASE WHEN COALESCE(prepared_job ? 'finish_pending', false) THEN 'deferred' ELSE 'queued' END,
+ reason=CASE WHEN COALESCE(prepared_job ? 'finish_pending', false) THEN 'finish_pending' ELSE reason END,
+ outcome=CASE WHEN COALESCE(prepared_job ? 'finish_pending', false) THEN '' ELSE outcome END,
+ lease_until=NULL
+ WHERE job_id=$1 AND epoch=$2 AND state='leased' AND lease_generation=$3 AND lease_until>clock_timestamp()
+ AND NOT EXISTS(SELECT 1 FROM processor_attempts a WHERE a.job_id=processor_jobs.job_id AND a.lease_generation=processor_jobs.lease_generation)`
+
+// requeueUnusedLease returns a still-valid unused lease to the queue without
+// charging an attempt or preparation failure. It respects epoch, lease
+// generation and expiry fences, refuses to release a lease with a recorded
+// attempt, and preserves any saved finish_pending payload and deferred state.
+func (s *Store) requeueUnusedLease(ctx context.Context, l Lease) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer rollback(tx)
+	var epoch int64
+	if err = tx.QueryRow(ctx, `SELECT epoch FROM processor_control WHERE singleton FOR KEY SHARE`).Scan(&epoch); err != nil {
+		return err
+	}
+	if epoch != l.Epoch {
+		return ErrStale
+	}
+	tag, err := tx.Exec(ctx, requeueUnusedLeaseSQL, l.ID, l.Epoch, l.Generation)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrStale
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) requeueUnusedLeases(ctx context.Context, leases []*Lease) {
+	if len(leases) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return
+	}
+	defer rollback(tx)
+	var epoch int64
+	if err = tx.QueryRow(ctx, `SELECT epoch FROM processor_control WHERE singleton FOR KEY SHARE`).Scan(&epoch); err != nil {
+		return
+	}
+	for _, l := range leases {
+		if l == nil || l.Epoch != epoch {
+			continue
+		}
+		if _, err = tx.Exec(ctx, requeueUnusedLeaseSQL, l.ID, l.Epoch, l.Generation); err != nil {
+			return
+		}
+	}
+	_ = tx.Commit(ctx)
+}
+
 func (s *Store) RunOne(ctx context.Context) (bool, error) {
 	l, e := s.Claim(ctx)
 	if e != nil || l == nil {
 		return false, e
+	}
+	if err := ctx.Err(); err != nil {
+		if requeueErr := s.requeueUnusedLease(ctx, *l); requeueErr != nil && !errors.Is(requeueErr, ErrStale) {
+			err = errors.Join(err, requeueErr)
+		}
+		return false, err
 	}
 	bounded, c := context.WithTimeout(ctx, s.cfg.RequestTimeout)
 	defer c()
@@ -1579,10 +1812,20 @@ func (s *Store) RunOne(ctx context.Context) (bool, error) {
 	if e != nil {
 		if errors.Is(e, ErrStale) || errors.Is(e, pgx.ErrNoRows) {
 			s.abandon(ctx, *l, "source_changed")
+		} else if ctx.Err() != nil {
+			if requeueErr := s.requeueUnusedLease(ctx, *l); requeueErr != nil && !errors.Is(requeueErr, ErrStale) {
+				e = errors.Join(e, requeueErr)
+			}
 		} else if recordErr := s.failPreparation(ctx, *l); recordErr != nil {
 			e = errors.Join(e, recordErr)
 		}
 		return true, fmt.Errorf("prepare processor job: %w", e)
+	}
+	if err := ctx.Err(); err != nil {
+		if requeueErr := s.requeueUnusedLease(ctx, *l); requeueErr != nil && !errors.Is(requeueErr, ErrStale) {
+			err = errors.Join(err, requeueErr)
+		}
+		return true, err
 	}
 	// An earlier lease could not apply this answer. Prepare has rechecked the
 	// authority, and Finish rechecks it again under its locks.
@@ -1605,6 +1848,11 @@ func (s *Store) RunOne(ctx context.Context) (bool, error) {
 	dispatched := l.StepAttempts < s.cfg.MaxAttempts
 	if dispatched {
 		if e = s.startAttempt(bounded, *l); e != nil {
+			if ctx.Err() != nil && !errors.Is(e, ErrStale) {
+				if requeueErr := s.requeueUnusedLease(ctx, *l); requeueErr != nil && !errors.Is(requeueErr, ErrStale) {
+					e = errors.Join(e, requeueErr)
+				}
+			}
 			return true, e
 		}
 		st := l.Plan.Steps[l.Step]

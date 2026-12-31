@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -19,7 +20,12 @@ type dispatchOrder struct {
 	leaseProjection bool
 
 	mu      sync.Mutex
-	waiting []chan claimed // workers that want a lease, in order of arrival
+	waiting []*claimWaiter // workers that want a lease, in order of arrival
+}
+
+type claimWaiter struct {
+	ctx context.Context
+	ch  chan claimed
 }
 
 type turns struct {
@@ -37,8 +43,8 @@ type claimed struct {
 // holds up other processes.
 const maxClaims = 8
 
-func (order *dispatchOrder) wait() chan claimed {
-	self := make(chan claimed, 1)
+func (order *dispatchOrder) wait(ctx context.Context) *claimWaiter {
+	self := &claimWaiter{ctx: ctx, ch: make(chan claimed, 1)}
 	order.mu.Lock()
 	defer order.mu.Unlock()
 	order.waiting = append(order.waiting, self)
@@ -46,7 +52,7 @@ func (order *dispatchOrder) wait() chan claimed {
 }
 
 // leave withdraws a worker. It is false if a claim already includes the worker.
-func (order *dispatchOrder) leave(self chan claimed) bool {
+func (order *dispatchOrder) leave(self *claimWaiter) bool {
 	order.mu.Lock()
 	defer order.mu.Unlock()
 	i := slices.Index(order.waiting, self)
@@ -57,18 +63,106 @@ func (order *dispatchOrder) leave(self chan claimed) bool {
 	return true
 }
 
-// take withdraws the worker that will claim and those it claims for. Each of
-// them must then get an answer. It takes nobody if self was taken before.
-func (order *dispatchOrder) take(self chan claimed) (others []chan claimed, taken bool) {
-	if !order.leave(self) {
+// take withdraws the worker that will claim and up to maxClaims-1 live waiters
+// it claims for. Each returned waiter must then get an answer. Waiters whose
+// context is already canceled are answered immediately without claiming a lease
+// for them. It takes nobody if self was taken before or is already canceled.
+func (order *dispatchOrder) take(self *claimWaiter) (others []*claimWaiter, taken bool) {
+	order.mu.Lock()
+	defer order.mu.Unlock()
+	i := slices.Index(order.waiting, self)
+	if i < 0 {
 		return nil, true
+	}
+	order.waiting = slices.Delete(order.waiting, i, i+1)
+	if self.ctx.Err() != nil {
+		return nil, false
+	}
+	consumed := 0
+	for consumed < len(order.waiting) && len(others) < maxClaims-1 {
+		w := order.waiting[consumed]
+		consumed++
+		if err := w.ctx.Err(); err != nil {
+			w.ch <- claimed{err: err}
+			continue
+		}
+		others = append(others, w)
+	}
+	if consumed > 0 {
+		order.waiting = slices.Delete(order.waiting, 0, consumed)
+	}
+	return others, false
+}
+
+// deliver hands an already-committed lease to the oldest live waiter, pruning
+// any canceled waiters ahead of it. It returns false if no live waiter exists.
+func (order *dispatchOrder) deliver(lease *Lease) bool {
+	if lease == nil {
+		return false
 	}
 	order.mu.Lock()
 	defer order.mu.Unlock()
-	n := min(maxClaims-1, len(order.waiting))
-	others = slices.Clone(order.waiting[:n])
-	order.waiting = slices.Delete(order.waiting, 0, n)
-	return others, false
+	consumed := 0
+	delivered := false
+	for consumed < len(order.waiting) {
+		w := order.waiting[consumed]
+		consumed++
+		if err := w.ctx.Err(); err != nil {
+			w.ch <- claimed{err: err}
+			continue
+		}
+		w.ch <- claimed{lease: lease}
+		delivered = true
+		break
+	}
+	if consumed > 0 {
+		order.waiting = slices.Delete(order.waiting, 0, consumed)
+	}
+	return delivered
+}
+
+// liveWaiting reports how many queued waiters still have a live context.
+func (order *dispatchOrder) liveWaiting() int {
+	order.mu.Lock()
+	defer order.mu.Unlock()
+	n := 0
+	for _, w := range order.waiting {
+		if w.ctx.Err() == nil {
+			n++
+		}
+	}
+	return n
+}
+
+// batchClaimContext bounds a shared claim by timeout and cancels early only
+// when every participant context in batch has ended.
+func batchClaimContext(batch []*claimWaiter, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if len(batch) == 1 {
+		return context.WithTimeout(batch[0].ctx, timeout)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	var remaining atomic.Int32
+	remaining.Store(int32(len(batch)))
+	stops := make([]func() bool, 0, len(batch))
+	for _, w := range batch {
+		if w.ctx.Err() != nil {
+			if remaining.Add(-1) == 0 {
+				cancel()
+			}
+			continue
+		}
+		stops = append(stops, context.AfterFunc(w.ctx, func() {
+			if remaining.Add(-1) == 0 {
+				cancel()
+			}
+		}))
+	}
+	return ctx, func() {
+		for _, stop := range stops {
+			stop()
+		}
+		cancel()
+	}
 }
 
 func (order *turns) claimed(id string) {
