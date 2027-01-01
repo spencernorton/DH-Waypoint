@@ -1,5 +1,9 @@
 # Changelog
 
+## 7.10.2 — 2027-01-01
+
+- Check the stored file list before renewing a TV approval. If the list disagrees with the incoming release, roll back that attempt and count it as `file_evidence_inconsistent`. The previous list and review stay in place.
+
 ## 7.10.1 — 2027-01-01
 
 - Avoid checking audio twice when refreshing an existing movie or TV approval. Large file lists could otherwise exhaust every retry.

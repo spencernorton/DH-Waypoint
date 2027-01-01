@@ -159,6 +159,21 @@ free, plus its indexes, plus room for the same amount of write-ahead log. Run it
 at a quiet time. If you drop indexes, do that first, so that the rewrite does not
 have to build them again.
 
+## Conflicting TV file lists
+
+Before renewing an approval for a TV release, admission checks the incoming
+file count, size and ordered paths against the effective stored list. If
+they disagree, the transaction rolls back. The previous review keeps its
+original revision and all existing publication rules still apply. Admission
+does not replace the stored list, add the release to the negative cache or
+schedule a retry for the conflict.
+
+Monitor `dh_waypoint_admission_stage_total{stage="stage3",outcome="drop",reason="file_evidence_inconsistent"}`.
+Compare the original metadata with the stored list before intervening.
+Check padding and any change to the file threshold. A partial list, a
+change of storage mode or a different file order can prevent renewal.
+An ordinary database error still follows the retry path.
+
 ## Processor migration
 
 For mandatory positive review and optional piece-bound format evidence, see
