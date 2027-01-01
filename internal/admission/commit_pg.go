@@ -389,8 +389,10 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 			}
 		}
 
-		// 2. Persist compact torrent_file_bundles (never legacy torrent_files).
-		if len(files) > 0 {
+		// A repeat TV commit may verify an existing file list but must not
+		// fill, replace or obscure it. This also applies during mode changes.
+		verifyList := !created && content.Type == model.ContentTypeTvShow
+		if len(files) > 0 && !verifyList {
 			if err := filebundles.PersistTorrentFiles(ctx, tx.WithContext(ctx).TorrentFile.UnderlyingDB(), bundleWriteMode, files); err != nil {
 				return fmt.Errorf("commit file bundles: %w", err)
 			}
@@ -457,6 +459,13 @@ func (c *PGCommitter) CommitMapped(ctx context.Context, rel AdmittedRelease) err
 		}
 		if sourceRev <= 0 {
 			sourceRev = 1
+		}
+		// The order matters: a file list changed after this check has a later
+		// revision than the one the review below is bound to.
+		if verifyList {
+			if err := assertStoredFiles(newDB, rel.Identity, rel.Torrent); err != nil {
+				return err
+			}
 		}
 
 		// 7. Always pass the exact bound processor receipt JSON via transaction-local

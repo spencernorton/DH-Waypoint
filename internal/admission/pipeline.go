@@ -1137,6 +1137,11 @@ func (p *Pipeline) processBatch(ctx context.Context, items []IngestItem, round *
 				p.negCache.Put(c.identity, negcache.ReasonNonEnglish, 0, time.Now())
 				p.sampleRefusal(c.item.Validated, inspected, mappedRefusal("stage3", "release_audio_rejected"))
 				outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage3", Reason: negcache.ReasonNonEnglish, Detail: "release_audio_rejected"}
+			} else if errors.Is(err, ErrFileEvidenceInconsistent) {
+				// Only a new source revision or a reviewed correction can remove this conflict.
+				// Leave other decisions and the negative cache alone.
+				p.metrics.ObserveStage("stage3", "drop", "file_evidence_inconsistent")
+				outcomes[c.idx] = StageOutcome{Identity: c.identity, Stage: "stage3", Detail: "file_evidence_inconsistent"}
 			} else if errors.Is(err, ErrReleaseTextLangRejected) {
 				p.metrics.ObserveStage("stage3", "drop", "release_text_lang_rejected")
 				p.negCache.Put(c.identity, negcache.ReasonNonEnglish, 0, time.Now())
