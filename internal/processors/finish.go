@@ -71,6 +71,12 @@ func (s *Store) Finish(ctx context.Context, l Lease, j v1.Job, r v1.Result, disp
 	}
 	var doubt *finishCommit
 	limit := time.Now().Add(finishAttemptTimeout)
+	// A saved answer has exhausted one finish window already. Let the
+	// next transaction use its full bounded window in one attempt, still
+	// subject to cancellation, the lock timeout and the lease reserve.
+	if l.pending != nil && !dispatched {
+		limit = deadline
+	}
 	for pause := finishPause; ; pause = min(2*pause, finishPauseMax) {
 		bounded, cancel := context.WithDeadline(ctx, limit)
 		commit, err := s.finishOnce(bounded, l, j, r, dispatched, doubt)
