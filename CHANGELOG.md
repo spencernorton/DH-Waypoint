@@ -1,5 +1,10 @@
 # Changelog
 
+## 7.10.1 — 2027-01-01
+
+- Avoid checking audio twice when refreshing an existing movie or TV approval. Large file lists could otherwise exhaust every retry.
+- Give a saved result one uninterrupted attempt within the existing finish deadline. Source checks, lock waits and the lease reserve remain in effect.
+
 ## 7.10.0 — 2026-12-31
 
 - Refill the publication review queue sooner and prefetch source data outside the control lock. Recheck source revisions before use and read unversioned rows under the lock.
