@@ -21,6 +21,9 @@ type tmdbTitleQuery struct {
 	fuzzy, includeAdult, preferEnglish bool
 	exactOnly                          bool
 	country                            string
+	countryOnly                        bool
+	likely                             *model.Content // the stored show to keep unless a namesake was on air instead
+	airDate                            model.Date
 	local                              []tmdbCandidate
 }
 
@@ -93,7 +96,8 @@ func (q tmdbTitleQuery) hits(ctx context.Context, client tmdb.Client, tv bool) (
 	for _, l := range q.local {
 		if i := slices.IndexFunc(hits, func(h tmdbCandidate) bool { return h.id == l.id }); i >= 0 {
 			hits[i].titles, hits[i].stored = append(hits[i].titles, l.titles...), l.stored // its former title included
-		} else {
+		} else if !tv || q.country == "" {
+			// Only the TV search hit can confirm a requested country of origin.
 			hits = append(hits, l)
 		}
 	}

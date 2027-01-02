@@ -163,7 +163,14 @@ func (l localSearch) ContentBySearch(
 	}
 
 	dated := searchAirDatedFromContext(ctx)
-	baseYearPenalty := localContentYearPenalty(ct, year, latestSeason(episodes), dated)
+	airDate := searchAirDateFromContext(ctx)
+	yearPenalty := localContentYearPenalty(ct, year, latestSeason(episodes), dated)
+	baseYearPenalty := func(item search.ContentResultItem) int {
+		if ct == model.ContentTypeTvShow && PremieredAfter(item.Content.ReleaseDate, airDate) {
+			return incompatibleYearPenalty
+		}
+		return yearPenalty(item)
+	}
 	preferEnglish := preferEnglishFromContext(ctx)
 	tieBreak := func(item search.ContentResultItem) candidateTieBreak {
 		var pop float32
@@ -228,15 +235,28 @@ func (l localSearch) ContentBySearch(
 	yearOff := baseYearPenalty(ranked[0])
 	distant := yearOff >= distantYearPenalty
 	loose := scored[0].levDist > 0 || scored[0].alias && yearOff > 0
-	if ambiguous || outdated || distant || loose || short > 0 {
-		tie := &AmbiguousTitleError{}
-		if !ambiguous && !(exactOnly && distant) && (short == 0 || short < seasonsMissing && !exactOnly) {
+	// Stored rows do not tell when a show ended, so only TMDB knows which of
+	// several namesakes was on air when an episode known by its date aired. A
+	// namesake of a later year is no reason to ask.
+	ended := ct == model.ContentTypeTvShow && (dated || latestSeason(episodes) >= 1900) && !exactOnly && scored[0].levDist == 0
+	if ended {
+		ended = false
+		for i, c := range scored[1:] {
+			ended = ended || c.levDist == 0 && yearPenalty(ranked[i+1]) < incompatibleYearPenalty
+		}
+	}
+	// The day is weighed only to replace another answer, which takes proof.
+	ended = ended || airDate.IsValid()
+	if ambiguous || outdated || distant || loose || ended || short > 0 {
+		tie := &AmbiguousTitleError{airOnly: !(ambiguous || outdated || distant || loose || short > 0)}
+		if !ambiguous && !(exactOnly && distant) && (short == 0 || short < seasonsMissing && !exactOnly) &&
+			(!airDate.IsValid() || seasonsReach(best, airDate)) {
 			tie.Likely = &best
 		}
 		for _, item := range ranked {
 			if id, err := strconv.ParseInt(item.ID, 10, 64); err == nil && item.Source == model.SourceTmdb {
 				tie.candidates = append(tie.candidates, tmdbCandidate{
-					id: id, titles: contentMatchCandidates(item, l.altTitleMatch), penalty: baseYearPenalty(item), tie: tieBreak(item), stored: &item.Content,
+					id: id, titles: contentMatchCandidates(item, l.altTitleMatch), penalty: yearPenalty(item), tie: tieBreak(item), stored: &item.Content,
 				})
 			}
 		}
@@ -483,6 +503,8 @@ const (
 	searchCtxAirDated
 	searchCtxExactTitle
 	searchCtxCountry
+	searchCtxCountryOnly
+	searchCtxAirDate
 )
 
 // WithSearchPreferEnglish instructs local candidate ranking to prefer
@@ -510,6 +532,17 @@ func searchAirDatedFromContext(ctx context.Context) bool {
 	return v
 }
 
+// WithSearchAirDate gives the day an episode aired, to replace the answer for
+// its year. A match then needs evidence that it was on air that day.
+func WithSearchAirDate(ctx context.Context, aired model.Date) context.Context {
+	return context.WithValue(ctx, searchCtxAirDate, aired)
+}
+
+func searchAirDateFromContext(ctx context.Context) model.Date {
+	v, _ := ctx.Value(searchCtxAirDate).(model.Date)
+	return v
+}
+
 // WithSearchExactTitle refuses near misses. Callers set it for titles they guessed.
 func WithSearchExactTitle(ctx context.Context) context.Context {
 	return context.WithValue(ctx, searchCtxExactTitle, true)
@@ -524,6 +557,17 @@ func searchExactTitleFromContext(ctx context.Context) bool {
 // ISO 3166-1 code.
 func WithSearchCountry(ctx context.Context, country string) context.Context {
 	return context.WithValue(ctx, searchCtxCountry, country)
+}
+
+// WithSearchCountryOnly is WithSearchCountry for films as well. A film then
+// matches only if TMDB lists the country among those that produced it.
+func WithSearchCountryOnly(ctx context.Context, country string) context.Context {
+	return context.WithValue(WithSearchCountry(ctx, country), searchCtxCountryOnly, true)
+}
+
+func searchCountryOnlyFromContext(ctx context.Context) bool {
+	v, _ := ctx.Value(searchCtxCountryOnly).(bool)
+	return v
 }
 
 func searchCountryFromContext(ctx context.Context) string {
