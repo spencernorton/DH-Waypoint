@@ -165,6 +165,34 @@ func batchClaimContext(batch []*claimWaiter, timeout time.Duration) (context.Con
 	}
 }
 
+// choose returns up to n of the due jobs in the order in which n claims would
+// take them one by one, and the turns after those claims. preferred holds the
+// due hints and oldest all due jobs, both oldest first and up to n.
+func (order turns) choose(n int, preferred, oldest []string, alternate bool) ([]string, turns) {
+	order.mapped = slices.Clone(order.mapped)
+	var ids []string
+	for len(ids) < n {
+		left := func(id string) bool { return !slices.Contains(ids, id) }
+		i := -1
+		if alternate && order.mappedTurn {
+			i = slices.IndexFunc(preferred, func(id string) bool { return left(id) && slices.Contains(order.mapped, id) })
+		}
+		from := preferred
+		if i < 0 {
+			from, i = oldest, slices.IndexFunc(oldest, left)
+		}
+		if i < 0 {
+			order.mapped = nil
+			break
+		}
+		ids = append(ids, from[i])
+		if alternate {
+			order.claimed(from[i])
+		}
+	}
+	return ids, order
+}
+
 func (order *turns) claimed(id string) {
 	if i := slices.Index(order.mapped, id); i >= 0 {
 		order.mapped = slices.Delete(order.mapped, i, i+1)
