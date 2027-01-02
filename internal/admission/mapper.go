@@ -99,6 +99,7 @@ type VideoCatalogMapper struct {
 	AllowLiveTMDB bool
 
 	cacheMu   sync.Mutex
+	dated     tmdb.Client // see datedTMDB
 	cache     map[string]cachedMapEntry
 	inflight  map[string]*inflightMapCall
 	cacheHits int64
@@ -142,6 +143,26 @@ var (
 	completeFilmRe    = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:complete[\s._-]+(?:uhd|m?blu[\s._-]?ray|bdmv|bd\d{0,3}|hd[\s._-]?dvd|m?dvd[r59]?|serial)|serial[\s._-]+complete)(?:$|[^\pL\pN])`)
 	seriesYearRangeRe = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:18|19|20)\d{2}\s*[-–—~]\s*(?:(?:18|19|20)\d{2}|present|now|ongoing|\?+)(?:$|[^\pL\pN])|[\(\[]\s*(?:18|19|20)\d{2}\s*[-–—]\s*[\)\]]|(?:^|[^\pL\pN])(?:18|19|20)\d{2}\s*[-–—]\s*$`)
 )
+
+// countryInTitleRe matches the country that tells a work from its namesakes, as
+// in "Show (UK) S01E01". A tag after the year can mean the edition.
+var countryInTitleRe = regexp.MustCompile(`^(.+?)\s*[\(\[]\s*(US|USA|UK|GB|AU|NZ|CA|IE)\s*[\)\]][\s\(\[]*$`)
+
+// splitCountry returns a parsed title without the country in parentheses at its
+// end, and the country as an ISO 3166-1 code. Both are empty if there is none.
+func splitCountry(title string) (string, string) {
+	m := countryInTitleRe.FindStringSubmatch(title)
+	if m == nil {
+		return "", ""
+	}
+	switch m[2] {
+	case "UK":
+		return m[1], "GB"
+	case "USA":
+		return m[1], "US"
+	}
+	return m[1], m[2]
+}
 
 // ExtractExternalIDs scans a torrent's name and primary (largest) video file
 // path (never sidecar .nfo/.txt files or secondary trailers/extras) for
@@ -420,6 +441,18 @@ func reconcileExternalMatch(c model.Content, ct model.ContentType, year model.Ye
 			return false
 		}
 	}
+	if ct == model.ContentTypeTvShow && !c.ReleaseYear.IsNil() {
+		// An episode cannot be older than its show. An earlier premiere proves
+		// nothing, because the year may be any air date.
+		if !year.IsNil() && c.ReleaseYear > year+2 {
+			return false
+		}
+		for season := range episodes {
+			if season >= 1900 && int(c.ReleaseYear) > season+1 {
+				return false
+			}
+		}
+	}
 	if ct == model.ContentTypeTvShow && len(episodes) > 0 {
 		if strictOK, _ := classifier.ContentEpisodeFeasibility(c, episodes); !strictOK {
 			return false
@@ -573,6 +606,19 @@ func (m *VideoCatalogMapper) Map(ctx context.Context, cand MapCandidate) (Mapped
 				sawPrimaryTie = true
 			} else if !errors.Is(err, classification.ErrUnmatched) {
 				return MappedResult{}, err
+			}
+
+			// No catalogue title has the country of "Show (UK)". Prefer the work of
+			// that country before the passes that look up "Show" alone.
+			if title, country := splitCountry(attrs.BaseTitle.String); country != "" {
+				reading := parsers.Reading{Title: title, Year: attrs.Date.Year, Episodes: attrs.Episodes, Country: country}
+				content, strategy, err := m.resolveCountry(ctx, cand, reading)
+				if err == nil {
+					attrs.BaseTitle = model.NewNullString(title)
+					return MappedResult{Content: content, Attributes: attrs, Strategy: strategy}, nil
+				} else if !errors.Is(err, classification.ErrUnmatched) {
+					return MappedResult{}, err
+				}
 			}
 
 			// "F1 2026 Round 22 Race": the championship's series has its full name.
@@ -1111,6 +1157,69 @@ func (m *VideoCatalogMapper) resolveExternalID(
 	return c, strategy, nil
 }
 
+// episodeAirDate returns the day that identifies the episode, as in "Show
+// 2026.03.02", or an invalid date if the year in the name is not part of one.
+func episodeAirDate(ct model.ContentType, year model.Year, episodes model.Episodes, name string) model.Date {
+	if ct != model.ContentTypeTvShow || len(episodes) > 0 || year.IsNil() {
+		return model.Date{}
+	}
+	if aired := dailyAirDate(name); aired.Year == year {
+		return aired
+	}
+	return model.Date{}
+}
+
+// datedTMDB returns the client for names with an air date. It remembers what it
+// fetched, so that weighing the day does not ask again what the year did.
+func (m *VideoCatalogMapper) datedTMDB() tmdb.Client {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	if m.dated == nil {
+		m.dated = classifier.RememberTMDB(m.TMDB)
+	}
+	return m.dated
+}
+
+// resolveCountry returns the work of that exact title that TMDB lists for the
+// country of the reading. Stored rows do not tell where a work was made.
+func (m *VideoCatalogMapper) resolveCountry(ctx context.Context, cand MapCandidate, reading parsers.Reading) (model.Content, string, error) {
+	if !m.AllowLiveTMDB || m.TMDB == nil {
+		return model.Content{}, "", classification.ErrUnmatched
+	}
+	// Check the stripped title on every call. A cached match can use a
+	// different display title and the curated aliases may have changed.
+	if m.AnimeResolver != nil {
+		if a, ok := m.AnimeResolver.Lookup(reading.Title, "", cand.Torrent.Name); ok && a.Adult {
+			return model.Content{}, "", classification.ErrUnmatched
+		}
+	}
+	ct, preferEnglish := cand.ContentType, cand.EnglishConfirmed
+	airDate := episodeAirDate(ct, reading.Year, reading.Episodes, cand.Torrent.Name)
+	cacheKey := fmt.Sprintf("country|%s|%s|%d|%v|%v|%s|%s", ct, strings.ToLower(reading.Title), reading.Year, airDate, preferEnglish, episodesCacheKey(reading.Episodes), reading.Country)
+	c, strategy, err := m.lookupCached(ctx, cacheKey, func(callCtx context.Context) (model.Content, string, error) {
+		callCtx = classifier.WithSearchCountryOnly(classifier.WithSearchExactTitle(callCtx), reading.Country)
+		callCtx = classifier.WithSearchAirDate(classifier.WithSearchAirDated(callCtx, !airDate.IsNil()), airDate)
+		client := m.TMDB
+		if !airDate.IsNil() {
+			client = m.datedTMDB()
+		}
+		c, err := classifier.LookupTMDBBySearch(callCtx, client, ct, reading.Title, reading.Year, reading.Episodes, preferEnglish, true, nil)
+		if err == nil && !isSafeMappedContent(c) {
+			err = classification.ErrUnmatched
+		}
+		return c, "alt_tmdb", err
+	})
+	if err != nil {
+		return model.Content{}, "", err
+	}
+	if m.AnimeResolver != nil {
+		if alias, ok := m.AnimeResolver.Lookup(c.Title, c.OriginalTitle.String, ""); ok && alias.Adult {
+			return model.Content{}, "", classification.ErrUnmatched
+		}
+	}
+	return c, strategy, nil
+}
+
 func (m *VideoCatalogMapper) resolveCatalog(
 	ctx context.Context,
 	ct model.ContentType,
@@ -1159,9 +1268,10 @@ func (m *VideoCatalogMapper) resolveCatalog(
 	// The literal wording ranks namesakes, so "The Orchard" is not "Orchard".
 	titleKey := strings.ToLower(strings.TrimSpace(query))
 	epKey := episodesCacheKey(episodes)
-	dated := ct == model.ContentTypeTvShow && len(episodes) == 0 && !year.IsNil() && dailyAirDate(rawTorrentName).Year == year
+	airDate := episodeAirDate(ct, year, episodes, rawTorrentName)
+	dated := !airDate.IsNil()
 	cacheKey := fmt.Sprintf("title|%s|%s|%d|%v|%v|%s|%v|%v|%s", ct, titleKey, year, dated, preferEnglish, epKey, m.AllowLiveTMDB, guess, reading.Country)
-	c, suffix, err := m.lookupCached(ctx, cacheKey, func(callCtx context.Context) (model.Content, string, error) {
+	lookup := func(callCtx context.Context) (model.Content, string, error) {
 		callCtx = classifier.WithSearchAirDated(callCtx, dated)
 		if guess {
 			callCtx = classifier.WithSearchExactTitle(callCtx)
@@ -1186,7 +1296,11 @@ func (m *VideoCatalogMapper) resolveCatalog(
 
 		// 3. Optional live TMDB API fallback.
 		if m.AllowLiveTMDB && m.TMDB != nil {
-			c, err := classifier.LookupTMDBBySearch(callCtx, m.TMDB, ct, query, year, episodes, preferEnglish, true, tie)
+			client := m.TMDB
+			if dated {
+				client = m.datedTMDB()
+			}
+			c, err := classifier.LookupTMDBBySearch(callCtx, client, ct, query, year, episodes, preferEnglish, true, tie)
 			if err == nil && isSafeMappedContent(c) {
 				return c, "_tmdb", nil
 			}
@@ -1208,7 +1322,26 @@ func (m *VideoCatalogMapper) resolveCatalog(
 		}
 
 		return model.Content{}, "", classification.ErrUnmatched
-	})
+	}
+	c, suffix, err := m.lookupCached(ctx, cacheKey, lookup)
+	// Other episodes of the year share that result. Weigh the day only if the
+	// year left a tie or led to a show that had not started yet. The result of
+	// the year stands unless a namesake is known to have been on air that day.
+	if tie := (*classifier.AmbiguousTitleError)(nil); dated &&
+		(err == nil && classifier.PremieredAfter(c.ReleaseDate, airDate) || errors.As(err, &tie)) {
+		dayKey := fmt.Sprintf("%s|%02d-%02d", cacheKey, airDate.Month, airDate.Day)
+		onDay, daySuffix, dayErr := m.lookupCached(ctx, dayKey, func(callCtx context.Context) (model.Content, string, error) {
+			return lookup(classifier.WithSearchAirDate(callCtx, airDate))
+		})
+		switch {
+		case dayErr == nil && !classifier.PremieredAfter(onDay.ReleaseDate, airDate):
+			c, suffix, err = onDay, daySuffix, nil
+		case tie != nil && tie.Likely != nil && tie.Likely.Type == ct && isSafeMappedContent(*tie.Likely):
+			c, suffix, err = *tie.Likely, "_tmdb", nil
+		case err != nil && dayErr != nil && !errors.Is(dayErr, classification.ErrUnmatched):
+			err = dayErr
+		}
+	}
 	// Not cached: other releases of the episode may not give its title.
 	if tie := (*classifier.AmbiguousTitleError)(nil); !guess && m.AllowLiveTMDB && m.TMDB != nil && errors.As(err, &tie) {
 		settleCtx, cancel := context.WithTimeout(ctx, mapSingleflightTimeout)

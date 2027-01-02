@@ -146,8 +146,13 @@ func yearProximityPenalty(queryYear, candidateYear int) int {
 // nearly always the premiere year, sometimes the year the named season aired,
 // about one season a year after it. A show cannot have aired before it
 // premiered. In a dated episode ("Show 2026.03.02") the year says nothing else.
+// Without a year, a season numbered by year ("Show S2016E05") is an air year.
 func seriesYearPenalty(queryYear, premiereYear, season int, dated bool) int {
 	switch {
+	case queryYear == 0 && season >= 1900 && premiereYear > season+1:
+		return incompatibleYearPenalty
+	case queryYear == 0 && season >= 1900 && premiereYear > season:
+		return 1 // a winter season can be numbered by the year before
 	case queryYear == 0:
 		return 0
 	case premiereYear > queryYear+1 || dated && premiereYear > queryYear:
