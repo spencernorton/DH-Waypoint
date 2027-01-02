@@ -1241,24 +1241,9 @@ func (s *Store) claimBatch(ctx context.Context, n int, live func() int, trimOnCa
 	// The turns and hints change for good only if the leases are committed.
 	order := s.dispatch.turns
 	order.mapped = slices.Clone(order.mapped)
-	var leases []*Lease
-	limit := min(n, s.cfg.Concurrency-busy)
-	for len(leases) < limit {
-		if len(leases) >= live() {
-			break
-		}
-		l, err := s.claimNext(ctx, tx, epoch, order)
-		if errors.Is(err, pgx.ErrNoRows) {
-			order.mapped = nil
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		leases = append(leases, l)
-		if s.cfg.PreferMappedMedia {
-			order.claimed(l.ID)
-		}
+	leases, order, e := s.claimDue(ctx, tx, epoch, min(n, s.cfg.Concurrency-busy), live, order)
+	if e != nil {
+		return nil, e
 	}
 	want := live()
 	if len(leases) == 0 {
@@ -1294,16 +1279,127 @@ func (s *Store) claimBatch(ctx context.Context, n int, live func() int, trimOnCa
 	return leases, nil
 }
 
+const (
+	// dueJobsSQL reads, without locks, the oldest due hints in $3 and the oldest
+	// due jobs, at most $2 of each. The ready index orders the jobs of one state
+	// only, so each state has its own ordered read.
+	dueJobsSQL = `WITH preferred AS (
+ SELECT job_id,available_at,created_at FROM processor_jobs WHERE job_id=ANY($3::text[]) AND epoch=$1
+ AND CASE WHEN state IN('queued','deferred') THEN available_at<=statement_timestamp() ELSE false END
+ ORDER BY available_at,created_at,job_id LIMIT $2
+ ), oldest AS (
+ (SELECT job_id,available_at,created_at FROM processor_jobs WHERE state='queued' AND available_at<=statement_timestamp() AND epoch=$1
+ ORDER BY available_at,created_at,job_id LIMIT $2)
+ UNION ALL
+ (SELECT job_id,available_at,created_at FROM processor_jobs WHERE state='deferred' AND available_at<=statement_timestamp() AND epoch=$1
+ ORDER BY available_at,created_at,job_id LIMIT $2)
+ )
+ SELECT job_id,hint FROM (SELECT *,true AS hint FROM preferred UNION ALL SELECT *,false FROM oldest) due
+ ORDER BY available_at,created_at,job_id`
+	leaseColumns = `job_id,info_hash,input_revision,pipeline_revision,epoch,lease_generation,input,source,plan,results,step,step_attempts,available_at,publication_revision,created_at,prepared_job->'finish_pending'`
+	// leaseJobsSQL leases all jobs in $3, or none if one of them is locked or no
+	// longer due.
+	leaseJobsSQL = `WITH held AS MATERIALIZED (
+ SELECT job_id FROM processor_jobs WHERE job_id=ANY($3::text[]) AND epoch=$2
+ AND CASE WHEN state IN('queued','deferred') THEN available_at<=statement_timestamp() ELSE false END
+ FOR UPDATE SKIP LOCKED
+ ) UPDATE processor_jobs SET state='leased',lease_generation=lease_generation+1,lease_until=clock_timestamp()+$1::interval
+ WHERE job_id IN(SELECT job_id FROM held) AND (SELECT count(*) FROM held)=cardinality($3::text[])
+ RETURNING ` + leaseColumns
+)
+
+// claimDue leases up to limit jobs, the same ones in the same order as that many
+// calls of claimNext. Each of those walks the entries of all jobs that were
+// leased before, which stay in the index for as long as any snapshot is open
+// that is older. Choosing the jobs together walks them once.
+func (s *Store) claimDue(ctx context.Context, tx pgx.Tx, epoch int64, limit int, live func() int, order turns) ([]*Lease, turns, error) {
+	// A single waiter can inspect the preferred job directly. Do not read
+	// two ready ranges and round-trip again to lease a single row.
+	if limit <= 1 || live() <= 1 {
+		return s.claimSerial(ctx, tx, epoch, limit, live, order)
+	}
+
+	var hints []string
+	if s.cfg.PreferMappedMedia {
+		hints = order.mapped
+	}
+	rows, err := tx.Query(ctx, dueJobsSQL, epoch, limit, hints)
+	if err != nil {
+		return nil, order, err
+	}
+	var preferred, oldest []string
+	var id string
+	var hint bool
+	if _, err = pgx.ForEachRow(rows, []any{&id, &hint}, func() error {
+		if hint {
+			preferred = append(preferred, id)
+		} else {
+			oldest = append(oldest, id)
+		}
+		return nil
+	}); err != nil {
+		return nil, order, err
+	}
+	ids, next := order.choose(min(limit, live()), preferred, oldest, s.cfg.PreferMappedMedia)
+	if len(ids) == 0 {
+		return nil, next, nil
+	}
+	leases, err := s.leaseJobs(ctx, tx, epoch, ids)
+	if err != nil {
+		return nil, order, err
+	}
+	if len(leases) == len(ids) {
+		return leases, next, nil
+	}
+	// Another transaction holds or changed one of them, so the choice no longer
+	// stands. Nothing is leased yet: skip what is locked, job by job.
+	return s.claimSerial(ctx, tx, epoch, limit, live, order)
+}
+
+func (s *Store) claimSerial(ctx context.Context, tx pgx.Tx, epoch int64, limit int, live func() int, order turns) ([]*Lease, turns, error) {
+	var leases []*Lease
+	for len(leases) < limit && len(leases) < live() {
+		l, err := s.claimNext(ctx, tx, epoch, order)
+		if errors.Is(err, pgx.ErrNoRows) {
+			order.mapped = nil
+			break
+		}
+		if err != nil {
+			return nil, order, err
+		}
+		leases = append(leases, l)
+		if s.cfg.PreferMappedMedia {
+			order.claimed(l.ID)
+		}
+	}
+	return leases, order, nil
+}
+
+func (s *Store) leaseDuration() time.Duration { return s.cfg.RequestTimeout + 5*time.Second }
+
+// leaseJobs leases the jobs in the order of ids, or none of them.
+func (s *Store) leaseJobs(ctx context.Context, tx pgx.Tx, epoch int64, ids []string) ([]*Lease, error) {
+	deadline := time.Now().Add(s.leaseDuration())
+	rows, err := tx.Query(ctx, leaseJobsSQL, s.leaseDuration().String(), epoch, ids)
+	if err != nil {
+		return nil, err
+	}
+	leases, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (*Lease, error) { return scanLease(row, deadline) })
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(leases, func(a, b *Lease) int { return slices.Index(ids, a.ID) - slices.Index(ids, b.ID) })
+	return leases, nil
+}
+
+// claimNext leases the next job that no other transaction holds.
 func (s *Store) claimNext(ctx context.Context, tx pgx.Tx, epoch int64, order turns) (*Lease, error) {
 	var preferred []string
 	if s.cfg.PreferMappedMedia && order.mappedTurn {
 		preferred = order.mapped
 	}
-	var l Lease
-	var ib, pb, rb, saved []byte
-	duration := s.cfg.RequestTimeout + 5*time.Second
-	l.deadline = time.Now().Add(duration)
-	e := tx.QueryRow(ctx, `WITH preferred AS (
+	deadline := time.Now().Add(s.leaseDuration())
+	return scanLease(tx.QueryRow(ctx, `WITH preferred AS (
  SELECT job_id FROM processor_jobs WHERE job_id=ANY($3::text[]) AND epoch=$2
  AND state IN('queued','deferred') AND available_at<=statement_timestamp()
  ORDER BY available_at,created_at,job_id LIMIT 1 FOR UPDATE SKIP LOCKED
@@ -1311,15 +1407,21 @@ func (s *Store) claimNext(ctx context.Context, tx pgx.Tx, epoch int64, order tur
  WHERE job_id=coalesce((SELECT job_id FROM preferred),
  (SELECT job_id FROM processor_jobs WHERE state IN('queued','deferred') AND available_at<=statement_timestamp() AND epoch=$2
  ORDER BY available_at,created_at,job_id LIMIT 1 FOR UPDATE SKIP LOCKED))
- RETURNING job_id,info_hash,input_revision,pipeline_revision,epoch,lease_generation,input,source,plan,results,step,step_attempts,available_at,publication_revision,created_at,prepared_job->'finish_pending'`, duration.String(), epoch, preferred).Scan(&l.ID, &l.Hash, &l.InputRevision, &l.PipelineRevision, &l.Epoch, &l.Generation, &ib, &l.Source, &pb, &rb, &l.Step, &l.StepAttempts, &l.AvailableAt, &l.PublicationRevision, &l.CreatedAt, &saved)
-	if e != nil {
+ RETURNING `+leaseColumns, s.leaseDuration().String(), epoch, preferred), deadline)
+}
+
+// scanLease reads one row of leaseColumns.
+func scanLease(row pgx.Row, deadline time.Time) (*Lease, error) {
+	l := Lease{deadline: deadline}
+	var ib, pb, rb, saved []byte
+	if e := row.Scan(&l.ID, &l.Hash, &l.InputRevision, &l.PipelineRevision, &l.Epoch, &l.Generation, &ib, &l.Source, &pb, &rb, &l.Step, &l.StepAttempts, &l.AvailableAt, &l.PublicationRevision, &l.CreatedAt, &saved); e != nil {
 		return nil, e
 	}
 	for _, x := range []struct {
 		raw []byte
 		out any
 	}{{ib, &l.Input}, {pb, &l.Plan}, {rb, &l.Results}} {
-		if e = json.Unmarshal(x.raw, x.out); e != nil {
+		if e := json.Unmarshal(x.raw, x.out); e != nil {
 			return nil, e
 		}
 	}
@@ -1334,6 +1436,8 @@ func (s *Store) claimNext(ctx context.Context, tx pgx.Tx, epoch int64, order tur
 
 // The projection holds only job IDs and deadlines. Wide job rows stay out of
 // the capacity read even while a long catalogue snapshot pins dead versions.
+// The projection is read whole: it has one live row per lease, and its dead ones
+// fill far fewer pages than an ordered read would visit entry by entry.
 func (s *Store) leaseCapacity(ctx context.Context, tx pgx.Tx) (int, bool, error) {
 	var busy int
 	var expired bool
@@ -1341,9 +1445,7 @@ func (s *Store) leaseCapacity(ctx context.Context, tx pgx.Tx) (int, bool, error)
 	if !s.dispatch.leaseProjection {
 		from = `processor_jobs WHERE state='leased'`
 	}
-	err := tx.QueryRow(ctx, `SELECT count(*),coalesce(min(lease_until)<statement_timestamp(),false)
- FROM (SELECT lease_until FROM `+from+` ORDER BY lease_until LIMIT $1) AS active`,
-		s.cfg.Concurrency).Scan(&busy, &expired)
+	err := tx.QueryRow(ctx, `SELECT count(*),coalesce(min(lease_until)<statement_timestamp(),false) FROM `+from).Scan(&busy, &expired)
 	return busy, expired, err
 }
 
@@ -1501,6 +1603,12 @@ func (s *Store) Prepare(ctx context.Context, l Lease) (v1.Job, error) {
 	}
 	return j, tx.Commit(ctx)
 }
+
+// Written as a plain condition, state='leased' can make the planner read the
+// index entries of every lease, dead ones included, instead of this job's key.
+const startAttemptSQL = `UPDATE processor_jobs SET attempts=attempts+1,step_attempts=step_attempts+1 WHERE job_id=$1 AND lease_generation=$2
+ AND CASE WHEN state='leased' THEN lease_until>clock_timestamp() ELSE false END`
+
 func (s *Store) startAttempt(ctx context.Context, l Lease) error {
 	release, e := s.reserve(ctx)
 	if e != nil {
@@ -1512,7 +1620,7 @@ func (s *Store) startAttempt(ctx context.Context, l Lease) error {
 		return e
 	}
 	defer rollback(tx)
-	tag, e := tx.Exec(ctx, `UPDATE processor_jobs SET attempts=attempts+1,step_attempts=step_attempts+1 WHERE job_id=$1 AND state='leased' AND lease_generation=$2 AND lease_until>clock_timestamp()`, l.ID, l.Generation)
+	tag, e := tx.Exec(ctx, startAttemptSQL, l.ID, l.Generation)
 	if e != nil {
 		return e
 	}
